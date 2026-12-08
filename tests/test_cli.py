@@ -114,3 +114,61 @@ def test_cli_launch_filters_path_traversal_pack(tmp_path: Path, monkeypatch, cap
     assert code != 0
     assert not called
     assert "no valid pet packs" in capsys.readouterr().err.lower()
+
+
+def test_cli_uninstall_plugin_removes_owned_dir_and_prints_next_step(
+    tmp_path: Path, monkeypatch, capsys
+):
+    target = tmp_path / "plugins" / "deskpet"
+    target.mkdir(parents=True)
+    (target / "plugin.json").write_text(json.dumps({"name": "deskpet"}), encoding="utf-8")
+    (target / "hooks.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(tmp_path / ".deskpet"))
+
+    code = main(["uninstall-plugin", "--target", str(target)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert not target.exists()
+    assert "uv tool uninstall deskpet" in out
+
+
+def test_cli_uninstall_plugin_refuses_foreign_target(tmp_path: Path, capsys):
+    target = tmp_path / "plugins" / "other"
+    target.mkdir(parents=True)
+    (target / "plugin.json").write_text(json.dumps({"name": "other"}), encoding="utf-8")
+
+    code = main(["uninstall-plugin", "--target", str(target)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert target.exists()
+    assert "deskpet" in err.lower()
+
+
+def test_cli_uninstall_plugin_reports_locked_sidecar_exit_2(tmp_path: Path, monkeypatch, capsys):
+    from deskpet.uninstall import UninstallReport
+
+    target = tmp_path / "plugins" / "deskpet"
+    locked = target / "sidecars" / "deskpet"
+    monkeypatch.setattr(
+        cli,
+        "uninstall_plugin",
+        lambda *_a, **_kw: UninstallReport(
+            target=target,
+            removed=[target / "hooks.json"],
+            skipped=[(locked, "PermissionError")],
+        ),
+    )
+
+    code = main(["uninstall-plugin", "--target", str(target)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "reload window" in err.lower() or "customizations" in err.lower()
+
+
+def test_cli_uninstall_plugin_absent_target_exits_0(tmp_path: Path, capsys):
+    missing = tmp_path / "plugins" / "deskpet"
+    code = main(["uninstall-plugin", "--target", str(missing)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "already removed" in out.lower()

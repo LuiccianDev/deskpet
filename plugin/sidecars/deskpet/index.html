@@ -17,7 +17,8 @@
     --c1: var(--ide-accent);
     --c2: color-mix(in srgb, var(--ide-accent) 65%, var(--ide-fg));
     --c3: color-mix(in srgb, var(--ide-bg) 45%, var(--ide-accent));
-    --depth-alpha: 0.78;
+    --glow-alpha: 0.78;
+    --accent-ink: #0e1116;
     --border: color-mix(in srgb, var(--ide-bg) 82%, var(--ide-fg) 18%);
     --border-strong: color-mix(in srgb, var(--ide-bg) 68%, var(--ide-fg) 32%);
     --ink: var(--ide-fg);
@@ -592,7 +593,7 @@
     width: 100%;
     padding: 7px 12px;
     background: var(--ide-accent);
-    color: #0e1116;
+    color: var(--accent-ink);
     border-color: var(--ide-accent);
     font-weight: 600;
     font-size: 12px;
@@ -999,13 +1000,24 @@ function activeStageBgHex() {
   return prefs.bgColor === 'auto' ? ideTheme.background : prefs.bgColor;
 }
 
+function hexLuminance(hex) {
+  const [r, g, b] = hexToRgb01(hex);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastInkHex(hex) {
+  return hexLuminance(hex) < 0.45 ? '#ffffff' : '#0e1116';
+}
+
 function applyStageUI() {
   const palette = activePaletteHexes();
   const stageBg = activeStageBgHex();
   const rootStyle = document.documentElement.style;
+  rootStyle.colorScheme = hexLuminance(ideTheme.background) > 0.6 ? 'light' : 'dark';
   rootStyle.setProperty('--ide-bg', ideTheme.background);
   rootStyle.setProperty('--ide-fg', ideTheme.foreground);
   rootStyle.setProperty('--ide-accent', ideTheme.accent);
+  rootStyle.setProperty('--accent-ink', contrastInkHex(ideTheme.accent));
   rootStyle.setProperty('--stage-bg', stageBg);
   rootStyle.setProperty('--c1', palette[0]);
   rootStyle.setProperty('--c2', palette[1]);

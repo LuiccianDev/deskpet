@@ -72,3 +72,18 @@ def test_load_manifest_rejects_unsupported_sprite_version(tmp_path: Path):
     )
     with pytest.raises(ManifestError, match="spriteVersionNumber"):
         load_manifest(path)
+
+
+def test_package_version_matches_manifests():
+    import tomllib
+
+    import deskpet
+
+    root = Path(__file__).resolve().parents[1]
+    pyproject_ver = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    plugin_ver = json.loads((root / "plugin" / "plugin.json").read_text(encoding="utf-8"))[
+        "version"
+    ]
+    assert deskpet.__version__ == pyproject_ver == plugin_ver

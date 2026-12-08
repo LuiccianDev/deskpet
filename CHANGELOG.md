@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Safe `deskpet uninstall-plugin [--target DIR] [--purge-state]` CLI command and Qt-free `deskpet.uninstall` module (`UninstallReport`, `uninstall_plugin()`) with manifest ownership checks, symlink containment, `hooks.json`-first removal, Windows lock retries, and clean exit codes (`0` / `1` / `2`).
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

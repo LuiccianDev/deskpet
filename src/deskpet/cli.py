@@ -10,9 +10,15 @@ import shutil
 import sys
 from pathlib import Path
 
-from deskpet.hooks import DEFAULT_PET_ID, dispatch_hook_stdin, resolve_bridge_port
+from deskpet.hooks import (
+    DEFAULT_PET_ID,
+    default_state_file,
+    dispatch_hook_stdin,
+    resolve_bridge_port,
+)
 from deskpet.models import ManifestError
 from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.uninstall import uninstall_plugin
 
 
 def _read_utf8_stdin() -> str:
@@ -157,6 +163,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Install only lifecycle hooks without the sidebar sidecar.",
     )
+
+    uninst = sub.add_parser(
+        "uninstall-plugin",
+        help="Safely remove the Antigravity deskpet plugin.",
+    )
+    uninst.add_argument("--target", type=Path, default=None, help="Override plugin destination.")
+    uninst.add_argument(
+        "--purge-state",
+        action="store_true",
+        help="Also remove ~/.deskpet/state.json (and empty .deskpet directory).",
+    )
     return parser
 
 
@@ -189,6 +206,36 @@ def main(argv: list[str] | None = None) -> int:
             include_sidecar=not args.without_sidecar,
             hook_port=hook_port,
         )
+
+    if args.command == "uninstall-plugin":
+        target = args.target or _default_plugin_target_dir()
+        report = uninstall_plugin(
+            target,
+            purge_state=args.purge_state,
+            bridge_port=hook_port,
+            state_file=default_state_file(),
+        )
+        if report.refused_reason:
+            print(f"Error: {report.refused_reason}", file=sys.stderr)
+            return 1
+        if not report.removed and not report.skipped:
+            print(f"Deskpet plugin already removed at {target}")
+        else:
+            print(f"Removed {len(report.removed)} deskpet item(s) from {target}")
+        if report.skipped:
+            for locked_path, err in report.skipped:
+                print(f"Locked ({err}): {locked_path}", file=sys.stderr)
+            print(
+                "Disable Deskpet in Antigravity Customizations or Reload Window, "
+                "then rerun `deskpet uninstall-plugin`.",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            "Next: run `uv tool uninstall deskpet` (or `pip uninstall deskpet`) "
+            "to remove the Python package if installed globally."
+        )
+        return 0
 
     pets_dir = args.pets_dir or default_pets_dir()
 

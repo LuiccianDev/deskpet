@@ -71,3 +71,27 @@ To enable or inspect the plugin, open **Customizations** in Antigravity and rest
 - `BridgeServer` binds strictly to `127.0.0.1` with `allow_reuse_address = False` and rejects payloads larger than 16 KiB (`413`).
 - `deskpet hook` uses a 200 ms HTTP timeout and always returns exit code `0` so Antigravity never blocks when `deskpet` is closed.
 - No hook payload or status text is injected into the AI model prompt (zero context tokens).
+
+## Uninstalling
+
+Remove the Antigravity plugin, local state, and Python package cleanly in order (without touching your system Python installation or a repository `.venv`):
+
+1. **Remove the Antigravity plugin and local state:**
+
+   ```powershell
+   deskpet uninstall-plugin --purge-state
+   ```
+
+   `uninstall-plugin` stops the floating pet if running, verifies `plugin.json` belongs to `deskpet`, deletes `hooks.json` first, and removes the plugin directory. If Antigravity is currently holding a file lock on `sidecars/` (exit code `2`), reload the Antigravity window (**Reload Window**) and rerun `deskpet uninstall-plugin`.
+
+2. **Remove the Python package:**
+
+   ```powershell
+   # If installed with uv:
+   uv tool uninstall deskpet
+
+   # If installed inside a dedicated venv with pip:
+   pip uninstall deskpet
+   ```
+
+   Reload Antigravity after uninstalling so hooks and sidecar tabs disappear from the IDE.
