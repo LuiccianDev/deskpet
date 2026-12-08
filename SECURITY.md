@@ -2,11 +2,11 @@
 
 ## Supported Versions
 
-Security fixes are applied to the active development branch (`main`) and the latest `0.1.x` release.
+Security fixes are applied to the active development branch (`master`) and the latest `0.1.x` release.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` (`main`) | Yes |
+| `0.1.x` (`master`) | Yes |
 | `< 0.1.0` | No |
 
 ## Security Architecture

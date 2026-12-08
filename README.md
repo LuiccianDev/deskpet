@@ -10,7 +10,7 @@
 [![CI](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml/badge.svg)](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LuiccianDev/deskpet)](https://github.com/LuiccianDev/deskpet/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/LuiccianDev/deskpet/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/LuiccianDev/deskpet/blob/master/LICENSE)
 
 </div>
 
@@ -65,7 +65,7 @@ Install the decoupled Antigravity plugin into `~/.gemini/config/plugins/deskpet/
 .\scripts\deskpet.ps1 install-plugin --without-sidecar
 ```
 
-See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/main/docs/antigravity-integration.md) for independent operating modes, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
+See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
 
 ## CLI Reference
 
@@ -94,14 +94,14 @@ On POSIX shells, run `./scripts/verify.sh` (`--fix` applies `ruff` fixes and for
 
 ## Documentation & Policies
 
-- [Architecture Overview](https://github.com/LuiccianDev/deskpet/blob/main/docs/architecture.md)
-- [Antigravity Integration](https://github.com/LuiccianDev/deskpet/blob/main/docs/antigravity-integration.md)
-- [Creating Pets &amp; Spritesheet Converter](https://github.com/LuiccianDev/deskpet/blob/main/docs/creating-pets.md)
-- [AI Spritesheet Prompts](https://github.com/LuiccianDev/deskpet/blob/main/docs/spritesheet-prompts.md)
-- [Agent Guidelines](https://github.com/LuiccianDev/deskpet/blob/main/AGENTS.md)
-- [Changelog](https://github.com/LuiccianDev/deskpet/blob/main/CHANGELOG.md)
-- [Security Policy](https://github.com/LuiccianDev/deskpet/blob/main/SECURITY.md)
+- [Architecture Overview](https://github.com/LuiccianDev/deskpet/blob/master/docs/architecture.md)
+- [Antigravity Integration](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md)
+- [Creating Pets &amp; Spritesheet Converter](https://github.com/LuiccianDev/deskpet/blob/master/docs/creating-pets.md)
+- [AI Spritesheet Prompts](https://github.com/LuiccianDev/deskpet/blob/master/docs/spritesheet-prompts.md)
+- [Agent Guidelines](https://github.com/LuiccianDev/deskpet/blob/master/AGENTS.md)
+- [Changelog](https://github.com/LuiccianDev/deskpet/blob/master/CHANGELOG.md)
+- [Security Policy](https://github.com/LuiccianDev/deskpet/blob/master/SECURITY.md)
 
 ## License
 
-MIT License (see [LICENSE](https://github.com/LuiccianDev/deskpet/blob/main/LICENSE)).
+MIT License (see [LICENSE](https://github.com/LuiccianDev/deskpet/blob/master/LICENSE)).

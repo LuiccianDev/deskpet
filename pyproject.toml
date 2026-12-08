@@ -46,8 +46,8 @@ deskpet = "deskpet.cli:main"
 Homepage = "https://github.com/LuiccianDev/deskpet"
 Repository = "https://github.com/LuiccianDev/deskpet"
 Issues = "https://github.com/LuiccianDev/deskpet/issues"
-Changelog = "https://github.com/LuiccianDev/deskpet/blob/main/CHANGELOG.md"
-Security = "https://github.com/LuiccianDev/deskpet/blob/main/SECURITY.md"
+Changelog = "https://github.com/LuiccianDev/deskpet/blob/master/CHANGELOG.md"
+Security = "https://github.com/LuiccianDev/deskpet/blob/master/SECURITY.md"
 
 [build-system]
 requires = ["hatchling>=1.25.0"]
