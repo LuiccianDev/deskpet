@@ -1,0 +1,8 @@
+{
+  "id": "kitsune",
+  "displayName": "Kitsune",
+  "description": "A cheerful fox-girl companion.",
+  "spriteVersionNumber": 2,
+  "spritesheetPath": "spritesheet.webp",
+  "author": "David"
+}

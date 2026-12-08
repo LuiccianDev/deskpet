@@ -1,0 +1,237 @@
+"""Command-line interface for launching, listing, validating, and converting pets."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+from deskpet.hooks import DEFAULT_PET_ID, dispatch_hook_stdin, resolve_bridge_port
+from deskpet.models import ManifestError
+from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+
+
+def _read_utf8_stdin() -> str:
+    if sys.stdin is None:
+        return ""
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8", errors="replace")
+    return sys.stdin.read()
+
+
+def _default_plugin_src_dir() -> Path:
+    cwd_plugin = Path.cwd() / "plugin"
+    if cwd_plugin.is_dir():
+        return cwd_plugin
+    return Path(__file__).resolve().parents[2] / "plugin"
+
+
+def _default_plugin_target_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins" / "deskpet"
+
+
+def _rewrite_hook_commands(hooks_path: Path, command: str) -> None:
+    raw = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for entries in raw.get("deskpet", {}).values():
+        for entry in entries:
+            if "command" in entry:
+                entry["command"] = command
+            for nested in entry.get("hooks", []):
+                if "command" in nested:
+                    nested["command"] = command
+    hooks_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+
+def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) -> int:
+    src_dir = _default_plugin_src_dir()
+    if not src_dir.is_dir():
+        print(f"Error: Plugin template directory not found at {src_dir}", file=sys.stderr)
+        return 1
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_dir / "plugin.json", target_dir / "plugin.json")
+
+    scripts_dst = target_dir / "scripts"
+    scripts_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_dir / "scripts" / "run_hook.py", scripts_dst / "run_hook.py")
+
+    hooks_dst = target_dir / "hooks.json"
+    shutil.copy2(src_dir / "hooks.json", hooks_dst)
+    hook_cmd = f'"{sys.executable}" "{scripts_dst / "run_hook.py"}" --port {hook_port}'
+    _rewrite_hook_commands(hooks_dst, hook_cmd)
+
+    sidecar_dst = target_dir / "sidecars"
+    if include_sidecar and (src_dir / "sidecars").is_dir():
+        if sidecar_dst.exists():
+            shutil.rmtree(sidecar_dst)
+        shutil.copytree(src_dir / "sidecars", sidecar_dst)
+        sidecar_cfg = sidecar_dst / "deskpet" / "sidecar.json"
+        if sidecar_cfg.is_file():
+            cfg = json.loads(sidecar_cfg.read_text(encoding="utf-8"))
+            cfg["command"] = sys.executable
+            cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
+            cfg["env"] = {
+                "DESKPET_PORT": str(hook_port),
+                "DESKPET_PETS_DIR": str(default_pets_dir().resolve()),
+            }
+            sidecar_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    elif not include_sidecar and sidecar_dst.exists():
+        shutil.rmtree(sidecar_dst)
+
+    print(f"Installed deskpet plugin at {target_dir}")
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="deskpet",
+        description="Lightweight PySide6 desktop pet companion.",
+    )
+    parser.add_argument(
+        "--pets-dir",
+        type=Path,
+        default=None,
+        help="Directory containing pet packs (default: ./pets).",
+    )
+    parser.add_argument(
+        "--pet",
+        default=None,
+        help="Pet id to show on startup (default: ryu-chan or first available).",
+    )
+    parser.add_argument(
+        "--no-auto",
+        action="store_true",
+        help="Disable autonomous walking and mood transitions.",
+    )
+    parser.add_argument(
+        "--hook-port",
+        type=int,
+        default=None,
+        help="Loopback HTTP bridge port (default: DESKPET_PORT or 47890).",
+    )
+    parser.add_argument(
+        "--no-bridge",
+        action="store_true",
+        help="Disable the local HTTP hook receiver when launching the pet.",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("list", help="List discovered pet packs.")
+    sub.add_parser("validate", help="Validate pet manifests and spritesheet dimensions.")
+    sub.add_parser("hook", help="Read an Antigravity hook JSON payload from stdin and exit 0.")
+
+    conv = sub.add_parser("convert", help="Convert an 8x11 spritesheet into WebP assets.")
+    conv.add_argument("input", type=Path, help="Input spritesheet path (.jpg, .png, .webp).")
+    conv.add_argument("-o", "--out-dir", type=Path, default=Path("converted_webp"))
+    conv.add_argument("--bg", choices=("auto", "black", "white", "none"), default="auto")
+    conv.add_argument("--tolerance", type=int, default=28)
+    conv.add_argument("--no-upscale", action="store_true")
+
+    inst = sub.add_parser(
+        "install-plugin",
+        help="Install Antigravity hooks and optional sidecar plugin.",
+    )
+    inst.add_argument("--target", type=Path, default=None, help="Override plugin destination.")
+    inst.add_argument(
+        "--without-sidecar",
+        action="store_true",
+        help="Install only lifecycle hooks without the sidebar sidecar.",
+    )
+    return parser
+
+
+def _load_packs_or_error(pets_dir: Path) -> dict | None:
+    try:
+        packs = discover_pets(pets_dir)
+    except ManifestError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return None
+    if not packs:
+        print(f"Error: No pets found in {pets_dir}", file=sys.stderr)
+        return None
+    return packs
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    hook_port = resolve_bridge_port(args.hook_port)
+
+    if args.command == "hook":
+        with contextlib.suppress(Exception):
+            dispatch_hook_stdin(_read_utf8_stdin(), port=hook_port)
+        return 0
+
+    if args.command == "install-plugin":
+        target = args.target or _default_plugin_target_dir()
+        return _install_plugin(
+            target,
+            include_sidecar=not args.without_sidecar,
+            hook_port=hook_port,
+        )
+
+    pets_dir = args.pets_dir or default_pets_dir()
+
+    if args.command == "convert":
+        try:
+            from deskpet.spritesheet import convert_sheet
+        except ImportError:
+            print(
+                "Error: Pillow and NumPy are required for `deskpet convert` "
+                "(install `deskpet[tools]`).",
+                file=sys.stderr,
+            )
+            return 1
+        written = convert_sheet(
+            args.input,
+            args.out_dir,
+            bg_mode=args.bg,
+            tolerance=args.tolerance,
+            no_upscale=args.no_upscale,
+        )
+        for path in written:
+            print(f"Generated: {path}")
+        return 0
+
+    packs = _load_packs_or_error(pets_dir)
+    if packs is None:
+        return 1
+
+    if args.command == "list":
+        for pet_id, pack in packs.items():
+            print(f"{pet_id}\t{pack.manifest.display_name}\t{pack.manifest.description}")
+        return 0
+
+    if args.command == "validate":
+        all_errors: list[str] = []
+        for pet_id, pack in packs.items():
+            errors = validate_pack(pack, check_dimensions=True)
+            if errors:
+                all_errors.extend(errors)
+            else:
+                print(f"OK: {pet_id} ({pack.manifest.display_name})")
+        for err in all_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1 if all_errors else 0
+
+    selected = args.pet or (DEFAULT_PET_ID if DEFAULT_PET_ID in packs else next(iter(packs)))
+    if selected not in packs:
+        print(
+            f"Error: Unknown pet '{selected}'. Available: {', '.join(packs)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    from deskpet.ui import run_app
+
+    return run_app(
+        packs,
+        selected,
+        auto_life=not args.no_auto,
+        hook_port=hook_port,
+        enable_bridge=not args.no_bridge,
+    )

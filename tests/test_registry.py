@@ -1,0 +1,61 @@
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from deskpet.models import ManifestError, PetManifest, PetPack
+from deskpet.registry import discover_pets, validate_pack
+
+
+def _write_pack(root: Path, pet_id: str, size: tuple[int, int] = (1536, 2288)) -> Path:
+    pet_dir = root / pet_id
+    pet_dir.mkdir(parents=True)
+    (pet_dir / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": pet_id,
+                "displayName": pet_id.title(),
+                "description": "Test pet",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", size, (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    return pet_dir
+
+
+def test_discover_pets_returns_sorted_packs(tmp_path: Path):
+    _write_pack(tmp_path, "kitsune")
+    _write_pack(tmp_path, "amber")
+    packs = discover_pets(tmp_path)
+    assert list(packs.keys()) == ["amber", "kitsune"]
+    assert packs["amber"].spritesheet_file.is_file()
+
+
+def test_discover_pets_raises_on_duplicate_id(tmp_path: Path):
+    _write_pack(tmp_path, "alpha")
+    dup = _write_pack(tmp_path, "beta")
+    data = json.loads((dup / "pet.json").read_text(encoding="utf-8"))
+    data["id"] = "alpha"
+    (dup / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ManifestError, match="Duplicate pet id"):
+        discover_pets(tmp_path)
+
+
+def test_validate_pack_rejects_path_traversal(tmp_path: Path):
+    pet_dir = tmp_path / "evil"
+    pet_dir.mkdir()
+    manifest = PetManifest("evil", "Evil", "bad", 2, "../outside.webp")
+    pack = PetPack(manifest, pet_dir, (pet_dir / "../outside.webp").resolve())
+    errors = validate_pack(pack, check_dimensions=False)
+    assert any("outside" in err.lower() or "escape" in err.lower() for err in errors)
+
+
+def test_validate_pack_checks_atlas_dimensions(tmp_path: Path):
+    _write_pack(tmp_path, "small", size=(100, 100))
+    pack = discover_pets(tmp_path)["small"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("1536x2288" in err for err in errors)

@@ -1,0 +1,21 @@
+name: Feature Request
+description: Suggest an improvement, new pet pack capability, or Antigravity integration feature.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What problem does this solve or what capability would you like to add?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected CLI flags, UI behavior, or pack format changes.
+  - type: markdown
+    attributes:
+      value: |
+        Note: `deskpet` keeps runtime dependencies minimal (`PySide6-Essentials` only) and keeps core behavior/hook modules Qt-free.

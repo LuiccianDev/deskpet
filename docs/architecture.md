@@ -1,0 +1,30 @@
+# Architecture
+
+`deskpet` separates domain rules, asset discovery, Antigravity event bridging, Qt rendering, and image conversion into eight focused modules under `src/deskpet/`, plus an optional standalone Antigravity plugin under `plugin/`.
+
+| Module | Responsibility | External Dependencies |
+| :--- | :--- | :--- |
+| `models.py` | `PetState` enum, `ANIMATIONS` timing table, atlas geometry (`1536x2288`, `8x11` cells of `192x208`), and `load_manifest()` validation. | Standard library only |
+| `registry.py` | `discover_pets()` and `validate_pack()` for `pets/*/pet.json` with duplicate-ID and path-traversal checks. | Standard library (lazy `Pillow` for dimension checks) |
+| `behavior.py` | Pure Qt-free `PetController` state machine handling clicks, fast-drag startle/recovery, boundary-clamped walking, `agent_busy` gating, and weighted autonomous moods. | Standard library only |
+| `hooks.py` | `map_hook_payload()`, atomic `state.json` persistence, and non-blocking `dispatch_hook_stdin()`. | Standard library only |
+| `bridge.py` | `BridgeServer` running a `127.0.0.1`-only `ThreadingHTTPServer` (`/health`, `/event`, `/character`) with 16 KiB payload limits and exclusive port binding. | Standard library only |
+| `ui.py` | `PetWindow` frameless transparent `QWidget` rendering spritesheet frames, speech bubbles, dynamic context menus, and thread-safe Qt signals from `BridgeServer`. | `PySide6-Essentials` |
+| `spritesheet.py` | Flood-fill outer background removal, 1px JPEG halo defringing, and animated WebP export driven by `ANIMATIONS`. | `Pillow`, `NumPy` (optional `tools` extra) |
+| `cli.py` | Argparse CLI entrypoint (`deskpet`, `list`, `validate`, `hook`, `install-plugin`, `convert`). | Standard library (lazy imports for `ui` and `spritesheet`) |
+
+## Decoupled Event Flow
+
+```text
+Antigravity Hook (stdin JSON)
+  -> plugin/scripts/run_hook.py -> deskpet.hooks.dispatch_hook_stdin()
+     |-- 1. Atomic write: ~/.deskpet/state.json  (read by optional Sidecar)
+     '-- 2. Best-effort POST 127.0.0.1:47890/event (read by PetWindow if running)
+```
+
+## Key Design Boundaries
+
+1. **Single source of truth (`models.py`):** Row indices, state names, and frame durations live once in `ANIMATIONS`. Neither `ui.py` nor `spritesheet.py` duplicates animation tables.
+2. **Headless-testable logic (`behavior.py`, `hooks.py`, `bridge.py`):** Core state transitions, hook mapping, and HTTP bridge handling run without Qt imports, allowing CI on Linux and Windows to test them without a display server.
+3. **Failure isolation across layers:** Hooks always exit `0` within 200 ms when `deskpet` is closed; `BridgeServer` disables itself without crashing if the port is occupied; the sidecar serves `state.json` cleanly when `deskpet` is offline.
+4. **Minimal runtime footprint:** Installing `deskpet` pulls only `PySide6-Essentials`; `Pillow` and `NumPy` are isolated behind `deskpet[tools]` and imported lazily inside `validate_pack()` and `deskpet convert`.

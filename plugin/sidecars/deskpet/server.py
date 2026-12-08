@@ -1,0 +1,312 @@
+"""Optional Antigravity sidecar HTTP server for Deskpet."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from deskpet.bridge import JsonHTTPHandler, LoopbackHTTPServer, post_bridge, probe_bridge
+from deskpet.hooks import (
+    DEFAULT_PET_ID,
+    default_state_file,
+    load_state_snapshot,
+    resolve_bridge_port,
+    update_state_snapshot,
+)
+from deskpet.models import (
+    ANIMATIONS,
+    CELL_HEIGHT,
+    CELL_WIDTH,
+    GRID_COLS,
+    ManifestError,
+    PetState,
+)
+from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+
+SIDECAR_DIR = Path(__file__).resolve().parent
+DEFAULT_SIDECAR_PORT = 47910
+
+
+def _resolve_sidecar_port(explicit_port: int | None) -> int:
+    if explicit_port is not None:
+        return explicit_port
+    raw = os.environ.get("PORT", "").strip()
+    if raw.isdigit():
+        parsed = int(raw)
+        if 1 <= parsed <= 65535:
+            return parsed
+    return DEFAULT_SIDECAR_PORT
+
+
+@dataclass
+class _SidecarContext:
+    state_file: Path
+    bridge_port: int
+    pets_dir: Path
+    index_html: bytes
+    launch_lock: threading.Lock = field(default_factory=threading.Lock)
+    last_launch_mono: float = 0.0
+    launch_proc: subprocess.Popen | None = None
+
+    def safe_discover_pets(self) -> tuple[dict, str | None]:
+        try:
+            return discover_pets(self.pets_dir), None
+        except ManifestError as exc:
+            return {}, str(exc)
+
+    def build_config_payload(self) -> dict:
+        return {
+            "cellWidth": CELL_WIDTH,
+            "cellHeight": CELL_HEIGHT,
+            "gridCols": GRID_COLS,
+            "states": {
+                state.value: {
+                    "row": spec.row,
+                    "label": spec.label,
+                    "times": list(spec.frame_times_ms),
+                }
+                for state, spec in ANIMATIONS.items()
+            },
+        }
+
+
+class SidecarHandler(JsonHTTPHandler):
+    """HTTP handler serving the sidecar UI, snapshot status, sprites, and pet launcher."""
+
+    ctx: _SidecarContext
+
+    def do_GET(self) -> None:
+        if not self._verify_loopback_request():
+            return
+
+        path = urlsplit(self.path).path
+        if path == "/":
+            self._send_bytes(200, "text/html; charset=utf-8", self.ctx.index_html)
+            return
+
+        if path == "/api/config":
+            self._send_json(200, self.ctx.build_config_payload())
+            return
+
+        if path == "/api/status":
+            packs, error = self.ctx.safe_discover_pets()
+            snap = load_state_snapshot(self.ctx.state_file)
+            health = probe_bridge(self.ctx.bridge_port)
+            snap_dict = (
+                snap.to_dict()
+                if snap
+                else {
+                    "state": PetState.IDLE.value,
+                    "message": "",
+                    "agentBusy": False,
+                    "petId": DEFAULT_PET_ID,
+                    "source": "default",
+                    "updatedAt": "",
+                }
+            )
+            if health:
+                if isinstance(health.get("petId"), str):
+                    snap_dict["petId"] = health["petId"]
+                if isinstance(health.get("state"), str):
+                    snap_dict["state"] = health["state"]
+                if "agentBusy" in health:
+                    snap_dict["agentBusy"] = bool(health["agentBusy"])
+
+            payload: dict = {
+                "desktopRunning": health is not None,
+                "snapshot": snap_dict,
+                "pets": [
+                    {"id": pid, "displayName": pack.manifest.display_name}
+                    for pid, pack in packs.items()
+                ],
+            }
+            if error:
+                payload["error"] = error
+            self._send_json(200, payload)
+            return
+
+        if path.startswith("/api/sprite/"):
+            pet_id = unquote(path.removeprefix("/api/sprite/"))
+            packs, error = self.ctx.safe_discover_pets()
+            if error:
+                self._send_json(500, {"error": error})
+                return
+            pack = packs.get(pet_id)
+            if pack is None or validate_pack(pack, check_dimensions=False):
+                self._send_json(404, {"error": "Unknown or invalid pet sprite"})
+                return
+            try:
+                self._send_bytes(200, "image/webp", pack.spritesheet_file.read_bytes())
+            except OSError as exc:
+                self._send_json(500, {"error": f"Failed to read sprite ({exc})"})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        path = urlsplit(self.path).path
+
+        if path == "/api/character":
+            data = self._read_json_object()
+            if data is None:
+                return
+            pet_id = data.get("petId")
+            if not isinstance(pet_id, str) or not pet_id.strip():
+                self._send_json(400, {"error": "Missing petId"})
+                return
+            pet_id = pet_id.strip()
+            packs, error = self.ctx.safe_discover_pets()
+            if error:
+                self._send_json(500, {"error": error})
+                return
+            if pet_id not in packs:
+                self._send_json(404, {"error": f"Unknown petId: {pet_id}"})
+                return
+            try:
+                update_state_snapshot(self.ctx.state_file, pet_id=pet_id, source="sidecar")
+            except OSError as exc:
+                self._send_json(500, {"error": f"Failed to persist state ({exc})"})
+                return
+            post_bridge(self.ctx.bridge_port, "/character", {"petId": pet_id})
+            self._send_json(200, {"ok": True, "petId": pet_id})
+            return
+
+        if path == "/api/state":
+            data = self._read_json_object()
+            if data is None:
+                return
+            try:
+                state = PetState(data.get("state", ""))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid state"})
+                return
+            raw_msg = data.get("message")
+            message = raw_msg if isinstance(raw_msg, str) else ""
+            try:
+                update_state_snapshot(
+                    self.ctx.state_file,
+                    state=state,
+                    message=message,
+                    agent_busy=False,
+                    source="sidecar",
+                )
+            except OSError as exc:
+                self._send_json(500, {"error": f"Failed to persist state ({exc})"})
+                return
+            post_bridge(
+                self.ctx.bridge_port,
+                "/event",
+                {"state": state.value, "message": message, "agentBusy": False},
+            )
+            self._send_json(200, {"ok": True, "state": state.value})
+            return
+
+        if path == "/api/launch":
+            data = self._read_json_object()
+            if data is None:
+                return
+            if probe_bridge(self.ctx.bridge_port) is not None:
+                self._send_json(200, {"ok": True, "alreadyRunning": True})
+                return
+            packs, error = self.ctx.safe_discover_pets()
+            if error or not packs:
+                self._send_json(500, {"error": error or "No valid pet packs available"})
+                return
+
+            with self.ctx.launch_lock:
+                proc = self.ctx.launch_proc
+                if (
+                    proc is not None
+                    and proc.poll() is None
+                    and (time.monotonic() - self.ctx.last_launch_mono < 3.0)
+                ):
+                    self._send_json(200, {"ok": True, "launching": True})
+                    return
+
+                snap = load_state_snapshot(self.ctx.state_file)
+                candidate = snap.pet_id if snap else DEFAULT_PET_ID
+                pet_id = (
+                    candidate
+                    if candidate in packs
+                    else (DEFAULT_PET_ID if DEFAULT_PET_ID in packs else next(iter(packs)))
+                )
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "deskpet",
+                    "--pets-dir",
+                    str(self.ctx.pets_dir),
+                    "--pet",
+                    pet_id,
+                    "--hook-port",
+                    str(self.ctx.bridge_port),
+                ]
+                popen_kwargs: dict = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+                else:
+                    popen_kwargs["start_new_session"] = True
+                try:
+                    self.ctx.launch_proc = subprocess.Popen(cmd, **popen_kwargs)
+                    self.ctx.last_launch_mono = time.monotonic()
+                except OSError as exc:
+                    self._send_json(500, {"error": f"Failed to launch deskpet ({exc})"})
+                    return
+            self._send_json(200, {"ok": True, "launched": True})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+
+def create_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    state_file: Path | None = None,
+    bridge_port: int | None = None,
+    pets_dir: Path | None = None,
+) -> LoopbackHTTPServer:
+    resolved_port = _resolve_sidecar_port(port)
+    resolved_state = state_file or default_state_file()
+    resolved_bridge = bridge_port if bridge_port is not None else resolve_bridge_port(None)
+    resolved_pets_dir = pets_dir or default_pets_dir()
+    index_html = (SIDECAR_DIR / "index.html").read_bytes()
+
+    ctx = _SidecarContext(
+        state_file=resolved_state,
+        bridge_port=resolved_bridge,
+        pets_dir=resolved_pets_dir,
+        index_html=index_html,
+    )
+    handler_cls = type("BoundSidecarHandler", (SidecarHandler,), {"ctx": ctx})
+    return LoopbackHTTPServer((host, resolved_port), handler_cls)
+
+
+def start_in_thread(server: LoopbackHTTPServer) -> threading.Thread:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return thread
+
+
+def main() -> None:
+    server = create_server()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

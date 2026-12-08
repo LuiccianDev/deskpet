@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug in deskpet, the spritesheet converter, or the Antigravity plugin.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. For security vulnerabilities, do not open a public issue; follow the private reporting instructions in `SECURITY.md`.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands, flags, or actions that trigger the issue.
+      placeholder: |
+        1. Run `.\scripts\deskpet.ps1 --pet kitsune`
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      placeholder: "e.g. 3.12.9"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      render: text

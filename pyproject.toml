@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deskpet"
+version = "0.1.0"
+description = "Lightweight PySide6 desktop pet companion with data-driven sprite packs and spritesheet tooling."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+  "PySide6-Essentials>=6.8.0",
+]
+
+[project.optional-dependencies]
+tools = [
+  "numpy>=2.0.0",
+  "pillow>=11.0.0",
+]
+dev = [
+  "deskpet[tools]",
+  "pytest>=8.0.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+deskpet = "deskpet.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/deskpet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

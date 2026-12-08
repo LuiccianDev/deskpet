@@ -1,0 +1,25 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.temp
+*~
+
+*/superpowers/
+.superpowers

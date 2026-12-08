@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify tag and package version parity
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          uv run python -c '
+          import json, os, pathlib, sys, tomllib
+          tag = os.environ["RELEASE_TAG"]
+          if not tag.startswith("v"):
+              sys.exit(f"Release tag must start with v, got: {tag}")
+          tag_ver = tag[1:]
+          py_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          pl_ver = json.loads(pathlib.Path("plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+          if not (tag_ver == py_ver == pl_ver):
+              sys.exit(f"Version mismatch: tag={tag_ver}, pyproject.toml={py_ver}, plugin.json={pl_ver}")
+          print(f"Verified version parity: {tag_ver}")
+          '
+
+      - name: Install dev dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv -e ".[dev]"
+
+      - name: Run verification suite
+        run: |
+          uv run --no-sync ruff check src tests plugin
+          uv run --no-sync ruff format --check src tests plugin
+          uv run --no-sync pytest -v
+          uv run --no-sync deskpet validate
+
+      - name: Build distribution packages
+        run: uv build
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* \
+            --title "Deskpet $RELEASE_TAG" \
+            --generate-notes

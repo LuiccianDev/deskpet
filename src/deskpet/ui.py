@@ -1,0 +1,314 @@
+"""PySide6 transparent always-on-top desktop pet window."""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
+
+from deskpet.behavior import PetController
+from deskpet.bridge import BridgeCallbacks, BridgeServer
+from deskpet.hooks import (
+    DEFAULT_BRIDGE_PORT,
+    default_state_file,
+    load_state_snapshot,
+    update_state_snapshot,
+)
+from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
+
+
+class _BridgeSignals(QObject):
+    event_received = Signal(object, str, bool)
+    character_requested = Signal(str)
+
+
+class PetWindow(QWidget):
+    """Frameless transparent desktop pet window backed by PetController."""
+
+    def __init__(
+        self,
+        packs: dict[str, PetPack],
+        initial_pet_id: str,
+        *,
+        auto_life: bool = True,
+        hook_port: int = DEFAULT_BRIDGE_PORT,
+        enable_bridge: bool = True,
+    ) -> None:
+        super().__init__()
+        self._packs = packs
+        self._pet_id = initial_pet_id
+        self._controller = PetController(auto_life=auto_life)
+        self._signals = _BridgeSignals(self)
+        self._signals.event_received.connect(self._handle_bridge_event)
+        self._signals.character_requested.connect(self.select_pet)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(240, 270)
+
+        screen_geo = QApplication.primaryScreen().availableGeometry()
+        self.move(screen_geo.right() - 264, screen_geo.bottom() - 294)
+
+        self._sheet = QPixmap()
+        self.select_pet(initial_pet_id, persist=False)
+
+        self._drag_offset: QPoint | None = None
+        self._last_drag_pos: QPoint | None = None
+        self._drag_moved = False
+        self._always_on_top = True
+
+        self._bridge: BridgeServer | None = None
+        if enable_bridge:
+            snap = load_state_snapshot(default_state_file())
+            if snap is not None and snap.agent_busy:
+                self._controller.apply_external_event(
+                    snap.state, snap.message, agent_busy=snap.agent_busy
+                )
+            callbacks = BridgeCallbacks(
+                on_event=self._emit_bridge_event,
+                on_character=self._emit_character_request,
+                get_status=self._bridge_status,
+            )
+            server = BridgeServer(callbacks, port=hook_port)
+            if server.start():
+                self._bridge = server
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.timeout.connect(self._advance_frame)
+        self._anim_timer.start(self._controller.current_frame_duration_ms())
+
+        self._bubble_timer = QTimer(self)
+        self._bubble_timer.setSingleShot(True)
+        self._bubble_timer.timeout.connect(self._clear_bubble)
+        if self._controller.bubble_text:
+            self._bubble_timer.start(2500)
+
+        self._walk_timer = QTimer(self)
+        self._walk_timer.timeout.connect(self._step_walk)
+        self._walk_timer.start(30)
+
+        self._mood_timer = QTimer(self)
+        self._mood_timer.timeout.connect(self._pick_autonomous_mood)
+        self._mood_timer.start(self._controller.next_mood_delay_ms())
+
+    def _emit_bridge_event(self, state: PetState, message: str, agent_busy: bool) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._signals.event_received.emit(state, message, agent_busy)
+
+    def _emit_character_request(self, pet_id: str) -> bool:
+        if pet_id not in self._packs:
+            return False
+        try:
+            self._signals.character_requested.emit(pet_id)
+        except RuntimeError:
+            return False
+        return True
+
+    def _bridge_status(self) -> dict:
+        return {
+            "ok": True,
+            "petId": self._pet_id,
+            "state": self._controller.state.value,
+            "agentBusy": self._controller.agent_busy,
+        }
+
+    def _handle_bridge_event(self, state: PetState, message: str, agent_busy: bool) -> None:
+        self._controller.apply_external_event(state, message, agent_busy=agent_busy)
+        self._sync_after_transition()
+
+    def stop_bridge(self) -> None:
+        if self._bridge is not None:
+            self._bridge.stop()
+            self._bridge = None
+
+    def closeEvent(self, event) -> None:
+        self.stop_bridge()
+        super().closeEvent(event)
+
+    def select_pet(self, pet_id: str, *, persist: bool = True) -> None:
+        pack = self._packs[pet_id]
+        self._pet_id = pet_id
+        self._sheet = QPixmap(str(pack.spritesheet_file))
+        if persist and self._bridge is not None:
+            with contextlib.suppress(OSError):
+                update_state_snapshot(
+                    default_state_file(),
+                    pet_id=pet_id,
+                    source="desktop",
+                )
+        self.update()
+
+    def _apply_state(self, state: PetState, message: str | None = None) -> None:
+        self._controller.set_manual_state(state, message)
+        self._sync_after_transition()
+
+    def _sync_after_transition(self) -> None:
+        self._anim_timer.start(self._controller.current_frame_duration_ms())
+        if self._controller.bubble_text:
+            self._bubble_timer.start(2500)
+        else:
+            self._bubble_timer.stop()
+        self.update()
+
+    def _advance_frame(self) -> None:
+        next_ms = self._controller.advance_frame()
+        self._anim_timer.start(next_ms)
+        self.update()
+
+    def _clear_bubble(self) -> None:
+        self._controller.clear_bubble()
+        self._anim_timer.start(self._controller.current_frame_duration_ms())
+        self.update()
+
+    def _step_walk(self) -> None:
+        if self._controller.walk_velocity == 0 or self._drag_offset is not None:
+            return
+        geo = QApplication.primaryScreen().availableGeometry()
+        step = self._controller.step_walk(self.x(), self.width(), geo.left(), geo.right())
+        self.move(step.x, self.y())
+        if step.state_changed:
+            self._sync_after_transition()
+
+    def _pick_autonomous_mood(self) -> None:
+        self._mood_timer.start(self._controller.next_mood_delay_ms())
+        chosen = self._controller.pick_autonomous_mood(is_dragging=self._drag_offset is not None)
+        if chosen is not None:
+            self._sync_after_transition()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        bubble = self._controller.bubble_text
+        if bubble:
+            painter.setPen(QColor(216, 180, 255, 175))
+            painter.setBrush(QColor(24, 20, 34, 232))
+            rect = QRect(34, 10, 172, 28)
+            painter.drawRoundedRect(rect, 10, 10)
+            painter.setPen(QColor(251, 246, 255))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, bubble)
+
+        row = ANIMATIONS[self._controller.state].row
+        src = QRect(
+            self._controller.frame_index * CELL_WIDTH,
+            row * CELL_HEIGHT,
+            CELL_WIDTH,
+            CELL_HEIGHT,
+        )
+        dst = QRect(
+            (self.width() - CELL_WIDTH) // 2,
+            self.height() - CELL_HEIGHT - 6,
+            CELL_WIDTH,
+            CELL_HEIGHT,
+        )
+        painter.drawPixmap(dst, self._sheet, src)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint()
+            self._drag_offset = gpos - self.frameGeometry().topLeft()
+            self._last_drag_pos = gpos
+            self._drag_moved = False
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._open_menu(event.globalPosition().toPoint())
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is None:
+            return
+        gpos = event.globalPosition().toPoint()
+        self._drag_moved = True
+        if self._last_drag_pos is not None:
+            delta = (gpos - self._last_drag_pos).manhattanLength()
+            if self._controller.on_drag_speed(delta):
+                self._sync_after_transition()
+        self._last_drag_pos = gpos
+        self.move(gpos - self._drag_offset)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self._drag_moved:
+                self._controller.on_click()
+                self._sync_after_transition()
+            self._drag_offset = None
+            self._last_drag_pos = None
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._controller.on_double_click()
+            self._sync_after_transition()
+
+    def _open_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+
+        char_menu = menu.addMenu("Character")
+        char_group = QActionGroup(char_menu)
+        char_group.setExclusive(True)
+        for pet_id, pack in self._packs.items():
+            act = QAction(pack.manifest.display_name, char_menu, checkable=True)
+            act.setChecked(self._pet_id == pet_id)
+            act.triggered.connect(lambda _checked=False, pid=pet_id: self.select_pet(pid))
+            char_group.addAction(act)
+            char_menu.addAction(act)
+
+        menu.addSeparator()
+        state_group = QActionGroup(menu)
+        state_group.setExclusive(True)
+        for state, spec in ANIMATIONS.items():
+            act = QAction(spec.label, menu, checkable=True)
+            act.setChecked(self._controller.state == state)
+            act.triggered.connect(lambda _checked=False, s=state: self._apply_state(s))
+            state_group.addAction(act)
+            menu.addAction(act)
+
+        menu.addSeparator()
+        auto_act = QAction("Autonomous Life", menu, checkable=True)
+        auto_act.setChecked(self._controller.auto_life)
+        auto_act.triggered.connect(lambda checked: setattr(self._controller, "auto_life", checked))
+        menu.addAction(auto_act)
+
+        top_act = QAction("Always on Top", menu, checkable=True)
+        top_act.setChecked(self._always_on_top)
+        top_act.triggered.connect(self._toggle_top)
+        menu.addAction(top_act)
+
+        quit_act = QAction("Quit", menu)
+        quit_act.triggered.connect(QApplication.quit)
+        menu.addAction(quit_act)
+        menu.exec(pos)
+
+    def _toggle_top(self, checked: bool) -> None:
+        self._always_on_top = checked
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
+        self.show()
+
+
+def run_app(
+    packs: dict[str, PetPack],
+    initial_pet_id: str,
+    *,
+    auto_life: bool = True,
+    hook_port: int = DEFAULT_BRIDGE_PORT,
+    enable_bridge: bool = True,
+) -> int:
+    """Start the Qt application event loop for the selected pet pack."""
+    app = QApplication(sys.argv[:1])
+    window = PetWindow(
+        packs,
+        initial_pet_id,
+        auto_life=auto_life,
+        hook_port=hook_port,
+        enable_bridge=enable_bridge,
+    )
+    app.aboutToQuit.connect(window.stop_bridge)
+    window.show()
+    try:
+        return app.exec()
+    finally:
+        window.stop_bridge()

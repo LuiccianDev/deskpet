@@ -1,0 +1,8 @@
+{
+  "id": "aqua-maid",
+  "displayName": "Aqua Maid",
+  "description": "A blue-haired chibi maid companion.",
+  "spriteVersionNumber": 2,
+  "spritesheetPath": "spritesheet.webp",
+  "author": "David"
+}
