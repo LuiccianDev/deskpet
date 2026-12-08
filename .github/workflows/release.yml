@@ -35,7 +35,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          uv run python -c '
+          uv run --no-project --python 3.12 python -c '
           import json, os, pathlib, sys, tomllib
           tag = os.environ["RELEASE_TAG"]
           if not tag.startswith("v"):
@@ -50,7 +50,7 @@ jobs:
 
       - name: Install dev dependencies
         run: |
-          uv venv --python 3.12 .venv
+          uv venv --clear --python 3.12 .venv
           uv pip install --python .venv -e ".[dev]"
 
       - name: Run verification suite
