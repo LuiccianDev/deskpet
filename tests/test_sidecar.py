@@ -212,3 +212,13 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_resolves_antigravity_web_port_env(monkeypatch):
+    mod = _load_sidecar_module()
+    monkeypatch.setenv("PORT", "48001")
+    monkeypatch.setenv("ANTIGRAVITY_SIDECAR_WEB_PORT", "48002")
+    assert mod._resolve_sidecar_port(None) == 48002
+    monkeypatch.delenv("ANTIGRAVITY_SIDECAR_WEB_PORT")
+    assert mod._resolve_sidecar_port(None) == 48001
+    assert mod._resolve_sidecar_port(49999) == 49999

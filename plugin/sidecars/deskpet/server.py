@@ -36,11 +36,12 @@ DEFAULT_SIDECAR_PORT = 47910
 def _resolve_sidecar_port(explicit_port: int | None) -> int:
     if explicit_port is not None:
         return explicit_port
-    raw = os.environ.get("PORT", "").strip()
-    if raw.isdigit():
-        parsed = int(raw)
-        if 1 <= parsed <= 65535:
-            return parsed
+    for env_name in ("ANTIGRAVITY_SIDECAR_WEB_PORT", "PORT"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw.isdigit():
+            parsed = int(raw)
+            if 1 <= parsed <= 65535:
+                return parsed
     return DEFAULT_SIDECAR_PORT
 
 
