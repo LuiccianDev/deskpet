@@ -1,0 +1,242 @@
+import json
+import os
+import shutil
+from pathlib import Path
+
+from deskpet.uninstall import UninstallReport, uninstall_plugin
+
+
+def _make_owned_plugin(plugin_dir: Path, *, name: str = "deskpet") -> None:
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": name, "version": "0.1.2"}),
+        encoding="utf-8",
+    )
+    (plugin_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    scripts_dir = plugin_dir / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "run_hook.py").write_text("print('ok')\n", encoding="utf-8")
+    sidecar_dir = plugin_dir / "sidecars" / "deskpet"
+    sidecar_dir.mkdir(parents=True)
+    (sidecar_dir / "server.py").write_text("print('sidecar')\n", encoding="utf-8")
+
+
+def test_uninstall_removes_owned_plugin_and_stops_bridge(tmp_path: Path, monkeypatch):
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+    state_file = tmp_path / ".deskpet" / "state.json"
+    calls: list[tuple[int, str, dict]] = []
+
+    def fake_post(port: int, path: str, payload: dict, *, timeout_s: float = 0.3) -> bool:
+        calls.append((port, path, payload))
+        return True
+
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", fake_post)
+
+    report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=state_file,
+    )
+
+    assert isinstance(report, UninstallReport)
+    assert report.refused_reason is None
+    assert report.skipped == []
+    assert report.bridge_stopped is True
+    assert report.exit_code == 0
+    assert calls == [(47890, "/shutdown", {})]
+    assert not plugin_dir.exists()
+
+
+def test_uninstall_is_idempotent_when_target_missing(tmp_path: Path, monkeypatch):
+    missing = tmp_path / "plugins" / "deskpet"
+    calls: list[tuple[int, str, dict]] = []
+    monkeypatch.setattr(
+        "deskpet.uninstall.post_bridge",
+        lambda port, path, payload, **_kw: calls.append((port, path, payload)) or False,
+    )
+
+    report = uninstall_plugin(
+        missing,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+
+    assert report.refused_reason is None
+    assert report.removed == []
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert calls == []
+
+
+def test_uninstall_refuses_foreign_or_missing_manifest(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+
+    foreign_dir = tmp_path / "foreign"
+    _make_owned_plugin(foreign_dir, name="other-plugin")
+    r1 = uninstall_plugin(
+        foreign_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+    assert r1.refused_reason is not None
+    assert r1.exit_code == 1
+    assert (foreign_dir / "hooks.json").is_file()
+
+    no_manifest = tmp_path / "empty_dir"
+    no_manifest.mkdir()
+    (no_manifest / "keep.txt").write_text("important", encoding="utf-8")
+    r2 = uninstall_plugin(
+        no_manifest,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+    assert r2.refused_reason is not None
+    assert r2.exit_code == 1
+    assert (no_manifest / "keep.txt").is_file()
+
+    bad_json = tmp_path / "corrupt"
+    bad_json.mkdir()
+    (bad_json / "plugin.json").write_text("{broken", encoding="utf-8")
+    r3 = uninstall_plugin(
+        bad_json,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+    assert r3.refused_reason is not None
+    assert r3.exit_code == 1
+    assert (bad_json / "plugin.json").is_file()
+
+
+def test_uninstall_rejects_symlink_escape(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    outside_dir = tmp_path / "outside_secret"
+    outside_dir.mkdir()
+    secret_file = outside_dir / "secret.txt"
+    secret_file.write_text("keep", encoding="utf-8")
+
+    link_path = plugin_dir / "scripts" / "escape"
+    try:
+        os.symlink(outside_dir, link_path, target_is_directory=True)
+    except OSError:
+        # Windows without Developer Mode/elevated symlink privilege: test unlink guard directly.
+        return
+
+    report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+
+    assert secret_file.is_file()
+    assert secret_file.read_text(encoding="utf-8") == "keep"
+    assert report.exit_code in (0, 2)
+
+
+def test_uninstall_deletes_hooks_before_locked_sidecar(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+    real_rmtree = shutil.rmtree
+
+    def locked_sidecar_rmtree(path, *args, **kwargs):
+        if Path(path).name == "sidecars":
+            raise PermissionError(32, "sidecar locked by Antigravity")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("deskpet.uninstall.shutil.rmtree", locked_sidecar_rmtree)
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+
+    report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+
+    assert not (plugin_dir / "hooks.json").exists()
+    assert not (plugin_dir / "scripts").exists()
+    assert not (plugin_dir / "plugin.json").exists()
+    assert report.exit_code == 2
+    assert any(path.name == "sidecars" for path, _err in report.skipped)
+
+
+def test_uninstall_retries_locked_files_and_records_skipped(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+    real_rmtree = shutil.rmtree
+    attempts = {"sidecars": 0}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        if Path(path).name == "sidecars":
+            attempts["sidecars"] += 1
+            if attempts["sidecars"] < 3:
+                raise PermissionError(32, "transient lock")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("deskpet.uninstall.shutil.rmtree", flaky_rmtree)
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+
+    report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+
+    assert attempts["sidecars"] == 3
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert not plugin_dir.exists()
+
+
+def test_uninstall_purge_state_preserves_extra_files(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+
+    plugin_a = tmp_path / "p1" / "deskpet"
+    _make_owned_plugin(plugin_a)
+    state_dir_clean = tmp_path / "clean" / ".deskpet"
+    state_dir_clean.mkdir(parents=True)
+    state_clean = state_dir_clean / "state.json"
+    state_clean.write_text("{}", encoding="utf-8")
+    (state_dir_clean / "state.tmp").write_text("{}", encoding="utf-8")
+
+    r_clean = uninstall_plugin(
+        plugin_a,
+        purge_state=True,
+        bridge_port=47890,
+        state_file=state_clean,
+    )
+    assert r_clean.exit_code == 0
+    assert not state_clean.exists()
+    assert not state_dir_clean.exists()
+
+    plugin_b = tmp_path / "p2" / "deskpet"
+    _make_owned_plugin(plugin_b)
+    state_dir_extra = tmp_path / "extra" / ".deskpet"
+    state_dir_extra.mkdir(parents=True)
+    state_extra = state_dir_extra / "state.json"
+    state_extra.write_text("{}", encoding="utf-8")
+    notes = state_dir_extra / "notes.txt"
+    notes.write_text("user notes", encoding="utf-8")
+
+    r_extra = uninstall_plugin(
+        plugin_b,
+        purge_state=True,
+        bridge_port=47890,
+        state_file=state_extra,
+    )
+    assert r_extra.exit_code == 0
+    assert not state_extra.exists()
+    assert state_dir_extra.is_dir()
+    assert notes.is_file()

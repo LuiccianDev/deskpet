@@ -82,6 +82,7 @@ See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/b
 | `deskpet validate` | Validate all `pet.json` manifests and `1536x2288` spritesheet dimensions. |
 | `deskpet hook` | Read an Antigravity hook JSON payload from `stdin`, persist `state.json`, notify the bridge, and exit `0`. |
 | `deskpet install-plugin [--target DIR] [--without-sidecar]` | Install the Antigravity hooks plugin and optional sidecar. |
+| `deskpet uninstall-plugin [--target DIR] [--purge-state]` | Safely remove the Antigravity plugin (and optionally `~/.deskpet/state.json`). |
 | `deskpet convert INPUT [-o OUT_DIR] [--bg {auto,black,white,none}] [--tolerance N] [--no-upscale]` | Convert an `8x11` spritesheet into a `1536x2288` atlas and 9 animated WebP files (requires `deskpet[tools]`). |
 
 <details>

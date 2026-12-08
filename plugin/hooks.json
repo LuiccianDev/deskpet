@@ -4,14 +4,14 @@
       {
         "type": "command",
         "command": "python scripts/run_hook.py",
-        "timeout": 5
+        "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "python scripts/run_hook.py",
-        "timeout": 5
+        "timeout": 10
       }
     ],
     "PreToolUse": [
@@ -21,7 +21,7 @@
           {
             "type": "command",
             "command": "python scripts/run_hook.py",
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }
@@ -33,7 +33,7 @@
           {
             "type": "command",
             "command": "python scripts/run_hook.py",
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }
@@ -42,14 +42,14 @@
       {
         "type": "command",
         "command": "python scripts/run_hook.py",
-        "timeout": 5
+        "timeout": 10
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "python scripts/run_hook.py",
-        "timeout": 5
+        "timeout": 10
       }
     ]
   }

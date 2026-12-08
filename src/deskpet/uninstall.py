@@ -1,0 +1,229 @@
+"""Safe, idempotent Antigravity plugin and state uninstaller."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import stat
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from deskpet.bridge import post_bridge
+
+_RETRY_ATTEMPTS = 3
+_RETRY_DELAY_S = 0.1
+
+
+@dataclass(frozen=True)
+class UninstallReport:
+    """Outcome summary produced by uninstall_plugin()."""
+
+    target: Path
+    removed: list[Path] = field(default_factory=list)
+    skipped: list[tuple[Path, str]] = field(default_factory=list)
+    bridge_stopped: bool = False
+    refused_reason: str | None = None
+
+    @property
+    def exit_code(self) -> int:
+        if self.refused_reason:
+            return 1
+        if self.skipped:
+            return 2
+        return 0
+
+
+def _verify_ownership(target_dir: Path) -> str | None:
+    if target_dir.is_symlink():
+        return f"Refusing to remove symlinked directory: {target_dir}"
+    if not target_dir.is_dir():
+        return f"Target is not a directory: {target_dir}"
+    manifest_path = target_dir / "plugin.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return f"Refusing to remove {target_dir}: missing deskpet plugin.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"Refusing to remove {target_dir}: unreadable plugin.json ({exc})"
+    if not isinstance(data, dict) or data.get("name") != "deskpet":
+        return f"Refusing to remove {target_dir}: plugin.json is not owned by deskpet"
+    return None
+
+
+def _clear_readonly(_func, path: str, exc: BaseException) -> None:
+    if isinstance(exc, PermissionError):
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+
+
+def _unlink_nested_symlinks(root: Path) -> None:
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            candidate = current / dname
+            if candidate.is_symlink():
+                candidate.unlink(missing_ok=True)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            candidate = current / fname
+            if candidate.is_symlink():
+                candidate.unlink(missing_ok=True)
+
+
+def _remove_file_with_retry(
+    path: Path,
+    resolved_root: Path | None,
+    removed: list[Path],
+    skipped: list[tuple[Path, str]],
+) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        try:
+            path.unlink()
+            removed.append(path)
+        except OSError as exc:
+            skipped.append((path, str(exc)))
+        return
+    if resolved_root is not None and not path.resolve().is_relative_to(resolved_root):
+        skipped.append((path, "Path escapes target plugin directory"))
+        return
+
+    last_exc: OSError | None = None
+    for attempt in range(_RETRY_ATTEMPTS):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            path.unlink()
+            removed.append(path)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt < _RETRY_ATTEMPTS - 1:
+                time.sleep(_RETRY_DELAY_S)
+    skipped.append((path, str(last_exc)))
+
+
+def _remove_tree_with_retry(
+    path: Path,
+    resolved_root: Path,
+    removed: list[Path],
+    skipped: list[tuple[Path, str]],
+) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        try:
+            path.unlink()
+            removed.append(path)
+        except OSError as exc:
+            skipped.append((path, str(exc)))
+        return
+    if not path.resolve().is_relative_to(resolved_root):
+        skipped.append((path, "Directory escapes target plugin directory"))
+        return
+
+    _unlink_nested_symlinks(path)
+    last_exc: OSError | None = None
+    for attempt in range(_RETRY_ATTEMPTS):
+        try:
+            shutil.rmtree(path, onexc=_clear_readonly)
+            removed.append(path)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt < _RETRY_ATTEMPTS - 1:
+                time.sleep(_RETRY_DELAY_S)
+    skipped.append((path, str(last_exc)))
+
+
+def _purge_state_dir(
+    state_file: Path,
+    removed: list[Path],
+    skipped: list[tuple[Path, str]],
+) -> None:
+    _remove_file_with_retry(state_file, None, removed, skipped)
+    parent = state_file.parent
+    if not parent.is_dir() or parent.is_symlink():
+        return
+
+    env_dir = os.environ.get("DESKPET_DATA_DIR", "").strip()
+    is_owned_dir = parent.name == ".deskpet" or (
+        bool(env_dir) and parent.resolve() == Path(env_dir).resolve()
+    )
+    if not is_owned_dir:
+        return
+
+    entries = list(parent.iterdir())
+    if any(entry.suffix != ".tmp" for entry in entries):
+        return
+    for tmp_entry in entries:
+        _remove_file_with_retry(tmp_entry, parent.resolve(), removed, skipped)
+    if not any(parent.iterdir()):
+        try:
+            parent.rmdir()
+            removed.append(parent)
+        except OSError as exc:
+            skipped.append((parent, str(exc)))
+
+
+def uninstall_plugin(
+    target_dir: Path,
+    *,
+    purge_state: bool,
+    bridge_port: int,
+    state_file: Path,
+) -> UninstallReport:
+    """Safely remove the deskpet Antigravity plugin and optionally purge state."""
+    removed: list[Path] = []
+    skipped: list[tuple[Path, str]] = []
+
+    if not target_dir.exists() and not target_dir.is_symlink():
+        if purge_state:
+            _purge_state_dir(state_file, removed, skipped)
+        return UninstallReport(target=target_dir, removed=removed, skipped=skipped)
+
+    refusal = _verify_ownership(target_dir)
+    if refusal is not None:
+        return UninstallReport(target=target_dir, refused_reason=refusal)
+
+    bridge_stopped = post_bridge(bridge_port, "/shutdown", {})
+    resolved_root = target_dir.resolve()
+
+    # Remove hooks.json first so Antigravity stops firing hooks even if sidecars stay locked.
+    ordered_names = ("hooks.json", "scripts", "plugin.json", "sidecars")
+    for name in ordered_names:
+        entry = target_dir / name
+        if entry.is_dir() and not entry.is_symlink():
+            _remove_tree_with_retry(entry, resolved_root, removed, skipped)
+        else:
+            _remove_file_with_retry(entry, resolved_root, removed, skipped)
+
+    if target_dir.is_dir():
+        for leftover in sorted(target_dir.iterdir()):
+            if leftover.is_dir() and not leftover.is_symlink():
+                _remove_tree_with_retry(leftover, resolved_root, removed, skipped)
+            else:
+                _remove_file_with_retry(leftover, resolved_root, removed, skipped)
+
+        if not any(target_dir.iterdir()):
+            try:
+                target_dir.rmdir()
+                removed.append(target_dir)
+            except OSError as exc:
+                skipped.append((target_dir, str(exc)))
+
+    if purge_state:
+        _purge_state_dir(state_file, removed, skipped)
+
+    return UninstallReport(
+        target=target_dir,
+        removed=removed,
+        skipped=skipped,
+        bridge_stopped=bridge_stopped,
+    )
