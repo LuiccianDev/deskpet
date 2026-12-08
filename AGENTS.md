@@ -29,6 +29,8 @@ Repository guidance for AI coding agents working in `deskpet`.
 
 - **Hook UTF-8 & HTTP safety:** `hooks.py` and `plugin/scripts/run_hook.py` must decode `sys.stdin.buffer` as UTF-8 (`errors="replace"`), retry `os.replace()` briefly on `PermissionError`, and drain bounded bodies on early HTTP errors in `BridgeServer` to avoid `WinError 10054`.
 - **`uv` `pythonw.exe` shim:** On Windows, `.venv\Scripts\pythonw.exe` is a launcher shim that exits immediately after spawning the base Python process; do not monitor the shim PID for liveness.
+- **Windows console & multi-monitor UI:** Sidecar subprocess launches on `os.name == "nt"` must combine `CREATE_NO_WINDOW | DETACHED_PROCESS` via `getattr`. `PetWindow._step_walk()` must use `(self.screen() or QApplication.primaryScreen()).availableGeometry()` with a `None` guard.
+- **Default branch & authorship:** The default branch on `LuiccianDev/deskpet` is `master` (never `main`). Apply Dependabot updates directly on `master` under the owner's authorship and close the bot PR rather than merging bot commits.
 - **Root `README.md` links:** Because `pyproject.toml` is at the repository root, `docs-craft` (`check_docs.py`) flags relative links in `README.md` (`REGISTRY_RELATIVE_LINK`); use absolute HTTPS URLs there.
 
 ## Verification Commands
