@@ -60,7 +60,10 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
         assert data["desktopRunning"] is False
         assert data["snapshot"]["state"] == "coding"
         assert data["snapshot"]["petId"] == "amber"
-        assert any(p["id"] == "kitsune" for p in data["pets"])
+        assert any(
+            p["id"] == "kitsune" and isinstance(p["description"], str) and "author" in p
+            for p in data["pets"]
+        )
 
         char_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/character",
@@ -183,10 +186,18 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
         return DummyProc()
 
     monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
-    monkeypatch.setattr(mod.os, "name", "nt")
+    monkeypatch.setattr(mod, "_is_windows", lambda: True)
     monkeypatch.setattr(mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(mod.subprocess, "DETACHED_PROCESS", 0x00000008, raising=False)
     monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    fake_scripts = tmp_path / "Scripts"
+    fake_scripts.mkdir()
+    fake_py = fake_scripts / "python.exe"
+    fake_pyw = fake_scripts / "pythonw.exe"
+    fake_py.write_text("", encoding="utf-8")
+    fake_pyw.write_text("", encoding="utf-8")
+    monkeypatch.setattr(mod.sys, "executable", str(fake_py))
 
     srv = mod.create_server(
         host="127.0.0.1",
@@ -207,7 +218,8 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
         with urllib.request.urlopen(req, timeout=2) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         assert payload["ok"] is True
-        assert captured["kwargs"]["creationflags"] == (0x08000000 | 0x00000008)
+        assert captured["cmd"][0] == str(fake_pyw)
+        assert captured["kwargs"]["creationflags"] == 0x08000000
     finally:
         srv.shutdown()
         srv.server_close()
@@ -222,3 +234,212 @@ def test_sidecar_resolves_antigravity_web_port_env(monkeypatch):
     monkeypatch.delenv("ANTIGRAVITY_SIDECAR_WEB_PORT")
     assert mod._resolve_sidecar_port(None) == 48001
     assert mod._resolve_sidecar_port(49999) == 49999
+
+
+def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    calls: list[dict] = []
+
+    class ShimProc:
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        calls.append({"cmd": cmd, "kwargs": kwargs})
+        return ShimProc()
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod, "_is_windows", lambda: False)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp1:
+            p1 = json.loads(resp1.read().decode("utf-8"))
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp2:
+            p2 = json.loads(resp2.read().decode("utf-8"))
+
+        assert p1.get("launched") is True
+        assert p2.get("launching") is True
+        assert len(calls) == 1
+        assert calls[0]["kwargs"].get("start_new_session") is True
+        assert "creationflags" not in calls[0]["kwargs"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    posted: list[tuple[int, str, dict]] = []
+    launched: list[list[str]] = []
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(
+        mod,
+        "post_bridge",
+        lambda port, path, payload: posted.append((port, path, payload)) or True,
+    )
+    monkeypatch.setattr(
+        mod.subprocess,
+        "Popen",
+        lambda cmd, **_kwargs: launched.append(cmd) or object(),
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        r1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(r1, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+
+        recall_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(recall_req, timeout=2) as resp:
+            recall_payload = json.loads(resp.read().decode("utf-8"))
+        assert recall_payload == {"ok": True, "recalled": True}
+        assert posted == [(47890, "/shutdown", {})]
+
+        r2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(r2, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+        assert len(launched) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_status_includes_antigravity_theme(tmp_path: Path):
+    mod = _load_sidecar_module()
+    theme_file = tmp_path / "app_storage.json"
+    theme_file.write_text(
+        json.dumps({"theme-preset-dark": "Dracula", "hubSurfaceBackgroundColor": "#282A36"}),
+        encoding="utf-8",
+    )
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+        theme_file=theme_file,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["theme"] == {
+            "background": "#282a36",
+            "foreground": "#f8f8f2",
+            "accent": "#bd93f9",
+            "preset": "Dracula",
+        }
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_status_theme_fallback(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+        theme_file=tmp_path / "missing_app_storage.json",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["theme"] == {
+            "background": "#18191c",
+            "foreground": "#e4e6eb",
+            "accent": "#4da8da",
+            "preset": "Default",
+        }
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

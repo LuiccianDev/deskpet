@@ -7,130 +7,1219 @@
 <style>
   :root {
     color-scheme: dark;
-    --bg: #16141f;
-    --panel: #211d2d;
-    --border: #38314c;
-    --ink: #f5f2fb;
-    --quiet: #ada2c4;
-    --accent: #9b7dff;
+    --ide-bg: #18191c;
+    --ide-fg: #e4e6eb;
+    --ide-accent: #4da8da;
+    --bg: var(--ide-bg);
+    --surface: color-mix(in srgb, var(--ide-bg) 92%, var(--ide-fg) 8%);
+    --surface-hover: color-mix(in srgb, var(--ide-bg) 85%, var(--ide-fg) 15%);
+    --stage-bg: var(--ide-bg);
+    --c1: var(--ide-accent);
+    --c2: color-mix(in srgb, var(--ide-accent) 65%, var(--ide-fg));
+    --c3: color-mix(in srgb, var(--ide-bg) 45%, var(--ide-accent));
+    --depth-alpha: 0.78;
+    --border: color-mix(in srgb, var(--ide-bg) 82%, var(--ide-fg) 18%);
+    --border-strong: color-mix(in srgb, var(--ide-bg) 68%, var(--ide-fg) 32%);
+    --ink: var(--ide-fg);
+    --muted: color-mix(in srgb, var(--ide-fg) 62%, var(--ide-bg));
+    --dim: color-mix(in srgb, var(--ide-fg) 40%, var(--ide-bg));
+    --ok: #4ade80;
+    --radius: 4px;
   }
-  * { box-sizing: border-box; }
-  body {
+
+  * {
+    box-sizing: border-box;
     margin: 0;
-    padding: 14px;
+    padding: 0;
+  }
+
+  html, body {
+    height: 100%;
     background: var(--bg);
     color: var(--ink);
-    font: 13px/1.45 system-ui, sans-serif;
+    font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 14px;
-    display: grid;
-    gap: 12px;
-  }
-  .header {
+
+  .sidebar {
+    min-height: 100%;
     display: flex;
-    justify-content: space-between;
+    flex-direction: column;
+    background: var(--bg);
+  }
+
+  .topbar {
+    display: flex;
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
   }
-  .badge {
+
+  .brand {
     font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 999px;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink);
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 7px;
     border: 1px solid var(--border);
-    color: var(--quiet);
+    border-radius: var(--radius);
+    background: var(--surface);
   }
+
+  .badge::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--dim);
+    flex-shrink: 0;
+  }
+
   .badge.on {
-    color: #9bf6c3;
-    border-color: #2f7a55;
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
   }
+
+  .badge.on::before {
+    background: var(--ok);
+  }
+
   .stage {
-    height: 230px;
+    position: relative;
+    height: 220px;
+    width: 100%;
+    background: var(--stage-bg);
+    border-bottom: 1px solid var(--border);
+    overflow: hidden;
     display: grid;
     place-items: center;
-    border-radius: 10px;
-    background: radial-gradient(circle at 50% 60%, #2a243b, #191624);
-    border: 1px solid var(--border);
-    position: relative;
+    user-select: none;
+    transition: background-color 180ms ease;
+    flex-shrink: 0;
   }
+
+  .stage.static-glow::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(58% 68% at 24% 104%, color-mix(in srgb, var(--c1) 82%, transparent), transparent 72%),
+      radial-gradient(64% 78% at 52% 106%, color-mix(in srgb, var(--c2) 86%, transparent), transparent 70%),
+      radial-gradient(58% 68% at 78% 104%, color-mix(in srgb, var(--c3) 82%, transparent), transparent 72%);
+    opacity: var(--glow-alpha);
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+
+  #ambient-gl {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+
+  .stage[data-backdrop="solid"] #ambient-gl,
+  .stage.static-glow #ambient-gl {
+    display: none;
+  }
+
+  #pet {
+    position: relative;
+    z-index: 2;
+    cursor: pointer;
+    image-rendering: auto;
+    transition: opacity 180ms ease;
+  }
+
+  #pet.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .roaming-note {
+    position: absolute;
+    z-index: 2;
+    text-align: center;
+    padding: 0 20px;
+    color: var(--muted);
+    font-size: 11px;
+    display: grid;
+    gap: 3px;
+  }
+
+  .roaming-note strong {
+    color: var(--ink);
+    font-weight: 500;
+    font-size: 12px;
+  }
+
+  .roaming-note[hidden] {
+    display: none;
+  }
+
   .bubble {
     position: absolute;
-    top: 10px;
-    padding: 4px 10px;
-    border-radius: 10px;
-    background: rgba(20, 18, 28, 0.92);
-    border: 1px solid var(--accent);
-    font-size: 12px;
-  }
-  .controls {
-    display: grid;
-    gap: 8px;
-  }
-  select, button {
-    background: var(--bg);
+    top: 8px;
+    left: 8px;
+    z-index: 3;
+    max-width: calc(100% - 16px);
+    padding: 3px 8px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    border: 1px solid var(--border-strong);
     color: var(--ink);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 7px 10px;
-    font: inherit;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+
+  .tab-btn {
+    position: relative;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 8px 10px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: color 120ms ease;
   }
-  button.primary {
-    background: var(--accent);
-    color: #130f1e;
-    border-color: transparent;
-    font-weight: 600;
+
+  .tab-btn:hover {
+    color: var(--ink);
   }
-  .states {
+
+  .tab-btn.active {
+    color: var(--ink);
+  }
+
+  .tab-btn.active::after {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 0;
+    height: 1.5px;
+    background: var(--ide-accent);
+  }
+
+  .swatch-preview {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .swatch-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  }
+
+  .body {
+    padding: 12px 14px 14px;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+  }
+
+  .tab-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .tab-panel[hidden] {
+    display: none;
+  }
+
+  .section {
+    display: grid;
     gap: 6px;
   }
-  .states button {
-    flex: 1 1 auto;
-    padding: 5px 8px;
+
+  .label {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .select-wrap {
+    position: relative;
+  }
+
+  .select-wrap::after {
+    content: "";
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--muted);
+    border-bottom: 1.5px solid var(--muted);
+    transform: translateY(-65%) rotate(45deg);
+    pointer-events: none;
+  }
+
+  select, input[type="text"], button {
+    font: inherit;
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    outline: none;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  select {
+    width: 100%;
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 6px 28px 6px 10px;
+    cursor: pointer;
+  }
+
+  select:hover, input[type="text"]:hover {
+    border-color: var(--border-strong);
+  }
+
+  select:focus, input[type="text"]:focus {
+    border-color: var(--ide-accent);
+  }
+
+  .pet-meta {
+    font-size: 11px;
+    color: var(--dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .grid-3 button,
+  .backdrop-row button,
+  .custom-head button {
+    padding: 6px 6px;
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .grid-3 button:hover,
+  .backdrop-row button:hover,
+  .custom-head button:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+    border-color: var(--border-strong);
+  }
+
+  .grid-3 button.active,
+  .backdrop-row button.active {
+    background: color-mix(in srgb, var(--ide-accent) 16%, var(--surface));
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--ide-accent) 55%, var(--border));
+    font-weight: 500;
+  }
+
+  details.more {
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+  }
+
+  details.more summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  details.more summary::-webkit-details-marker {
+    display: none;
+  }
+
+  details.more summary:hover {
+    color: var(--ink);
+  }
+
+  details.more summary::after {
+    content: "+";
+    font-size: 13px;
+    line-height: 1;
+    color: var(--dim);
+  }
+
+  details.more[open] summary::after {
+    content: "\2212";
+  }
+
+  details.more .grid-3 {
+    margin-top: 8px;
+  }
+
+  .msg-form {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .msg-form input {
+    width: 100%;
+    padding: 6px 32px 6px 10px;
+    font-size: 11px;
+    min-width: 0;
+  }
+
+  .msg-form input::placeholder {
+    color: var(--dim);
+  }
+
+  .msg-form button {
+    position: absolute;
+    right: 3px;
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--muted);
     font-size: 12px;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+
+  .msg-form button:hover {
+    color: var(--ink);
+    background: var(--surface-hover);
+  }
+
+  .backdrop-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr auto;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .color-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    min-width: 32px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: border-color 120ms ease;
+  }
+
+  .color-chip:hover {
+    border-color: var(--border-strong);
+  }
+
+  .color-chip input[type="color"] {
+    width: 22px;
+    height: 20px;
+    border: none;
+    padding: 0;
+    background: none;
+    cursor: pointer;
+  }
+
+  .color-chip input[type="color"]::-webkit-color-swatch-wrapper {
+    padding: 0;
+  }
+
+  .color-chip input[type="color"]::-webkit-color-swatch {
+    border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+    border-radius: 2px;
+  }
+
+  .custom-palette {
+    display: grid;
+    gap: 6px;
+  }
+
+  .custom-palette[hidden] {
+    display: none;
+  }
+
+  .custom-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .custom-head span {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .custom-head button {
+    padding: 3px 8px;
+    font-size: 10px;
+  }
+
+  .custom-swatches {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .custom-swatches .color-chip {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 3px 6px;
+  }
+
+  .custom-swatches .color-chip span {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .bg-presets {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .bg-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .bg-dot {
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    cursor: pointer;
+  }
+
+  .bg-dot.ide-dot {
+    width: auto;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius);
+    font-size: 10px;
+    color: var(--muted);
+    background: var(--surface);
+  }
+
+  .bg-dot.active {
+    border-color: var(--ide-accent);
+    color: var(--ink);
+  }
+
+  .depth-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    justify-content: flex-end;
+  }
+
+  .depth-control[hidden] {
+    display: none;
+  }
+
+  .depth-control span {
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .depth-control input[type="range"] {
+    width: 86px;
+    height: 4px;
+    accent-color: var(--ide-accent);
+    cursor: pointer;
+  }
+
+  .footer {
+    margin-top: auto;
+    padding-top: 4px;
+  }
+
+  button.primary {
+    width: 100%;
+    padding: 7px 12px;
+    background: var(--ide-accent);
+    color: #0e1116;
+    border-color: var(--ide-accent);
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  button.primary:hover {
+    filter: brightness(1.08);
+  }
+
+  button.primary.running {
+    background: var(--surface);
+    color: var(--ink);
+    border-color: var(--border-strong);
+  }
+
+  button.primary.running:hover {
+    filter: none;
+    background: var(--surface-hover);
   }
 </style>
 </head>
 <body>
-<main class="card">
-  <div class="header">
-    <strong>Deskpet</strong>
+<div class="sidebar">
+  <header class="topbar">
+    <span class="brand">Deskpet</span>
     <span id="desktop-badge" class="badge">Desktop offline</span>
-  </div>
-  <div class="stage">
+  </header>
+
+  <section id="stage" class="stage" data-backdrop="aurora">
+    <canvas id="ambient-gl" aria-hidden="true"></canvas>
     <div id="bubble" class="bubble" hidden></div>
-    <canvas id="pet" width="192" height="208"></canvas>
+    <canvas id="pet" width="192" height="208" title="Click: Happy | Double-click: Focus"></canvas>
+    <div id="roaming-note" class="roaming-note" hidden>
+      <strong>Active on desktop</strong>
+      <span>Synced with hooks and panel controls</span>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Deskpet views">
+    <button type="button" class="tab-btn active" data-tab="control" role="tab" aria-selected="true">Control</button>
+    <button type="button" class="tab-btn" data-tab="appearance" role="tab" aria-selected="false">
+      <span>Stage</span>
+      <span class="swatch-preview" aria-hidden="true">
+        <span id="dot-c1" class="swatch-dot"></span>
+        <span id="dot-c2" class="swatch-dot"></span>
+        <span id="dot-c3" class="swatch-dot"></span>
+      </span>
+    </button>
+  </nav>
+
+  <div class="body">
+    <div id="panel-control" class="tab-panel" role="tabpanel">
+      <div class="section">
+        <label class="label" for="pet-select">Companion</label>
+        <div class="select-wrap">
+          <select id="pet-select" aria-label="Select pet"></select>
+        </div>
+        <div id="pet-meta" class="pet-meta"></div>
+      </div>
+
+      <div class="section">
+        <span class="label">Behavior</span>
+        <div id="state-buttons" class="grid-3"></div>
+      </div>
+
+      <form id="msg-form" class="msg-form">
+        <input id="msg-input" type="text" maxlength="48" placeholder="Send bubble message..." autocomplete="off">
+        <button type="submit" title="Send">↵</button>
+      </form>
+
+      <details class="more">
+        <summary>More actions</summary>
+        <div id="action-buttons" class="grid-3"></div>
+      </details>
+    </div>
+
+    <div id="panel-appearance" class="tab-panel" role="tabpanel" hidden>
+      <div class="section">
+        <span class="label">Palette</span>
+        <div id="palette-modes" class="grid-3">
+          <button type="button" data-palette="character" title="Colors sampled from active companion">Character</button>
+          <button type="button" data-palette="ide" title="Harmonized with active Antigravity theme">IDE Theme</button>
+          <button type="button" data-palette="custom" title="Define your own 3-color palette">Custom</button>
+        </div>
+      </div>
+
+      <div id="custom-palette" class="custom-palette" hidden>
+        <div class="custom-head">
+          <span>Custom colors</span>
+          <button id="copy-char-palette" type="button">Match Pet</button>
+        </div>
+        <div class="custom-swatches">
+          <label class="color-chip" title="Horizon glow">
+            <input id="custom-c1" type="color" value="#4da8da">
+            <span id="hex-c1">#4da8da</span>
+          </label>
+          <label class="color-chip" title="Mid dune">
+            <input id="custom-c2" type="color" value="#7aa2f7">
+            <span id="hex-c2">#7aa2f7</span>
+          </label>
+          <label class="color-chip" title="Foreground dune">
+            <input id="custom-c3" type="color" value="#2e3440">
+            <span id="hex-c3">#2e3440</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="section">
+        <span class="label">Backdrop</span>
+        <div id="backdrop-modes" class="backdrop-row">
+          <button type="button" data-backdrop="aurora">Aurora</button>
+          <button type="button" data-backdrop="glow">Glow</button>
+          <button type="button" data-backdrop="solid">Solid</button>
+          <label class="color-chip" title="Stage base color">
+            <input id="bg-color" type="color" value="#18191c" aria-label="Background color">
+          </label>
+        </div>
+
+        <div class="bg-presets">
+          <div class="bg-dots" aria-label="Background presets">
+            <button type="button" class="bg-dot ide-dot" data-bg="auto" title="Sync with Antigravity theme">IDE</button>
+            <button type="button" class="bg-dot" data-bg="#090a0e" style="background:#090a0e" title="Void"></button>
+            <button type="button" class="bg-dot" data-bg="#14161d" style="background:#14161d" title="Slate"></button>
+            <button type="button" class="bg-dot" data-bg="#1b1826" style="background:#1b1826" title="Dusk"></button>
+          </div>
+          <label id="depth-control" class="depth-control">
+            <span>Glow</span>
+            <input id="depth-range" type="range" min="30" max="150" value="105">
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <button id="launch-btn" class="primary" type="button">Release to Desktop</button>
+    </div>
   </div>
-  <div class="controls">
-    <select id="pet-select" aria-label="Select pet"></select>
-    <div id="state-buttons" class="states"></div>
-    <button id="launch-btn" class="primary" type="button">Launch Desktop Pet</button>
-  </div>
-</main>
+</div>
+
 <script>
+const stage = document.getElementById('stage');
+const glCanvas = document.getElementById('ambient-gl');
 const canvas = document.getElementById('pet');
 const ctx = canvas.getContext('2d');
 const bubble = document.getElementById('bubble');
 const badge = document.getElementById('desktop-badge');
 const petSelect = document.getElementById('pet-select');
+const petMeta = document.getElementById('pet-meta');
 const stateButtons = document.getElementById('state-buttons');
+const actionButtons = document.getElementById('action-buttons');
 const launchBtn = document.getElementById('launch-btn');
+const roamingNote = document.getElementById('roaming-note');
+const msgForm = document.getElementById('msg-form');
+const msgInput = document.getElementById('msg-input');
+const dotC1 = document.getElementById('dot-c1');
+const dotC2 = document.getElementById('dot-c2');
+const dotC3 = document.getElementById('dot-c3');
+const customPaletteBox = document.getElementById('custom-palette');
+const copyCharPaletteBtn = document.getElementById('copy-char-palette');
+const customInputs = [
+  document.getElementById('custom-c1'),
+  document.getElementById('custom-c2'),
+  document.getElementById('custom-c3'),
+];
+const customHexes = [
+  document.getElementById('hex-c1'),
+  document.getElementById('hex-c2'),
+  document.getElementById('hex-c3'),
+];
+const bgColorInput = document.getElementById('bg-color');
+const depthControl = document.getElementById('depth-control');
+const depthRange = document.getElementById('depth-range');
+
+const PRIMARY_STATES = ['idle', 'coding', 'review', 'waiting', 'failed', 'waving'];
+const ACTION_STATES = [
+  {key: 'jumping', short: 'Happy'},
+  {key: 'running_left', short: 'Walk \u25c0'},
+  {key: 'running_right', short: 'Walk \u25b6'},
+];
+
+const FALLBACK_PALETTE = ['#38bdf8', '#fb923c', '#c084fc'];
+const PREFS_KEY = 'deskpet.stagePrefs.v3';
+
+const STATE_DYNAMICS = {
+  idle:          {speed: 0.80, intensity: 1.00, spread: 1.00, drift: 0.00, alert: 0.00},
+  coding:        {speed: 1.55, intensity: 1.24, spread: 1.18, drift: 0.25, alert: 0.00},
+  review:        {speed: 1.05, intensity: 1.12, spread: 1.12, drift: 0.10, alert: 0.00},
+  waiting:       {speed: 0.50, intensity: 0.80, spread: 0.90, drift: 0.00, alert: 0.00},
+  failed:        {speed: 1.75, intensity: 1.26, spread: 1.16, drift: 0.00, alert: 0.55},
+  waving:        {speed: 1.25, intensity: 1.16, spread: 1.10, drift: 0.12, alert: 0.00},
+  jumping:       {speed: 1.50, intensity: 1.28, spread: 1.24, drift: 0.00, alert: 0.00},
+  running_left:  {speed: 1.45, intensity: 1.18, spread: 1.12, drift: -0.95, alert: 0.00},
+  running_right: {speed: 1.45, intensity: 1.18, spread: 1.12, drift: 0.95, alert: 0.00},
+};
+
+for (const btn of document.querySelectorAll('.tab-btn')) {
+  btn.addEventListener('click', () => {
+    const target = btn.dataset.tab;
+    for (const b of document.querySelectorAll('.tab-btn')) {
+      const isCurrent = b.dataset.tab === target;
+      b.classList.toggle('active', isCurrent);
+      b.setAttribute('aria-selected', String(isCurrent));
+    }
+    document.getElementById('panel-control').hidden = target !== 'control';
+    document.getElementById('panel-appearance').hidden = target !== 'appearance';
+  });
+}
+
+function loadPrefs() {
+  const defaults = {
+    paletteMode: 'character',
+    customColors: [...FALLBACK_PALETTE],
+    backdropMode: 'aurora',
+    bgColor: 'auto',
+    depth: 105,
+  };
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    if (['ide', 'character', 'custom'].includes(parsed.paletteMode)) {
+      defaults.paletteMode = parsed.paletteMode;
+    }
+    if (Array.isArray(parsed.customColors) && parsed.customColors.length === 3 &&
+        parsed.customColors.every((c) => /^#[0-9a-fA-F]{6}$/.test(c))) {
+      defaults.customColors = parsed.customColors;
+    }
+    if (['aurora', 'glow', 'solid'].includes(parsed.backdropMode)) {
+      defaults.backdropMode = parsed.backdropMode;
+    }
+    if (parsed.bgColor === 'auto' || (typeof parsed.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.bgColor))) {
+      defaults.bgColor = parsed.bgColor;
+    }
+    if (typeof parsed.depth === 'number' && parsed.depth >= 30 && parsed.depth <= 150) {
+      defaults.depth = parsed.depth;
+    }
+  } catch {
+  }
+  return defaults;
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+  }
+}
+
+const prefs = loadPrefs();
+const extractedPalettes = new Map();
+let ideTheme = {
+  background: '#18191c',
+  foreground: '#e4e6eb',
+  accent: '#4da8da',
+  preset: 'Default',
+};
+let lastThemeKey = '';
 
 const sheet = new Image();
 let config = {cellWidth: 192, cellHeight: 208, gridCols: 8, states: {}};
 let loadedPetId = '';
 let loaded = false;
 let currentState = 'idle';
+let desktopRunning = false;
+let agentBusy = false;
+let petsById = new Map();
 let elapsed = 0;
 let prevTime = null;
 let prevCell = null;
 let lastPetKey = '';
 let mutating = false;
+let clickTimer = null;
+
+function hexToRgb01(hex) {
+  const clean = hex.replace('#', '');
+  const n = parseInt(clean, 16);
+  if (Number.isNaN(n)) return [0.094, 0.098, 0.110];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function mixHex(hexA, hexB, weightB) {
+  const a = hexToRgb01(hexA);
+  const b = hexToRgb01(hexB);
+  const toByte = (v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0');
+  const t = Math.min(1, Math.max(0, weightB));
+  return `#${toByte(a[0] * (1 - t) + b[0] * t)}${toByte(a[1] * (1 - t) + b[1] * t)}${toByte(a[2] * (1 - t) + b[2] * t)}`;
+}
+
+function rgb01ToHsl(r, g, b) {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      default: h = (r - g) / d + 4; break;
+    }
+    h /= 6;
+  }
+  return [h, s, l];
+}
+
+function hslToHex(h, s, l) {
+  const hue = ((h % 1) + 1) % 1;
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  function ch(t) {
+    let x = t;
+    if (x < 0) x += 1;
+    if (x > 1) x -= 1;
+    if (x < 1 / 6) return p + (q - p) * 6 * x;
+    if (x < 1 / 2) return q;
+    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+    return p;
+  }
+  const toByte = (v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0');
+  return `#${toByte(ch(hue + 1 / 3))}${toByte(ch(hue))}${toByte(ch(hue - 1 / 3))}`;
+}
+
+function extractCharacterPalette(img) {
+  try {
+    const cw = Math.min(img.naturalWidth || 192, config.cellWidth || 192);
+    const ch = Math.min(img.naturalHeight || 208, config.cellHeight || 208);
+    if (cw <= 0 || ch <= 0) return [...FALLBACK_PALETTE];
+
+    const sample = document.createElement('canvas');
+    sample.width = 64;
+    sample.height = 64;
+    const sctx = sample.getContext('2d');
+    if (!sctx) return [...FALLBACK_PALETTE];
+    sctx.drawImage(img, 0, 0, cw, ch, 0, 0, 64, 64);
+    const pixels = sctx.getImageData(0, 0, 64, 64).data;
+
+    const bins = new Map();
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i + 3] < 150) continue;
+      const r = pixels[i] / 255;
+      const g = pixels[i + 1] / 255;
+      const b = pixels[i + 2] / 255;
+      const [h, s, l] = rgb01ToHsl(r, g, b);
+      if (l < 0.12 || l > 0.90 || s < 0.14) continue;
+      let w = Math.pow(s, 1.35) * Math.max(0.08, 1.0 - Math.abs(l - 0.54) * 1.1);
+      if (h >= 0.02 && h <= 0.10 && l > 0.72 && s < 0.65) {
+        w *= 0.25;
+      }
+      const bk = Math.floor(h * 18) % 18;
+      const cur = bins.get(bk) || [0, 0, 0, 0];
+      cur[0] += r * w;
+      cur[1] += g * w;
+      cur[2] += b * w;
+      cur[3] += w;
+      bins.set(bk, cur);
+    }
+
+    const ranked = Array.from(bins.values()).sort((a, b) => b[3] - a[3]);
+    if (ranked.length === 0) return [...FALLBACK_PALETTE];
+    const maxWeight = ranked[0][3];
+
+    const picked = [];
+    for (const [sr, sg, sb, sw] of ranked) {
+      if (sw < maxWeight * 0.06) continue;
+      const [h, s, l] = rgb01ToHsl(sr / sw, sg / sw, sb / sw);
+      const tooClose = picked.some(([ph]) => Math.min(Math.abs(h - ph), 1 - Math.abs(h - ph)) < 0.075);
+      if (tooClose) continue;
+      picked.push([h, Math.min(0.95, Math.max(0.70, s * 1.15)), Math.min(0.66, Math.max(0.52, l))]);
+      if (picked.length === 3) break;
+    }
+
+    const [h0, s0] = picked[0];
+    if (picked.length === 1) {
+      picked.push([(h0 + 0.07) % 1, Math.min(0.95, Math.max(0.75, s0)), 0.62]);
+    }
+    if (picked.length === 2) {
+      picked.push([(h0 - 0.11 + 1) % 1, Math.min(0.92, Math.max(0.74, s0)), 0.60]);
+    }
+    return picked.map(([h, s, l]) => hslToHex(h, s, l));
+  } catch {
+    return [...FALLBACK_PALETTE];
+  }
+}
+
+function ideDerivedPalette() {
+  const [h, s, l] = rgb01ToHsl(...hexToRgb01(ideTheme.accent));
+  return [
+    hslToHex(h - 0.12, Math.max(0.70, s), Math.min(0.68, Math.max(0.54, l))),
+    ideTheme.accent,
+    hslToHex(h + 0.14, Math.max(0.70, s), Math.min(0.66, Math.max(0.52, l))),
+  ];
+}
+
+function activePaletteHexes() {
+  if (prefs.paletteMode === 'custom') return prefs.customColors;
+  if (prefs.paletteMode === 'character') return extractedPalettes.get(loadedPetId) || ideDerivedPalette();
+  return ideDerivedPalette();
+}
+
+function activeStageBgHex() {
+  return prefs.bgColor === 'auto' ? ideTheme.background : prefs.bgColor;
+}
+
+function applyStageUI() {
+  const palette = activePaletteHexes();
+  const stageBg = activeStageBgHex();
+  const rootStyle = document.documentElement.style;
+  rootStyle.setProperty('--ide-bg', ideTheme.background);
+  rootStyle.setProperty('--ide-fg', ideTheme.foreground);
+  rootStyle.setProperty('--ide-accent', ideTheme.accent);
+  rootStyle.setProperty('--stage-bg', stageBg);
+  rootStyle.setProperty('--c1', palette[0]);
+  rootStyle.setProperty('--c2', palette[1]);
+  rootStyle.setProperty('--c3', palette[2]);
+  rootStyle.setProperty('--glow-alpha', String(Math.min(1, (prefs.depth / 100) * 0.72)));
+
+  dotC1.style.background = palette[0];
+  dotC2.style.background = palette[1];
+  dotC3.style.background = palette[2];
+
+  for (const btn of document.querySelectorAll('#palette-modes [data-palette]')) {
+    btn.classList.toggle('active', btn.dataset.palette === prefs.paletteMode);
+  }
+  for (const btn of document.querySelectorAll('#backdrop-modes [data-backdrop]')) {
+    btn.classList.toggle('active', btn.dataset.backdrop === prefs.backdropMode);
+  }
+  for (const dot of document.querySelectorAll('.bg-dot')) {
+    dot.classList.toggle('active', dot.dataset.bg.toLowerCase() === prefs.bgColor.toLowerCase());
+  }
+
+  customPaletteBox.hidden = prefs.paletteMode !== 'custom';
+  for (let i = 0; i < 3; i++) {
+    customInputs[i].value = prefs.customColors[i];
+    customHexes[i].textContent = prefs.customColors[i].toLowerCase();
+  }
+
+  bgColorInput.value = stageBg;
+  depthRange.value = String(prefs.depth);
+  depthControl.hidden = prefs.backdropMode === 'solid';
+
+  stage.dataset.backdrop = prefs.backdropMode;
+  stage.classList.toggle('static-glow', prefs.backdropMode === 'glow' || (prefs.backdropMode === 'aurora' && !renderAmbient));
+}
+
+function initAmbientGL() {
+  const gl = glCanvas.getContext('webgl', {alpha: false, antialias: false, depth: false, preserveDrawingBuffer: false});
+  if (!gl) return null;
+
+  let contextLost = false;
+  glCanvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    contextLost = true;
+    stage.classList.add('static-glow');
+  });
+
+  const vsSrc = `
+    attribute vec2 a_pos;
+    varying vec2 v_uv;
+    void main() {
+      v_uv = a_pos * 0.5 + 0.5;
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }
+  `;
+
+  const fsSrc = `
+    precision mediump float;
+    varying vec2 v_uv;
+    uniform float u_time;
+    uniform float u_drift;
+    uniform float u_intensity;
+    uniform float u_spread;
+    uniform vec3 u_base;
+    uniform vec3 u_c1;
+    uniform vec3 u_c2;
+    uniform vec3 u_c3;
+
+    float plume(vec2 uv, float cx, float width, float reach) {
+      float dx = uv.x - cx;
+      float bell = exp(-(dx * dx) / max(0.015, width * width));
+      float h = max(0.06, reach * (0.42 + 0.58 * bell));
+      float vert = exp(-max(0.0, uv.y) / h);
+      return bell * vert;
+    }
+
+    void main() {
+      vec2 uv = v_uv;
+      float t = u_time;
+      float sway = u_drift * 0.18;
+
+      float cx1 = 0.24 + 0.14 * sin(t * 0.62 + sway);
+      float cx2 = 0.51 + 0.16 * cos(t * 0.47 - sway * 0.8);
+      float cx3 = 0.77 + 0.14 * sin(t * 0.74 + 1.5 + sway * 1.1);
+
+      float wave = 0.03 * sin(uv.x * 7.5 + t * 1.1 + u_drift)
+                 + 0.02 * cos(uv.x * 12.0 - t * 0.85);
+      vec2 wuv = vec2(uv.x, max(0.0, uv.y - wave * (1.0 - uv.y)));
+
+      float k1 = plume(wuv, cx1, 0.24, 0.24 * u_spread);
+      float k2 = plume(wuv, cx2, 0.26, 0.30 * u_spread);
+      float k3 = plume(wuv, cx3, 0.24, 0.24 * u_spread);
+
+      float rim = exp(-wuv.y * 13.5) * (0.65 + 0.35 * sin(uv.x * 6.0 + t * 0.9));
+      float sideMask = smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
+
+      vec3 aurora = u_c1 * k1 + u_c2 * k2 + u_c3 * k3;
+      float energy = k1 + k2 + k3;
+      vec3 normTint = aurora / max(0.25, energy);
+      vec3 coreMist = mix(normTint, vec3(1.0), 0.36) * rim * 0.58;
+
+      vec3 radiance = (aurora * 1.05 + coreMist) * u_intensity * (0.48 + 0.52 * sideMask);
+      vec3 color = 1.0 - (1.0 - u_base) * exp(-radiance * 1.45);
+      gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    }
+  `;
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+  }
+
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return null;
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  const loc = {
+    time: gl.getUniformLocation(prog, 'u_time'),
+    drift: gl.getUniformLocation(prog, 'u_drift'),
+    intensity: gl.getUniformLocation(prog, 'u_intensity'),
+    spread: gl.getUniformLocation(prog, 'u_spread'),
+    base: gl.getUniformLocation(prog, 'u_base'),
+    c1: gl.getUniformLocation(prog, 'u_c1'),
+    c2: gl.getUniformLocation(prog, 'u_c2'),
+    c3: gl.getUniformLocation(prog, 'u_c3'),
+  };
+
+  let shaderTime = 0;
+  let driftPhase = 0;
+  const initColors = FALLBACK_PALETTE.map(hexToRgb01);
+  const cur = {
+    speed: 0.80,
+    intensity: 1.0,
+    spread: 1.0,
+    base: hexToRgb01(activeStageBgHex()),
+    c1: [...initColors[0]],
+    c2: [...initColors[1]],
+    c3: [...initColors[2]],
+  };
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(1, Math.floor(stage.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(stage.clientHeight * dpr));
+    if (glCanvas.width !== w || glCanvas.height !== h) {
+      glCanvas.width = w;
+      glCanvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+
+  resize();
+  new ResizeObserver(resize).observe(stage);
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  return function renderGL(dtSec) {
+    if (contextLost || prefs.backdropMode !== 'aurora') return;
+    const dyn = STATE_DYNAMICS[currentState] || STATE_DYNAMICS.idle;
+    const palette = activePaletteHexes().map(hexToRgb01);
+    const baseTarget = hexToRgb01(activeStageBgHex());
+    const k = Math.min(1, dtSec * 4.5);
+    const boost = agentBusy ? 1.15 : 1.0;
+    const roamedFactor = desktopRunning ? 0.82 : 1.0;
+    const glowScale = (prefs.depth / 100) * roamedFactor;
+
+    const alertColor = [0.96, 0.25, 0.37];
+    const targetC1 = palette[0];
+    const targetC2 = palette[1];
+    const targetC3 = dyn.alert > 0
+      ? [0, 1, 2].map((i) => lerp(palette[2][i], alertColor[i], dyn.alert))
+      : palette[2];
+
+    cur.speed = lerp(cur.speed, dyn.speed * boost, k);
+    cur.intensity = lerp(cur.intensity, dyn.intensity * glowScale, k);
+    cur.spread = lerp(cur.spread, dyn.spread, k);
+
+    for (let i = 0; i < 3; i++) {
+      cur.base[i] = lerp(cur.base[i], baseTarget[i], k);
+      cur.c1[i] = lerp(cur.c1[i], targetC1[i], k);
+      cur.c2[i] = lerp(cur.c2[i], targetC2[i], k);
+      cur.c3[i] = lerp(cur.c3[i], targetC3[i], k);
+    }
+
+    shaderTime += dtSec * cur.speed;
+    driftPhase += dtSec * dyn.drift * 2.2;
+    gl.uniform1f(loc.time, shaderTime);
+    gl.uniform1f(loc.drift, driftPhase);
+    gl.uniform1f(loc.intensity, cur.intensity);
+    gl.uniform1f(loc.spread, cur.spread);
+    gl.uniform3fv(loc.base, cur.base);
+    gl.uniform3fv(loc.c1, cur.c1);
+    gl.uniform3fv(loc.c2, cur.c2);
+    gl.uniform3fv(loc.c3, cur.c3);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+}
+
+const renderAmbient = initAmbientGL();
+applyStageUI();
 
 function setSprite(petId) {
   if (!petId || petId === loadedPetId) return;
@@ -138,13 +1227,38 @@ function setSprite(petId) {
   loaded = false;
   prevCell = null;
   sheet.src = `/api/sprite/${encodeURIComponent(petId)}`;
+  applyStageUI();
 }
 
-sheet.onload = () => { loaded = true; };
+sheet.onload = () => {
+  loaded = true;
+  if (loadedPetId && !extractedPalettes.has(loadedPetId)) {
+    extractedPalettes.set(loadedPetId, extractCharacterPalette(sheet));
+  }
+  applyStageUI();
+};
 sheet.onerror = () => {
   loaded = false;
   loadedPetId = '';
 };
+
+function syncActiveButtons() {
+  for (const btn of document.querySelectorAll('[data-state]')) {
+    btn.classList.toggle('active', btn.dataset.state === currentState);
+  }
+}
+
+function updatePetMeta(petId) {
+  const info = petsById.get(petId);
+  if (!info) {
+    petMeta.textContent = '';
+    return;
+  }
+  const parts = [];
+  if (info.description) parts.push(info.description);
+  if (info.author) parts.push(`by ${info.author}`);
+  petMeta.textContent = parts.join(' \u00b7 ');
+}
 
 async function loadConfig() {
   const res = await fetch('/api/config');
@@ -152,16 +1266,30 @@ async function loadConfig() {
   config = await res.json();
   canvas.width = config.cellWidth;
   canvas.height = config.cellHeight;
+
   stateButtons.innerHTML = '';
-  for (const key of ['idle', 'coding', 'review', 'waiting', 'failed']) {
+  for (const key of PRIMARY_STATES) {
     const spec = config.states[key];
     if (!spec) continue;
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = spec.label;
+    btn.dataset.state = key;
+    btn.textContent = key === 'waving' ? 'Wave' : spec.label;
     btn.addEventListener('click', () => postMutation('/api/state', {state: key}));
     stateButtons.appendChild(btn);
   }
+
+  actionButtons.innerHTML = '';
+  for (const item of ACTION_STATES) {
+    if (!config.states[item.key]) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.state = item.key;
+    btn.textContent = item.short;
+    btn.addEventListener('click', () => postMutation('/api/state', {state: item.key}));
+    actionButtons.appendChild(btn);
+  }
+  syncActiveButtons();
 }
 
 async function postMutation(url, payload) {
@@ -175,6 +1303,9 @@ async function postMutation(url, payload) {
     if (res.ok) {
       await pollStatus(true);
     }
+    return res.ok;
+  } catch {
+    return false;
   } finally {
     mutating = false;
   }
@@ -188,14 +1319,33 @@ async function pollStatus(force = false) {
     const data = await res.json();
     if (mutating && !force) return;
 
-    badge.textContent = data.desktopRunning ? 'Desktop active' : 'Desktop offline';
-    badge.classList.toggle('on', Boolean(data.desktopRunning));
-    launchBtn.textContent = data.desktopRunning ? 'Desktop Pet Running' : 'Launch Desktop Pet';
+    if (data.theme && typeof data.theme.background === 'string') {
+      const themeKey = `${data.theme.background}|${data.theme.foreground}|${data.theme.accent}|${data.theme.preset || ''}`;
+      if (themeKey !== lastThemeKey) {
+        lastThemeKey = themeKey;
+        ideTheme = data.theme;
+        applyStageUI();
+      }
+    }
+
+    const wasRunning = desktopRunning;
+    desktopRunning = Boolean(data.desktopRunning);
+    badge.textContent = desktopRunning ? 'Desktop active' : 'Desktop offline';
+    badge.classList.toggle('on', desktopRunning);
+
+    launchBtn.textContent = desktopRunning ? 'Recall to Panel' : 'Release to Desktop';
+    launchBtn.classList.toggle('running', desktopRunning);
+    canvas.classList.toggle('hidden', desktopRunning);
+    roamingNote.hidden = !desktopRunning;
+    if (wasRunning && !desktopRunning) {
+      prevCell = null;
+    }
 
     if (Array.isArray(data.pets)) {
-      const petKey = data.pets.map((p) => `${p.id}:${p.displayName}`).join('|');
+      const petKey = data.pets.map((p) => `${p.id}:${p.displayName}:${p.description || ''}:${p.author || ''}`).join('|');
       if (petKey !== lastPetKey) {
         lastPetKey = petKey;
+        petsById = new Map(data.pets.map((p) => [p.id, p]));
         petSelect.innerHTML = '';
         for (const p of data.pets) {
           petSelect.add(new Option(p.displayName, p.id));
@@ -204,18 +1354,24 @@ async function pollStatus(force = false) {
     }
 
     const snap = data.snapshot || {};
+    agentBusy = Boolean(snap.agentBusy);
+
     const validIds = Array.from(petSelect.options, (o) => o.value);
     const activePet = validIds.includes(snap.petId) ? snap.petId : (validIds[0] || '');
     if (activePet) {
       petSelect.value = activePet;
       setSprite(activePet);
+      updatePetMeta(activePet);
     }
+
     if (snap.state && snap.state in config.states && snap.state !== currentState) {
       currentState = snap.state;
       elapsed = 0;
       prevCell = null;
+      syncActiveButtons();
     }
-    if (snap.message) {
+
+    if (snap.message && !desktopRunning) {
       bubble.textContent = snap.message;
       bubble.hidden = false;
     } else {
@@ -228,40 +1384,133 @@ async function pollStatus(force = false) {
 petSelect.addEventListener('change', () => {
   const petId = petSelect.value;
   setSprite(petId);
+  updatePetMeta(petId);
   postMutation('/api/character', {petId});
 });
 
-launchBtn.addEventListener('click', () => postMutation('/api/launch', {}));
+canvas.addEventListener('click', () => {
+  if (clickTimer !== null) clearTimeout(clickTimer);
+  clickTimer = setTimeout(() => {
+    clickTimer = null;
+    postMutation('/api/state', {state: 'jumping', message: 'Yay~!'});
+  }, 220);
+});
+
+canvas.addEventListener('dblclick', () => {
+  if (clickTimer !== null) {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+  }
+  postMutation('/api/state', {state: 'coding', message: 'Focus mode!'});
+});
+
+msgForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = msgInput.value.trim();
+  if (!text) return;
+  msgInput.value = '';
+  await postMutation('/api/state', {state: currentState, message: text});
+});
+
+launchBtn.addEventListener('click', () =>
+  postMutation(desktopRunning ? '/api/recall' : '/api/launch', {})
+);
+
+for (const btn of document.querySelectorAll('#palette-modes [data-palette]')) {
+  btn.addEventListener('click', () => {
+    prefs.paletteMode = btn.dataset.palette;
+    savePrefs();
+    applyStageUI();
+  });
+}
+
+for (let i = 0; i < 3; i++) {
+  customInputs[i].addEventListener('input', () => {
+    prefs.customColors[i] = customInputs[i].value.toLowerCase();
+    prefs.paletteMode = 'custom';
+    savePrefs();
+    applyStageUI();
+  });
+}
+
+copyCharPaletteBtn.addEventListener('click', () => {
+  const charPalette = extractedPalettes.get(loadedPetId) || ideDerivedPalette();
+  prefs.customColors = [...charPalette];
+  prefs.paletteMode = 'custom';
+  savePrefs();
+  applyStageUI();
+});
+
+for (const btn of document.querySelectorAll('#backdrop-modes [data-backdrop]')) {
+  btn.addEventListener('click', () => {
+    prefs.backdropMode = btn.dataset.backdrop;
+    savePrefs();
+    applyStageUI();
+  });
+}
+
+bgColorInput.addEventListener('input', () => {
+  prefs.bgColor = bgColorInput.value.toLowerCase();
+  savePrefs();
+  applyStageUI();
+});
+
+for (const dot of document.querySelectorAll('.bg-dot')) {
+  dot.addEventListener('click', () => {
+    prefs.bgColor = dot.dataset.bg.toLowerCase();
+    savePrefs();
+    applyStageUI();
+  });
+}
+
+depthRange.addEventListener('input', () => {
+  prefs.depth = Number(depthRange.value);
+  savePrefs();
+  applyStageUI();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    prevTime = null;
+  }
+});
 
 function tick(now) {
-  if (loaded && prevTime !== null) {
-    const spec = config.states[currentState];
-    if (spec && spec.times.length > 0) {
-      elapsed += Math.min(80, Math.max(0, now - prevTime));
-      const total = spec.times.reduce((a, b) => a + b, 0);
-      elapsed %= total;
-      let t = elapsed;
-      let col = 0;
-      while (t >= spec.times[col] && col < spec.times.length - 1) t -= spec.times[col++];
-      const cell = spec.row * config.gridCols + col;
-      if (cell !== prevCell) {
-        ctx.clearRect(0, 0, config.cellWidth, config.cellHeight);
-        ctx.drawImage(
-          sheet,
-          col * config.cellWidth,
-          spec.row * config.cellHeight,
-          config.cellWidth,
-          config.cellHeight,
-          0,
-          0,
-          config.cellWidth,
-          config.cellHeight,
-        );
-        prevCell = cell;
+  if (!document.hidden) {
+    const dtMs = prevTime === null ? 16 : Math.min(80, Math.max(0, now - prevTime));
+    if (renderAmbient && prefs.backdropMode === 'aurora') {
+      renderAmbient(dtMs / 1000);
+    }
+
+    if (loaded && !desktopRunning && prevTime !== null) {
+      const spec = config.states[currentState];
+      if (spec && spec.times.length > 0) {
+        elapsed += dtMs;
+        const total = spec.times.reduce((a, b) => a + b, 0);
+        elapsed %= total;
+        let t = elapsed;
+        let col = 0;
+        while (t >= spec.times[col] && col < spec.times.length - 1) t -= spec.times[col++];
+        const cell = spec.row * config.gridCols + col;
+        if (cell !== prevCell) {
+          ctx.clearRect(0, 0, config.cellWidth, config.cellHeight);
+          ctx.drawImage(
+            sheet,
+            col * config.cellWidth,
+            spec.row * config.cellHeight,
+            config.cellWidth,
+            config.cellHeight,
+            0,
+            0,
+            config.cellWidth,
+            config.cellHeight,
+          );
+          prevCell = cell;
+        }
       }
     }
+    prevTime = now;
   }
-  prevTime = now;
   requestAnimationFrame(tick);
 }
 

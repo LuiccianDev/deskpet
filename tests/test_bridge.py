@@ -136,3 +136,40 @@ def test_bridge_handles_port_in_use_and_out_of_range_gracefully():
         assert second.start() is False
     finally:
         first.stop()
+
+
+def test_bridge_shutdown_endpoint_invokes_on_quit_and_enforces_json():
+    quit_calls = []
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0)
+    assert server.start() is True
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True}
+        assert quit_calls == [True]
+
+        bad_ct = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_ct, timeout=2)
+            raise AssertionError("expected 415")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 415
+    finally:
+        server.stop()

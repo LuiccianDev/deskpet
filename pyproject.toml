@@ -1,6 +1,6 @@
 [project]
 name = "deskpet"
-version = "0.1.1"
+version = "0.1.2"
 description = "Lightweight PySide6 desktop pet companion with data-driven sprite packs and spritesheet tooling."
 readme = "README.md"
 license = "MIT"
@@ -41,6 +41,9 @@ dev = [
 
 [project.scripts]
 deskpet = "deskpet.cli:main"
+
+[project.gui-scripts]
+deskpetw = "deskpet.cli:gui_main"
 
 [project.urls]
 Homepage = "https://github.com/LuiccianDev/deskpet"

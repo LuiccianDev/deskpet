@@ -6,8 +6,8 @@
 | :--- | :--- | :--- |
 | Desktop only | `deskpet` | Runs standalone with autonomous walking, mouse reactions, and right-click pet switching. Pass `--no-bridge` to skip opening the local HTTP port. |
 | Hooks + Desktop (no sidecar) | `hooks.json` + `deskpet` | Antigravity lifecycle hooks update `deskpet` live on `127.0.0.1:47890` and write `~/.deskpet/state.json`. No sidebar panel is installed. |
-| Hooks + Sidecar (desktop closed) | `hooks.json` + `sidecars/deskpet` | Hooks persist `~/.deskpet/state.json` and exit `0` immediately when `deskpet` is closed. The sidecar panel stays live and lets you click **Launch Desktop Pet** anytime. |
-| Full integration | `hooks.json` + `sidecars/deskpet` + `deskpet` | Both the Antigravity `aux_pane` sidecar and the floating `PySide6-Essentials` pet stay synced via `state.json` and the loopback bridge. |
+| Hooks + Sidecar (desktop closed) | `hooks.json` + `sidecars/deskpet` | Hooks persist `~/.deskpet/state.json` and exit `0` immediately when `deskpet` is closed. The sidecar panel stays live and lets you click **Release to Desktop** anytime. |
+| Full integration | `hooks.json` + `sidecars/deskpet` + `deskpet` | Both the Antigravity `aux_pane` sidecar and the floating `PySide6-Essentials` pet stay synced via `state.json` and the loopback bridge, with **Release to Desktop** / **Recall to Panel** switching so the pet is never duplicated. |
 
 ## Installing the Plugin
 
@@ -23,7 +23,7 @@ deskpet install-plugin --without-sidecar
 
 By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from `./plugin` or the wheel-bundled `_bundled/plugin`) and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
 
-To enable or inspect the plugin, open **Customizations** in Antigravity and restart Antigravity if `hooks.json` was added for the first time.
+To enable or inspect the plugin, open **Customizations** in Antigravity and restart Antigravity if `hooks.json` was added for the first time. Because `server.py` caches `index.html` in memory on startup, reload the Antigravity window (**Reload Window**) after re-running `deskpet install-plugin` to pick up sidecar UI changes.
 
 ## Hook-to-State Mapping
 
@@ -46,6 +46,25 @@ To enable or inspect the plugin, open **Customizations** in Antigravity and rest
 | `DESKPET_PORT` | `47890` | Loopback port (`127.0.0.1`) used by `BridgeServer`, `deskpet hook`, and the sidecar. |
 | `DESKPET_DATA_DIR` | `~/.deskpet` | Directory where `state.json` is stored atomically. |
 | `DESKPET_PETS_DIR` | `./pets` or `_bundled/pets` | Pet packs directory read by the sidecar and desktop launcher. |
+| `DESKPET_THEME_FILE` | Platform Antigravity `app_storage.json` | Optional override path for Antigravity Appearance theme detection. |
+| `ANTIGRAVITY_SIDECAR_WEB_PORT` | `47910` (fallback `PORT`) | Loopback port bound by `plugin/sidecars/deskpet/server.py`. |
+
+## Theme Sync
+
+`deskpet.theme.load_ide_theme()` reads Antigravity's `app_storage.json` (`theme-preset-dark`, `theme-preset-light`, `hubSurfaceBackgroundColor`, and custom color overrides) read-only with an `(mtime_ns, st_size)` cache, falling back safely to `#18191c` / `#e4e6eb` / `#4da8da` (`Default`) if missing or malformed. Both the sidecar panel (`Control` / `Stage` tabs and `Aurora` shader) and the floating Qt window (speech bubble and `QMenu`) follow the active theme automatically.
+
+## Sidecar & Bridge Endpoints
+
+| Surface | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| Sidecar | `GET /api/status` | Returns `desktopRunning`, `snapshot`, `theme`, and discovered `pets`. |
+| Sidecar | `GET /api/config` | Returns cell dimensions and `ANIMATIONS` timing metadata. |
+| Sidecar | `GET /api/sprite/<petId>` | Serves validated `spritesheet.webp` bytes for the selected pack. |
+| Sidecar | `POST /api/character` | Updates `state.json` and forwards `/character` to the desktop bridge. |
+| Sidecar | `POST /api/state` | Updates `state.json` and forwards `/event` to the desktop bridge. |
+| Sidecar | `POST /api/launch` | Launches `deskpet` silently (`pythonw.exe` + `CREATE_NO_WINDOW` on Windows) with a 3.0s cooldown. |
+| Sidecar | `POST /api/recall` | Calls `POST /shutdown` on the desktop bridge to dock the pet back to the panel. |
+| Desktop Bridge | `POST /shutdown` | Invokes `BridgeCallbacks.on_quit` to close `PetWindow` cleanly from the Qt thread. |
 
 ## Security and Isolation
 
