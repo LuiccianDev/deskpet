@@ -71,7 +71,7 @@ def test_install_plugin_normalizes_pythonw_to_console_python(tmp_path: Path, mon
     pyw = scripts_dir / "pythonw.exe"
     py.write_text("", encoding="utf-8")
     pyw.write_text("", encoding="utf-8")
-    monkeypatch.setattr(cli.os, "name", "nt")
+    monkeypatch.setattr(cli, "_is_windows", lambda: True)
     monkeypatch.setattr(cli.sys, "executable", str(pyw))
 
     target = tmp_path / "installed_plugin"
@@ -107,7 +107,9 @@ def test_cli_launch_filters_path_traversal_pack(tmp_path: Path, monkeypatch, cap
         called = True
         return 0
 
-    monkeypatch.setattr("deskpet.ui.run_app", fake_run_app, raising=False)
+    import types
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
     code = main(["--pets-dir", str(pets_dir), "--pet", "evil"])
     assert code != 0
     assert not called

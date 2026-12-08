@@ -186,7 +186,7 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
         return DummyProc()
 
     monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
-    monkeypatch.setattr(mod.os, "name", "nt")
+    monkeypatch.setattr(mod, "_is_windows", lambda: True)
     monkeypatch.setattr(mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(mod.subprocess, "DETACHED_PROCESS", 0x00000008, raising=False)
     monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
@@ -266,7 +266,7 @@ def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkey
         return ShimProc()
 
     monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
-    monkeypatch.setattr(mod.os, "name", "posix")
+    monkeypatch.setattr(mod, "_is_windows", lambda: False)
     monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
 
     srv = mod.create_server(

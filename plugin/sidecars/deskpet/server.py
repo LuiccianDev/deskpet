@@ -34,12 +34,16 @@ SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _launch_executable() -> str:
     exe = sys.executable
-    if os.name == "nt" and exe:
-        pyw = Path(exe).with_name("pythonw.exe")
-        if pyw.is_file():
-            return str(pyw)
+    if _is_windows() and exe:
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(pyw):
+            return pyw
     return exe
 
 
@@ -286,7 +290,7 @@ class SidecarHandler(JsonHTTPHandler):
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
             }
-            if os.name == "nt":
+            if _is_windows():
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             else:
                 popen_kwargs["start_new_session"] = True

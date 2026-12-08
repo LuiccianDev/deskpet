@@ -38,14 +38,16 @@ def _default_plugin_target_dir() -> Path:
     return Path.home() / ".gemini" / "config" / "plugins" / "deskpet"
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _console_python_executable() -> str:
     exe = sys.executable
-    if os.name == "nt" and exe:
-        py = Path(exe)
-        if py.name.lower() == "pythonw.exe":
-            console_py = py.with_name("python.exe")
-            if console_py.is_file():
-                return str(console_py)
+    if _is_windows() and exe and os.path.basename(exe).lower() == "pythonw.exe":
+        console_py = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.isfile(console_py):
+            return console_py
     return exe
 
 
