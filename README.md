@@ -1,18 +1,19 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/LuiccianDev/deskpet/main/assets/Deskpet_gif.gif" alt="Deskpet animated preview" width="200" />
+<img src="assets/Deskpet_gif.gif" alt="Deskpet animated preview" width="300" />
 
-
+<h1>Deskpet</h1>
 <p><em>Lightweight PySide6 desktop pet companion with data-driven sprite packs, Antigravity lifecycle hooks, and spritesheet tooling.</em></p>
 
-</div>
 
 
 [![CI](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml/badge.svg)](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LuiccianDev/deskpet)](https://github.com/LuiccianDev/deskpet/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/LuiccianDev/deskpet/blob/main/LICENSE)
+
 </div>
+
 `deskpet` renders animated desktop companions using native `QPainter` on `PySide6-Essentials` (no Electron or WebView2 runtime), discovers character packs from `pets/`, and optionally syncs animations with Antigravity agent lifecycle hooks.
 
 ## Quickstart
