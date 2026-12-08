@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/Deskpet_gif.webp" alt="Deskpet animated preview" width="300" />
+<img src="assets/Deskpet_gif.webp" alt="Deskpet animated preview" width="400" />
 
 <h1>Deskpet</h1>
 <p><em>Lightweight PySide6 desktop pet companion with data-driven sprite packs, Antigravity lifecycle hooks, and spritesheet tooling.</em></p>
