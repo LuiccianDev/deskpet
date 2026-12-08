@@ -28,9 +28,19 @@ from deskpet.models import (
     PetState,
 )
 from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
+
+
+def _launch_executable() -> str:
+    exe = sys.executable
+    if os.name == "nt" and exe:
+        pyw = Path(exe).with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return exe
 
 
 def _resolve_sidecar_port(explicit_port: int | None) -> int:
@@ -51,9 +61,9 @@ class _SidecarContext:
     bridge_port: int
     pets_dir: Path
     index_html: bytes
+    theme_file: Path | None = None
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
-    last_launch_mono: float = 0.0
-    launch_proc: subprocess.Popen | None = None
+    last_launch_mono: float | None = None
 
     def safe_discover_pets(self) -> tuple[dict, str | None]:
         try:
@@ -122,8 +132,14 @@ class SidecarHandler(JsonHTTPHandler):
             payload: dict = {
                 "desktopRunning": health is not None,
                 "snapshot": snap_dict,
+                "theme": load_ide_theme(self.ctx.theme_file).to_dict(),
                 "pets": [
-                    {"id": pid, "displayName": pack.manifest.display_name}
+                    {
+                        "id": pid,
+                        "displayName": pack.manifest.display_name,
+                        "description": pack.manifest.description,
+                        "author": pack.manifest.author or "",
+                    }
                     for pid, pack in packs.items()
                 ],
             }
@@ -209,66 +225,78 @@ class SidecarHandler(JsonHTTPHandler):
             return
 
         if path == "/api/launch":
+            self._handle_launch()
+            return
+
+        if path == "/api/recall":
             data = self._read_json_object()
             if data is None:
                 return
-            if probe_bridge(self.ctx.bridge_port) is not None:
-                self._send_json(200, {"ok": True, "alreadyRunning": True})
-                return
-            packs, error = self.ctx.safe_discover_pets()
-            if error or not packs:
-                self._send_json(500, {"error": error or "No valid pet packs available"})
-                return
-
+            recalled = post_bridge(self.ctx.bridge_port, "/shutdown", {})
             with self.ctx.launch_lock:
-                proc = self.ctx.launch_proc
-                if (
-                    proc is not None
-                    and proc.poll() is None
-                    and (time.monotonic() - self.ctx.last_launch_mono < 3.0)
-                ):
-                    self._send_json(200, {"ok": True, "launching": True})
-                    return
-
-                snap = load_state_snapshot(self.ctx.state_file)
-                candidate = snap.pet_id if snap else DEFAULT_PET_ID
-                pet_id = (
-                    candidate
-                    if candidate in packs
-                    else (DEFAULT_PET_ID if DEFAULT_PET_ID in packs else next(iter(packs)))
-                )
-                cmd = [
-                    sys.executable,
-                    "-m",
-                    "deskpet",
-                    "--pets-dir",
-                    str(self.ctx.pets_dir),
-                    "--pet",
-                    pet_id,
-                    "--hook-port",
-                    str(self.ctx.bridge_port),
-                ]
-                popen_kwargs: dict = {
-                    "stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL,
-                }
-                if os.name == "nt":
-                    popen_kwargs["creationflags"] = getattr(
-                        subprocess, "CREATE_NO_WINDOW", 0
-                    ) | getattr(subprocess, "DETACHED_PROCESS", 0)
-                else:
-                    popen_kwargs["start_new_session"] = True
-                try:
-                    self.ctx.launch_proc = subprocess.Popen(cmd, **popen_kwargs)
-                    self.ctx.last_launch_mono = time.monotonic()
-                except OSError as exc:
-                    self._send_json(500, {"error": f"Failed to launch deskpet ({exc})"})
-                    return
-            self._send_json(200, {"ok": True, "launched": True})
+                self.ctx.last_launch_mono = None
+            self._send_json(200, {"ok": True, "recalled": recalled})
             return
 
         self._send_json(404, {"error": "Not found"})
+
+    def _handle_launch(self) -> None:
+        data = self._read_json_object()
+        if data is None:
+            return
+        if probe_bridge(self.ctx.bridge_port) is not None:
+            self._send_json(200, {"ok": True, "alreadyRunning": True})
+            return
+        packs, error = self.ctx.safe_discover_pets()
+        if error or not packs:
+            self._send_json(500, {"error": error or "No valid pet packs available"})
+            return
+
+        with self.ctx.launch_lock:
+            if probe_bridge(self.ctx.bridge_port) is not None:
+                self._send_json(200, {"ok": True, "alreadyRunning": True})
+                return
+            if (
+                self.ctx.last_launch_mono is not None
+                and time.monotonic() - self.ctx.last_launch_mono < 3.0
+            ):
+                self._send_json(200, {"ok": True, "launching": True})
+                return
+
+            snap = load_state_snapshot(self.ctx.state_file)
+            candidate = snap.pet_id if snap else DEFAULT_PET_ID
+            pet_id = (
+                candidate
+                if candidate in packs
+                else (DEFAULT_PET_ID if DEFAULT_PET_ID in packs else next(iter(packs)))
+            )
+            cmd = [
+                _launch_executable(),
+                "-m",
+                "deskpet",
+                "--pets-dir",
+                str(self.ctx.pets_dir),
+                "--pet",
+                pet_id,
+                "--hook-port",
+                str(self.ctx.bridge_port),
+            ]
+            popen_kwargs: dict = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+            try:
+                subprocess.Popen(cmd, **popen_kwargs)
+                self.ctx.last_launch_mono = time.monotonic()
+            except OSError as exc:
+                self._send_json(500, {"error": f"Failed to launch deskpet ({exc})"})
+                return
+        self._send_json(200, {"ok": True, "launched": True})
 
 
 def create_server(
@@ -278,6 +306,7 @@ def create_server(
     state_file: Path | None = None,
     bridge_port: int | None = None,
     pets_dir: Path | None = None,
+    theme_file: Path | None = None,
 ) -> LoopbackHTTPServer:
     resolved_port = _resolve_sidecar_port(port)
     resolved_state = state_file or default_state_file()
@@ -290,6 +319,7 @@ def create_server(
         bridge_port=resolved_bridge,
         pets_dir=resolved_pets_dir,
         index_html=index_html,
+        theme_file=theme_file,
     )
     handler_cls = type("BoundSidecarHandler", (SidecarHandler,), {"ctx": ctx})
     return LoopbackHTTPServer((host, resolved_port), handler_cls)

@@ -21,6 +21,7 @@ Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or standard `pip`).
 
 - **Try instantly without installing:** `uvx deskpet`
 - **Install globally:** `uv tool install deskpet` (or `pip install deskpet`)
+- **Launch without a console window (Windows):** `deskpetw` (included with `uv tool` / `pip`)
 - **Connect with Antigravity:** `deskpet install-plugin`
 
 To include the `deskpet convert` spritesheet conversion tools (`Pillow` and `NumPy`):
@@ -44,7 +45,7 @@ deskpet --no-bridge
 - **Low memory footprint:** Native `QPainter` rendering on `PySide6-Essentials` keeps runtime dependencies minimal.
 - **Data-driven pet packs:** Discovers every `pets/<id>/pet.json` (`spriteVersionNumber: 2`) with boundary containment and `1536x2288` atlas validation.
 - **Interactive behavior:** Autonomous walking and mood changes, click reactions, double-click focus mode, fast-drag startle response, and right-click pet switching.
-- **Decoupled Antigravity integration:** Connects lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) over `127.0.0.1` and `~/.deskpet/state.json`, with an optional `aux_pane` sidecar panel. Each layer operates independently.
+- **Decoupled Antigravity integration:** Connects lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) over `127.0.0.1` and `~/.deskpet/state.json`, with an optional `aux_pane` sidecar panel, native Antigravity theme synchronization (`theme.py`), and seamless Undock/Dock switching (**Release to Desktop** / **Recall to Panel**). Each layer operates independently.
 - **Spritesheet CLI:** `deskpet convert` slices `8x11` sheets, removes outer backgrounds via perimeter flood-fill, and exports `1536x2288` RGBA WebP atlases plus animated previews.
 
 ## Included Pets
@@ -68,13 +69,15 @@ deskpet install-plugin
 deskpet install-plugin --without-sidecar
 ```
 
-See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
+The optional sidecar panel features a compact 2-tab layout (**Control** and **Stage**), a WebGL1 **Aurora** shader (`Aurora`, `Glow`, and `Solid` backdrop modes with `Character`, `IDE Theme`, and `Custom` palettes), live Antigravity theme synchronization (reading `%APPDATA%\Antigravity\app_storage.json` read-only on Windows, overridable via `DESKPET_THEME_FILE`), and **Release to Desktop** / **Recall to Panel** controls so the companion never appears duplicated.
+
+See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, HTTP endpoints, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
 
 ## CLI Reference
 
 | Command | Description |
 | :--- | :--- |
-| `deskpet [--pets-dir DIR] [--pet ID] [--no-auto] [--hook-port PORT] [--no-bridge]` | Launch the floating desktop pet window. |
+| `deskpet [--pets-dir DIR] [--pet ID] [--no-auto] [--hook-port PORT] [--no-bridge]` | Launch the floating desktop pet window (`deskpetw` launches without a console window on Windows). |
 | `deskpet list` | List all discovered pet packs under `pets/`. |
 | `deskpet validate` | Validate all `pet.json` manifests and `1536x2288` spritesheet dimensions. |
 | `deskpet hook` | Read an Antigravity hook JSON payload from `stdin`, persist `state.json`, notify the bridge, and exit `0`. |

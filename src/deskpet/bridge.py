@@ -64,10 +64,12 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost")
 
     def _verify_loopback_request(self, *, require_json_ct: bool = False) -> bool:
-        host = (self.headers.get("Host") or "").split(":", 1)[0].lower()
-        if host and host not in ("127.0.0.1", "localhost", "[::1]"):
-            self._reject_json(403, {"error": "Forbidden host"})
-            return False
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            hostname = (urlsplit(f"//{raw_host}").hostname or "").lower()
+            if hostname not in ("127.0.0.1", "localhost", "::1"):
+                self._reject_json(403, {"error": "Forbidden host"})
+                return False
 
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site == "cross-site":
@@ -159,6 +161,7 @@ class BridgeCallbacks:
     on_event: Callable[[PetState, str, bool], None]
     on_character: Callable[[str], bool]
     get_status: Callable[[], dict]
+    on_quit: Callable[[], None] | None = None
 
 
 def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
@@ -202,6 +205,15 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                     self._send_json(404, {"error": f"Unknown petId: {pet_id}"})
                     return
                 self._send_json(200, {"ok": True, "petId": pet_id.strip()})
+                return
+
+            if path == "/shutdown":
+                data = self._read_json_object()
+                if data is None:
+                    return
+                if callbacks.on_quit is not None:
+                    callbacks.on_quit()
+                self._send_json(200, {"ok": True})
                 return
 
             self._send_json(404, {"error": "Not found"})

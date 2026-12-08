@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.1.2] - 2026-12-08
+
+### Added
+
+- Qt-free `deskpet.theme` module (`load_ide_theme()`, `bubble_colors()`, `build_menu_stylesheet()`) reading Antigravity's active Appearance theme (`app_storage.json` / `DESKPET_THEME_FILE`) with `(mtime_ns, st_size)` caching, exposed under `theme` in sidecar `GET /api/status` and applied to `PetWindow` bubbles and `QMenu`.
+- Undock / Dock flow between the Antigravity sidecar and floating desktop window: `BridgeCallbacks.on_quit` + `POST /shutdown` in `bridge.py`/`ui.py` and `POST /api/recall` + **Release to Desktop** / **Recall to Panel** toggle in the sidecar.
+- Compact 2-tab sidecar UI (`Control` and `Stage`) synchronized with Antigravity `--ide-bg`, `--ide-fg`, and `--ide-accent` tokens, featuring a multi-plume WebGL1 **Aurora** shader (`Aurora`, `Glow`, `Solid` backdrop modes) and `Character` (live spritesheet sampling), `IDE Theme`, and `Custom` palettes.
+- `[project.gui-scripts]` entrypoint `deskpetw = "deskpet.cli:gui_main"` for console-free Windows launches.
+
+### Fixed
+
+- Prefer sibling `pythonw.exe` with `CREATE_NO_WINDOW` only (removing `DETACHED_PROCESS` to avoid opening empty Windows Terminal tabs) and guard sidecar `/api/launch` with `probe_bridge` inside `launch_lock` plus a monotonic 3.0s cooldown.
+- Read `ANTIGRAVITY_SIDECAR_WEB_PORT` in `plugin/sidecars/deskpet/server.py` and increase `hooks.json` command timeout to `5s`.
+- Parse IPv6 loopback `Host` headers (`[::1]:<port>`) via `urllib.parse.urlsplit` in `BridgeHandler`.
+- Update sidecar files in place with `shutil.copytree(..., dirs_exist_ok=True)` in `deskpet install-plugin` to avoid Windows `WinError 32` while the sidecar is running, and normalize `pythonw.exe` to `python.exe` in generated hook/sidecar configs.
+- Guard `gui_main()` against `None` standard streams under `pythonw.exe` and filter invalid pet packs via `validate_pack(..., check_dimensions=False)` before `run_app()`.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added

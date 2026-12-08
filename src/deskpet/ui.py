@@ -18,11 +18,13 @@ from deskpet.hooks import (
     update_state_snapshot,
 )
 from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
+from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
 
 
 class _BridgeSignals(QObject):
     event_received = Signal(object, str, bool)
     character_requested = Signal(str)
+    quit_requested = Signal()
 
 
 class PetWindow(QWidget):
@@ -44,6 +46,7 @@ class PetWindow(QWidget):
         self._signals = _BridgeSignals(self)
         self._signals.event_received.connect(self._handle_bridge_event)
         self._signals.character_requested.connect(self.select_pet)
+        self._signals.quit_requested.connect(self.close)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -75,6 +78,7 @@ class PetWindow(QWidget):
                 on_event=self._emit_bridge_event,
                 on_character=self._emit_character_request,
                 get_status=self._bridge_status,
+                on_quit=self._emit_quit_request,
             )
             server = BridgeServer(callbacks, port=hook_port)
             if server.start():
@@ -110,6 +114,10 @@ class PetWindow(QWidget):
         except RuntimeError:
             return False
         return True
+
+    def _emit_quit_request(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._signals.quit_requested.emit()
 
     def _bridge_status(self) -> dict:
         return {
@@ -197,11 +205,14 @@ class PetWindow(QWidget):
 
         bubble = self._controller.bubble_text
         if bubble:
-            painter.setPen(QColor(216, 180, 255, 175))
-            painter.setBrush(QColor(24, 20, 34, 232))
+            bg_hex, border_hex, fg_hex = bubble_colors(load_ide_theme())
+            bg_color = QColor(bg_hex)
+            bg_color.setAlpha(242)
+            painter.setPen(QColor(border_hex))
+            painter.setBrush(bg_color)
             rect = QRect(34, 10, 172, 28)
-            painter.drawRoundedRect(rect, 10, 10)
-            painter.setPen(QColor(251, 246, 255))
+            painter.drawRoundedRect(rect, 4, 4)
+            painter.setPen(QColor(fg_hex))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, bubble)
 
         row = ANIMATIONS[self._controller.state].row
@@ -255,6 +266,7 @@ class PetWindow(QWidget):
 
     def _open_menu(self, pos: QPoint) -> None:
         menu = QMenu(self)
+        menu.setStyleSheet(build_menu_stylesheet(load_ide_theme()))
 
         char_menu = menu.addMenu("Character")
         char_group = QActionGroup(char_menu)

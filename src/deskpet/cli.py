@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -37,6 +38,17 @@ def _default_plugin_target_dir() -> Path:
     return Path.home() / ".gemini" / "config" / "plugins" / "deskpet"
 
 
+def _console_python_executable() -> str:
+    exe = sys.executable
+    if os.name == "nt" and exe:
+        py = Path(exe)
+        if py.name.lower() == "pythonw.exe":
+            console_py = py.with_name("python.exe")
+            if console_py.is_file():
+                return str(console_py)
+    return exe
+
+
 def _rewrite_hook_commands(hooks_path: Path, command: str) -> None:
     raw = json.loads(hooks_path.read_text(encoding="utf-8"))
     for entries in raw.get("deskpet", {}).values():
@@ -62,20 +74,19 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
     scripts_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "scripts" / "run_hook.py", scripts_dst / "run_hook.py")
 
+    python_exe = _console_python_executable()
     hooks_dst = target_dir / "hooks.json"
     shutil.copy2(src_dir / "hooks.json", hooks_dst)
-    hook_cmd = f'"{sys.executable}" "{scripts_dst / "run_hook.py"}" --port {hook_port}'
+    hook_cmd = f'"{python_exe}" "{scripts_dst / "run_hook.py"}" --port {hook_port}'
     _rewrite_hook_commands(hooks_dst, hook_cmd)
 
     sidecar_dst = target_dir / "sidecars"
     if include_sidecar and (src_dir / "sidecars").is_dir():
-        if sidecar_dst.exists():
-            shutil.rmtree(sidecar_dst)
-        shutil.copytree(src_dir / "sidecars", sidecar_dst)
+        shutil.copytree(src_dir / "sidecars", sidecar_dst, dirs_exist_ok=True)
         sidecar_cfg = sidecar_dst / "deskpet" / "sidecar.json"
         if sidecar_cfg.is_file():
             cfg = json.loads(sidecar_cfg.read_text(encoding="utf-8"))
-            cfg["command"] = sys.executable
+            cfg["command"] = python_exe
             cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
             cfg["env"] = {
                 "DESKPET_PORT": str(hook_port),
@@ -221,10 +232,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1 if all_errors else 0
 
-    selected = args.pet or (DEFAULT_PET_ID if DEFAULT_PET_ID in packs else next(iter(packs)))
-    if selected not in packs:
+    valid_packs = {
+        pid: pack for pid, pack in packs.items() if not validate_pack(pack, check_dimensions=False)
+    }
+    if not valid_packs:
+        print("Error: No valid pet packs available to launch.", file=sys.stderr)
+        return 1
+
+    selected = args.pet or (
+        DEFAULT_PET_ID if DEFAULT_PET_ID in valid_packs else next(iter(valid_packs))
+    )
+    if selected not in valid_packs:
         print(
-            f"Error: Unknown pet '{selected}'. Available: {', '.join(packs)}",
+            f"Error: Unknown pet '{selected}'. Available: {', '.join(valid_packs)}",
             file=sys.stderr,
         )
         return 1
@@ -232,9 +252,23 @@ def main(argv: list[str] | None = None) -> int:
     from deskpet.ui import run_app
 
     return run_app(
-        packs,
+        valid_packs,
         selected,
         auto_life=not args.no_auto,
         hook_port=hook_port,
         enable_bridge=not args.no_bridge,
     )
+
+
+def gui_main(argv: list[str] | None = None) -> int:
+    """Entrypoint for Windows GUI wrappers where stdout/stderr may be None."""
+    with contextlib.ExitStack() as stack:
+        orig_out, orig_err = sys.stdout, sys.stderr
+        try:
+            if sys.stdout is None:
+                sys.stdout = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            if sys.stderr is None:
+                sys.stderr = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            return main(argv)
+        finally:
+            sys.stdout, sys.stderr = orig_out, orig_err
