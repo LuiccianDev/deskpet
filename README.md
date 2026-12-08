@@ -104,6 +104,7 @@ On POSIX shells, use `./scripts/deskpet.sh` and `./scripts/verify.sh` (`--fix` a
 - [Creating Pets &amp; Spritesheet Converter](https://github.com/LuiccianDev/deskpet/blob/master/docs/creating-pets.md)
 - [AI Spritesheet Prompts](https://github.com/LuiccianDev/deskpet/blob/master/docs/spritesheet-prompts.md)
 - [Agent Guidelines](https://github.com/LuiccianDev/deskpet/blob/master/AGENTS.md)
+- [Contributing](https://github.com/LuiccianDev/deskpet/blob/master/CONTRIBUTING.md)
 - [Changelog](https://github.com/LuiccianDev/deskpet/blob/master/CHANGELOG.md)
 - [Security Policy](https://github.com/LuiccianDev/deskpet/blob/master/SECURITY.md)
 

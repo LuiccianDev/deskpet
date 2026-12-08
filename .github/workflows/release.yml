@@ -104,8 +104,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          uv run --no-project --python 3.12 python -c '
+          import os, pathlib, re
+          tag = os.environ["RELEASE_TAG"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
+          section = m.group(1).strip() if m else f"Release {tag}."
+          notes = (
+              f"{section}\n\n"
+              "### Quick Install\n\n"
+              "```powershell\n"
+              "uvx deskpet\n"
+              "uv tool install deskpet\n"
+              "deskpet install-plugin\n"
+              "```\n"
+          )
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          '
           gh release create "$RELEASE_TAG" dist/* \
             --title "Deskpet $RELEASE_TAG" \
+            --notes-file release-notes.md \
             --generate-notes
 
   publish-pypi:
