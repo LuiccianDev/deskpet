@@ -11,17 +11,17 @@
 
 ## Installing the Plugin
 
-Run one of the commands below from your virtual environment:
+Run one of the commands below after installing `deskpet` (or via `.\scripts\deskpet.ps1` in a local checkout):
 
 ```powershell
 # Install hooks + optional sidecar panel
-.venv\Scripts\deskpet.exe install-plugin
+deskpet install-plugin
 
 # Install only lifecycle hooks (skip the sidecar panel)
-.venv\Scripts\deskpet.exe install-plugin --without-sidecar
+deskpet install-plugin --without-sidecar
 ```
 
-By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` and rewrites `hooks.json` and `sidecar.json` to point directly to your current `.venv` Python executable.
+By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from `./plugin` or the wheel-bundled `_bundled/plugin`) and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
 
 To enable or inspect the plugin, open **Customizations** in Antigravity and restart Antigravity if `hooks.json` was added for the first time.
 
@@ -45,7 +45,7 @@ To enable or inspect the plugin, open **Customizations** in Antigravity and rest
 | :--- | :--- | :--- |
 | `DESKPET_PORT` | `47890` | Loopback port (`127.0.0.1`) used by `BridgeServer`, `deskpet hook`, and the sidecar. |
 | `DESKPET_DATA_DIR` | `~/.deskpet` | Directory where `state.json` is stored atomically. |
-| `DESKPET_PETS_DIR` | `./pets` | Pet packs directory read by the sidecar and desktop launcher. |
+| `DESKPET_PETS_DIR` | `./pets` or `_bundled/pets` | Pet packs directory read by the sidecar and desktop launcher. |
 
 ## Security and Isolation
 

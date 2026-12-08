@@ -27,6 +27,9 @@ def _default_plugin_src_dir() -> Path:
     cwd_plugin = Path.cwd() / "plugin"
     if cwd_plugin.is_dir():
         return cwd_plugin
+    bundled_plugin = Path(__file__).resolve().parent / "_bundled" / "plugin"
+    if bundled_plugin.is_dir():
+        return bundled_plugin
     return Path(__file__).resolve().parents[2] / "plugin"
 
 

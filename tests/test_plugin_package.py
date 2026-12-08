@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from deskpet import cli
 from deskpet.cli import main
 
 
@@ -34,3 +35,26 @@ def test_install_plugin_with_custom_port_syncs_hooks_and_sidecar(tmp_path: Path)
     )
     assert sidecar_cfg["env"]["DESKPET_PORT"] == "49123"
     assert (tmp_path / "sidecars" / "deskpet" / "server.py").is_file()
+
+
+def test_default_plugin_src_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
+    fake_root = tmp_path / "repo"
+    fake_pkg = fake_root / "src" / "deskpet"
+    fake_pkg.mkdir(parents=True)
+    fake_file = fake_pkg / "cli.py"
+    fake_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_file))
+
+    cwd_dir = tmp_path / "workdir"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    assert cli._default_plugin_src_dir() == fake_root / "plugin"
+
+    bundled_plugin = fake_pkg / "_bundled" / "plugin"
+    bundled_plugin.mkdir(parents=True)
+    assert cli._default_plugin_src_dir() == bundled_plugin
+
+    cwd_plugin = cwd_dir / "plugin"
+    cwd_plugin.mkdir()
+    assert cli._default_plugin_src_dir() == cwd_plugin

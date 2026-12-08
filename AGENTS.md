@@ -12,7 +12,7 @@ Repository guidance for AI coding agents working in `deskpet`.
 2. **Single source of truth for animations:** `PetState` and `ANIMATIONS` live exclusively in `src/deskpet/models.py`. Do not duplicate row indices or frame timings in `ui.py`, `spritesheet.py`, or `hooks.py`.
 3. **Keep `behavior.py` and `hooks.py` Qt-free:** Headless unit tests in CI run without a display server. Never import `PySide6` inside `models.py`, `registry.py`, `behavior.py`, `hooks.py`, `bridge.py`, or `spritesheet.py`.
 4. **Decoupled Antigravity integration:** Each layer (`deskpet` standalone, `hooks.json`, `plugin/sidecars/deskpet`) must operate independently. `deskpet hook` must always exit `0` within 200 ms even when the bridge is closed. `BridgeServer` must bind strictly to `127.0.0.1` with `allow_reuse_address = False`.
-5. **Data-driven pet packs:** New characters belong in `pets/<id>/` with `pet.json` (`spriteVersionNumber: 2`) and a `1536x2288` RGBA `spritesheet.webp`. Do not hardcode character lists in Python.
+5. **Data-driven pet packs & bundled wheel assets:** New characters belong in `pets/<id>/` with `pet.json` (`spriteVersionNumber: 2`) and a `1536x2288` RGBA `spritesheet.webp`. `pyproject.toml` bundles `pets/` and `plugin/` into wheels under `deskpet/_bundled/`; `default_pets_dir()` (`registry.py`) and `_default_plugin_src_dir()` (`cli.py`) check `Path.cwd()` before `_bundled/`. Do not hardcode character lists in Python.
 
 ## Directory Map
 

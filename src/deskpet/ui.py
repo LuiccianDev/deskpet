@@ -136,6 +136,12 @@ class PetWindow(QWidget):
         pack = self._packs[pet_id]
         self._pet_id = pet_id
         self._sheet = QPixmap(str(pack.spritesheet_file))
+        if self._sheet.isNull():
+            print(
+                f"Warning: failed to load spritesheet for pet '{pet_id}' "
+                f"at {pack.spritesheet_file}",
+                file=sys.stderr,
+            )
         if persist and self._bridge is not None:
             with contextlib.suppress(OSError):
                 update_state_snapshot(
@@ -170,7 +176,10 @@ class PetWindow(QWidget):
     def _step_walk(self) -> None:
         if self._controller.walk_velocity == 0 or self._drag_offset is not None:
             return
-        geo = QApplication.primaryScreen().availableGeometry()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
         step = self._controller.step_walk(self.x(), self.width(), geo.left(), geo.right())
         self.move(step.x, self.y())
         if step.state_changed:

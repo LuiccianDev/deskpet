@@ -7,17 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
+        description: "Release tag to build and publish (e.g. v0.1.1)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-release:
-    name: Build & Publish GitHub Release
+    name: Build & GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -63,6 +65,40 @@ jobs:
       - name: Build distribution packages
         run: uv build
 
+      - name: Verify bundled assets inside wheel
+        run: |
+          .venv/bin/python -c '
+          import pathlib, zipfile
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          names = set(zipfile.ZipFile(wheels[0]).namelist())
+          required = {
+              "deskpet/_bundled/pets/amber/pet.json",
+              "deskpet/_bundled/pets/amber/spritesheet.webp",
+              "deskpet/_bundled/pets/aqua-maid/pet.json",
+              "deskpet/_bundled/pets/aqua-maid/spritesheet.webp",
+              "deskpet/_bundled/pets/kitsune/pet.json",
+              "deskpet/_bundled/pets/kitsune/spritesheet.webp",
+              "deskpet/_bundled/pets/ryu-chan/pet.json",
+              "deskpet/_bundled/pets/ryu-chan/spritesheet.webp",
+              "deskpet/_bundled/plugin/hooks.json",
+              "deskpet/_bundled/plugin/plugin.json",
+              "deskpet/_bundled/plugin/scripts/run_hook.py",
+              "deskpet/_bundled/plugin/sidecars/deskpet/index.html",
+              "deskpet/_bundled/plugin/sidecars/deskpet/server.py",
+              "deskpet/_bundled/plugin/sidecars/deskpet/sidecar.json",
+          }
+          missing = sorted(required - names)
+          assert not missing, f"Missing bundled files in wheel: {missing}"
+          print(f"Verified {len(required)} bundled wheel assets cleanly.")
+          '
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,3 +107,25 @@ jobs:
           gh release create "$RELEASE_TAG" dist/* \
             --title "Deskpet $RELEASE_TAG" \
             --generate-notes
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/deskpet
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

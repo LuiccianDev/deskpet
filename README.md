@@ -1,12 +1,11 @@
 <div align="center">
 
-<img src="assets/Deskpet_gif.webp" alt="Deskpet animated preview" width="400" />
+<img src="https://raw.githubusercontent.com/LuiccianDev/deskpet/master/assets/Deskpet_gif.webp" alt="Deskpet animated preview" width="400" />
 
 <h1>Deskpet</h1>
 <p><em>Lightweight PySide6 desktop pet companion with data-driven sprite packs, Antigravity lifecycle hooks, and spritesheet tooling.</em></p>
 
-
-
+[![PyPI](https://img.shields.io/pypi/v/deskpet)](https://pypi.org/project/deskpet/)
 [![CI](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml/badge.svg)](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LuiccianDev/deskpet)](https://github.com/LuiccianDev/deskpet/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
@@ -18,22 +17,26 @@
 
 ## Quickstart
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or standard `pip`).
+
+- **Try instantly without installing:** `uvx deskpet`
+- **Install globally:** `uv tool install deskpet` (or `pip install deskpet`)
+- **Connect with Antigravity:** `deskpet install-plugin`
+
+To include the `deskpet convert` spritesheet conversion tools (`Pillow` and `NumPy`):
 
 ```powershell
-uv venv .venv
-uv pip install --python .venv\Scripts\python.exe -e .
-.\scripts\deskpet.ps1
+uv tool install "deskpet[tools]"
+# Or convert a sheet one-off without installing globally:
+uvx --from "deskpet[tools]" deskpet convert sheet.png
 ```
 
-On Linux or macOS, use `./scripts/deskpet.sh` instead of `.\scripts\deskpet.ps1`.
-
-Launch a specific character, disable autonomous moods, or run completely offline without the local HTTP bridge:
+Launch a specific character, disable autonomous moods, or run offline without the local HTTP bridge:
 
 ```powershell
-.\scripts\deskpet.ps1 --pet kitsune
-.\scripts\deskpet.ps1 --pet amber --no-auto
-.\scripts\deskpet.ps1 --no-bridge
+deskpet --pet kitsune
+deskpet --pet amber --no-auto
+deskpet --no-bridge
 ```
 
 ## Capabilities
@@ -59,10 +62,10 @@ Install the decoupled Antigravity plugin into `~/.gemini/config/plugins/deskpet/
 
 ```powershell
 # Hooks + optional sidecar panel
-.\scripts\deskpet.ps1 install-plugin
+deskpet install-plugin
 
 # Hooks only (no sidecar panel)
-.\scripts\deskpet.ps1 install-plugin --without-sidecar
+deskpet install-plugin --without-sidecar
 ```
 
 See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
@@ -79,16 +82,18 @@ See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/b
 | `deskpet convert INPUT [-o OUT_DIR] [--bg {auto,black,white,none}] [--tolerance N] [--no-upscale]` | Convert an `8x11` spritesheet into a `1536x2288` atlas and 9 animated WebP files (requires `deskpet[tools]`). |
 
 <details>
-<summary>Development &amp; Verification Scripts</summary>
+<summary>Local Development &amp; Verification Scripts</summary>
 
-Install dev and spritesheet tools, then run the unified verification script:
+Clone the repository, install dev dependencies, and run the wrappers without activating `.venv`:
 
 ```powershell
+uv venv .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+.\scripts\deskpet.ps1
 .\scripts\verify.ps1
 ```
 
-On POSIX shells, run `./scripts/verify.sh` (`--fix` applies `ruff` fixes and formatting).
+On POSIX shells, use `./scripts/deskpet.sh` and `./scripts/verify.sh` (`--fix` applies `ruff` fixes and formatting).
 
 </details>
 

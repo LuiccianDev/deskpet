@@ -22,6 +22,9 @@ def default_pets_dir() -> Path:
     cwd_pets = Path.cwd() / "pets"
     if cwd_pets.is_dir():
         return cwd_pets
+    bundled_pets = Path(__file__).resolve().parent / "_bundled" / "pets"
+    if bundled_pets.is_dir():
+        return bundled_pets
     return Path(__file__).resolve().parents[2] / "pets"
 
 

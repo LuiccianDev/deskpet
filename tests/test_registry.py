@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from deskpet import registry
 from deskpet.models import ManifestError, PetManifest, PetPack
-from deskpet.registry import discover_pets, validate_pack
+from deskpet.registry import default_pets_dir, discover_pets, validate_pack
 
 
 def _write_pack(root: Path, pet_id: str, size: tuple[int, int] = (1536, 2288)) -> Path:
@@ -59,3 +60,27 @@ def test_validate_pack_checks_atlas_dimensions(tmp_path: Path):
     pack = discover_pets(tmp_path)["small"]
     errors = validate_pack(pack, check_dimensions=True)
     assert any("1536x2288" in err for err in errors)
+
+
+def test_default_pets_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("DESKPET_PETS_DIR", raising=False)
+    fake_root = tmp_path / "repo"
+    fake_pkg = fake_root / "src" / "deskpet"
+    fake_pkg.mkdir(parents=True)
+    fake_file = fake_pkg / "registry.py"
+    fake_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(registry, "__file__", str(fake_file))
+
+    cwd_dir = tmp_path / "workdir"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    assert default_pets_dir() == fake_root / "pets"
+
+    bundled_pets = fake_pkg / "_bundled" / "pets"
+    bundled_pets.mkdir(parents=True)
+    assert default_pets_dir() == bundled_pets
+
+    cwd_pets = cwd_dir / "pets"
+    cwd_pets.mkdir()
+    assert default_pets_dir() == cwd_pets
