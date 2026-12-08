@@ -8,10 +8,20 @@ __pycache__/
 build/
 dist/
 
-# Test & lint caches
+# Test, lint & type caches
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .coverage
+htmlcov/
+
+# Local tools & outputs
+converted_webp/
+.env
+.env.*
+*.log
+.vscode/
+.idea/
 
 # OS & editor files
 .DS_Store
