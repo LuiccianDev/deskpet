@@ -1,6 +1,6 @@
 [project]
 name = "deskpet"
-version = "0.1.2"
+version = "0.1.3"
 description = "Lightweight PySide6 desktop pet companion with data-driven sprite packs and spritesheet tooling."
 readme = "README.md"
 license = "MIT"

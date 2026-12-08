@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
 ### Added
 
 - Safe `deskpet uninstall-plugin [--target DIR] [--purge-state]` CLI command and Qt-free `deskpet.uninstall` module (`UninstallReport`, `uninstall_plugin()`) with manifest ownership checks, symlink containment, `hooks.json`-first removal, Windows lock retries, and clean exit codes (`0` / `1` / `2`).
+
+### Fixed
+
+- Resolve `deskpet.__version__` dynamically from `pyproject.toml` / package metadata (`test_package_version_matches_manifests`).
+- Unify `:root` `--glow-alpha: 0.78` and compute contrast-aware `--accent-ink` (`#ffffff` / `#0e1116`) for `button.primary` on light IDE themes in `plugin/sidecars/deskpet/index.html`.
+- Increase `plugin/hooks.json` command timeout from `5s` to `10s` to prevent cold-start Python timeouts on Windows.
 
 ## [0.1.2] - 2026-12-08
 
