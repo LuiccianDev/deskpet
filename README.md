@@ -8,7 +8,6 @@
 </div>
 
 
-
 [![CI](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml/badge.svg)](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LuiccianDev/deskpet)](https://github.com/LuiccianDev/deskpet/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)

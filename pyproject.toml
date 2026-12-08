@@ -1,14 +1,29 @@
-[build-system]
-requires = ["hatchling>=1.25.0"]
-build-backend = "hatchling.build"
-
 [project]
 name = "deskpet"
 version = "0.1.0"
 description = "Lightweight PySide6 desktop pet companion with data-driven sprite packs and spritesheet tooling."
 readme = "README.md"
 license = "MIT"
+authors = [
+  { name = "Luiccian"},
+]
+maintainers = [
+  { name = "LuiccianDev"},
+]
 requires-python = ">=3.11"
+keywords = ["desktop-pet", "pyside6", "spritesheet", "antigravity", "companion"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Desktop Environment",
+]
 dependencies = [
   "PySide6-Essentials>=6.8.0",
 ]
@@ -26,6 +41,17 @@ dev = [
 
 [project.scripts]
 deskpet = "deskpet.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/LuiccianDev/deskpet"
+Repository = "https://github.com/LuiccianDev/deskpet"
+Issues = "https://github.com/LuiccianDev/deskpet/issues"
+Changelog = "https://github.com/LuiccianDev/deskpet/blob/main/CHANGELOG.md"
+Security = "https://github.com/LuiccianDev/deskpet/blob/main/SECURITY.md"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/deskpet"]
