@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Plugin logo (`plugin/assets/logo.webp`) declared through the `logo` field in `plugin/plugin.json`.
+- Shipped pet pack `femme_soule` (`pets/femme_soule/`, `1536x2288` RGBA `spritesheet.webp`).
+
+### Fixed
+
+- Sidecar no longer flashes default colors on first paint; `GET /` serves `index.html` with the active Antigravity theme already applied.
+- `deskpet install-plugin` now copies the plugin `assets/` directory so the logo is installed.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

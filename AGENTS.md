@@ -19,7 +19,7 @@ Repository guidance for AI coding agents working in `deskpet`.
 | Path | Purpose |
 | :--- | :--- |
 | `src/deskpet/` | Core package (`models`, `registry`, `behavior`, `hooks`, `bridge`, `spritesheet`, `ui`, `cli`). |
-| `pets/` | Shipped character packs (`amber`, `aqua-maid`, `kitsune`, `ryu-chan`). |
+| `pets/` | Shipped character packs (`amber`, `aqua-maid`, `femme_soule`, `kitsune`, `ryu-chan`). |
 | `plugin/` | Antigravity plugin template (`plugin.json`, `hooks.json`, `scripts/run_hook.py`, optional `sidecars/deskpet/`). |
 | `tests/` | Unit, bridge, sidecar, CLI, and shipped-pack validation tests. |
 | `scripts/` | Cross-platform wrapper and verification scripts (`deskpet.ps1`, `deskpet.sh`, `verify.ps1`, `verify.sh`). |

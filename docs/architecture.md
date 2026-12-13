@@ -1,6 +1,6 @@
 # Architecture
 
-`deskpet` separates domain rules, asset discovery, Antigravity event bridging, theme resolution, safe plugin uninstallation, Qt rendering, and image conversion into ten focused modules under `src/deskpet/`, plus an optional standalone Antigravity plugin under `plugin/`.
+`deskpet` separates domain rules, asset discovery, Antigravity event bridging, theme resolution, safe plugin uninstallation, Qt rendering, and image conversion into ten focused modules under `src/deskpet/`, plus an optional standalone Antigravity plugin under `plugin/` (manifest, hooks, scripts, sidecar, and `assets/` logo), all bundled into wheels under `deskpet/_bundled/plugin/`.
 
 | Module | Responsibility | External Dependencies |
 | :--- | :--- | :--- |

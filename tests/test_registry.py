@@ -84,3 +84,26 @@ def test_default_pets_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
     cwd_pets = cwd_dir / "pets"
     cwd_pets.mkdir()
     assert default_pets_dir() == cwd_pets
+
+
+def test_validate_pack_rejects_variant_path_traversal(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "amber")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "../../secret.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["amber"]
+    errors = validate_pack(pack, check_dimensions=False)
+    assert any("escape" in err.lower() or "outside" in err.lower() for err in errors)
+
+
+def test_validate_pack_checks_variant_dimensions(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "amber")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["amber"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("1152x208" in err for err in errors)

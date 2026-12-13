@@ -32,6 +32,24 @@ pets/
 | `spriteVersionNumber` | Yes | Must be `2`. |
 | `spritesheetPath` | Yes | Relative path inside `pets/<id>/` (parent traversal is rejected). |
 | `author` | No | Optional creator credit. |
+| `variants` | No | Optional map of `PetState` names to alternative strip definitions (`id`, `path`, `frames`, `triggers`). |
+
+### Animation Variants (`variants`)
+
+Packs may include alternative horizontal strips (`(frames * 192) x 208` RGBA WebP) under `pets/<id>/variants/` so hooks, tool calls, or repeated interactions alternate between `v1` (the main `spritesheet.webp` row) and `v2`/`v3`:
+
+```json
+"variants": {
+  "coding": [
+    {
+      "id": "v2",
+      "path": "variants/coding_v2.webp",
+      "frames": 6,
+      "triggers": ["PreToolUse:run_command", "PreToolUse:bash"]
+    }
+  ]
+}
+```
 
 ## Spritesheet Atlas Contract (`1536x2288` RGBA WebP)
 

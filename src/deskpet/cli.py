@@ -78,6 +78,9 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
     target_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "plugin.json", target_dir / "plugin.json")
 
+    if (src_dir / "assets").is_dir():
+        shutil.copytree(src_dir / "assets", target_dir / "assets", dirs_exist_ok=True)
+
     scripts_dst = target_dir / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "scripts" / "run_hook.py", scripts_dst / "run_hook.py")

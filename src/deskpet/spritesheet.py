@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import deque
 from pathlib import Path
 
@@ -167,4 +169,325 @@ def convert_sheet(
         )
         written.append(anim_path)
 
+    return written
+
+
+def despill_green(rgba: np.ndarray) -> np.ndarray:
+    """Suppress green chroma spill on pixels adjacent to transparency."""
+    out = rgba.copy()
+    alpha = out[:, :, 3]
+    transparent = alpha == 0
+    padded = np.pad(transparent, 2, mode="constant", constant_values=False)
+    near_transparent = np.zeros_like(transparent)
+    for dy in range(5):
+        for dx in range(5):
+            near_transparent |= padded[
+                dy : dy + transparent.shape[0], dx : dx + transparent.shape[1]
+            ]
+
+    edge = (~transparent) & near_transparent
+    if not np.any(edge):
+        return out
+
+    r = out[:, :, 0].astype(np.int16)
+    g = out[:, :, 1].astype(np.int16)
+    b = out[:, :, 2].astype(np.int16)
+    limit = np.maximum(r, b) + 12
+    spill = edge & (g > limit)
+    out[:, :, 1] = np.where(spill, np.clip(limit, 0, 255), out[:, :, 1])
+    return out
+
+
+def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Image.Image:
+    rgba = np.array(img.convert("RGBA"))
+    h, w, _ = rgba.shape
+    rgb = rgba[:, :, :3].astype(np.int16)
+    dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
+    chroma_bg = (bg_rgb[1] > int(bg_rgb[0]) + 60) and (bg_rgb[1] > int(bg_rgb[2]) + 60)
+    if chroma_bg:
+        g_excess = rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2])
+        is_green_bg = (rgb[:, :, 1] > 140) & (g_excess > 65)
+        # Exterior BFS also clears dark green floor shadows that otherwise bridge poses.
+        is_green_shadow = (
+            (rgb[:, :, 1] > 30) & (g_excess > 18) & (np.maximum(rgb[:, :, 0], rgb[:, :, 2]) < 110)
+        )
+        is_bg = (dist <= tolerance) | is_green_bg | is_green_shadow
+    else:
+        is_green_bg = False
+        is_bg = dist <= tolerance
+
+    visited = np.zeros((h, w), dtype=bool)
+    queue: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                queue.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_bg[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                queue.append((y, x))
+
+    while queue:
+        cy, cx = queue.popleft()
+        rgba[cy, cx, 3] = 0
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg[ny, nx]:
+                visited[ny, nx] = True
+                queue.append((ny, nx))
+
+    if isinstance(is_green_bg, np.ndarray):
+        rgba[is_green_bg, 3] = 0
+
+    alpha = rgba[:, :, 3]
+    transparent = alpha == 0
+    padded = np.pad(transparent, 1, mode="constant", constant_values=False)
+    border_opaque = (~transparent) & (
+        padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
+    )
+    edge_dist = np.minimum(
+        dist,
+        np.maximum(0, 120 - (rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2]))),
+    )
+    ys, xs = np.where(border_opaque)
+    for y, x in zip(ys, xs, strict=True):
+        d = int(edge_dist[y, x])
+        if d <= tolerance + 16:
+            factor = max(0.0, min(1.0, (d - tolerance) / 16.0))
+            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+
+    return Image.fromarray(despill_green(rgba), mode="RGBA")
+
+
+def segment_strip_frames(
+    img: Image.Image,
+    *,
+    bg_rgb: np.ndarray,
+    tolerance: int = 55,
+) -> list[Image.Image]:
+    """Segment a horizontal Flow strip into tight RGBA character frames."""
+    cleaned = _remove_chroma_green_bg(img, bg_rgb, tolerance)
+    alpha = np.array(cleaned)[:, :, 3]
+    col_fg = alpha.max(axis=0) > 16
+
+    # Bridge tiny 1-3px gaps so detached hair tips stay with their pose.
+    bridged = col_fg.copy()
+    in_gap = False
+    gap_start = 0
+    for x in range(len(bridged)):
+        if not bridged[x] and not in_gap and x > 0 and bridged[x - 1]:
+            in_gap = True
+            gap_start = x
+        elif bridged[x] and in_gap:
+            if x - gap_start <= 3:
+                bridged[gap_start:x] = True
+            in_gap = False
+
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    for x, active in enumerate(bridged):
+        if active and start is None:
+            start = x
+        elif not active and start is not None:
+            spans.append((start, x))
+            start = None
+    if start is not None:
+        spans.append((start, len(bridged)))
+
+    min_width = max(12, img.height // 8)
+    frames: list[Image.Image] = []
+    for x0, x1 in spans:
+        if x1 - x0 < min_width:
+            continue
+        sub_alpha = alpha[:, x0:x1]
+        ys = np.where(sub_alpha.max(axis=1) > 16)[0]
+        if len(ys) == 0:
+            continue
+        y0, y1 = int(ys[0]), int(ys[-1]) + 1
+        frames.append(cleaned.crop((x0, y0, x1, y1)))
+    return frames
+
+
+def fit_cell_bottom_center(
+    frame: Image.Image,
+    width: int = CELL_WIDTH,
+    height: int = CELL_HEIGHT,
+    bottom_pad: int = 4,
+    fixed_scale: float | None = None,
+) -> Image.Image:
+    """Scale and anchor a tight RGBA frame at bottom-center inside a sprite cell."""
+    max_w = width - 12
+    max_h = height - 12
+    scale = (
+        fixed_scale
+        if fixed_scale is not None
+        else min(max_w / max(1, frame.width), max_h / max(1, frame.height))
+    )
+    scale = min(scale, max_w / max(1, frame.width), max_h / max(1, frame.height))
+    nw = max(1, round(frame.width * scale))
+    nh = max(1, round(frame.height * scale))
+    resized = frame.resize((nw, nh), Image.Resampling.LANCZOS)
+    cell = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    x = (width - nw) // 2
+    y = max(0, height - bottom_pad - nh)
+    cell.paste(resized, (x, y), resized)
+    return cell
+
+
+_STRIP_PREFIX_MAP: dict[str, PetState] = {
+    "01_idle": PetState.IDLE,
+    "02_walk_right": PetState.RUNNING_RIGHT,
+    "03_waving": PetState.WAVING,
+    "04_jumping": PetState.JUMPING,
+    "05_failed": PetState.FAILED,
+    "06_waiting": PetState.WAITING,
+    "07_coding": PetState.CODING,
+    "08_review": PetState.REVIEW,
+}
+
+_VARIANT_TRIGGERS: dict[tuple[PetState, str], tuple[str, ...]] = {
+    (PetState.CODING, "v2"): ("PreToolUse:run_command", "PreToolUse:bash"),
+    (PetState.CODING, "v3"): ("PreToolUse:edit", "PreToolUse:write"),
+    (PetState.REVIEW, "v2"): ("PostToolUse",),
+    (PetState.FAILED, "v2"): ("PostToolUse:error", "Stop:error"),
+    (PetState.JUMPING, "v2"): ("click",),
+    (PetState.WAVING, "v2"): ("SessionStart",),
+}
+
+
+def _classify_strip(path: Path) -> tuple[PetState, str] | None:
+    stem = path.stem
+    for prefix, state in _STRIP_PREFIX_MAP.items():
+        if not stem.startswith(prefix):
+            continue
+        rest = stem[len(prefix) :]
+        m = re.match(r"^(?:_?(v\d+)|_(2))_[0-9a-fA-F]+$", rest, re.IGNORECASE)
+        if m:
+            ver = (m.group(1) or f"v{m.group(2)}").lower()
+            return state, ver
+        if re.match(r"^_[0-9a-fA-F]+$", rest):
+            return state, "v1"
+    return None
+
+
+def _pick_uniform_frames(frames: list[Image.Image], target_count: int) -> list[Image.Image]:
+    if len(frames) <= target_count:
+        return frames
+    return [frames[round(i * (len(frames) - 1) / (target_count - 1))] for i in range(target_count)]
+
+
+def assemble_v2_pack(
+    ref_dir: Path,
+    out_dir: Path,
+    *,
+    pet_id: str,
+    display_name: str,
+    description: str,
+    author: str = "",
+) -> list[Path]:
+    """Assemble a v2 pet pack (1536x2288 WebP + variants + pet.json) from Flow strips."""
+    grouped: dict[PetState, dict[str, Path]] = {}
+    for file in sorted(ref_dir.iterdir()):
+        if not file.is_file() or file.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+            continue
+        classified = _classify_strip(file)
+        if classified is None:
+            continue
+        state, ver = classified
+        grouped.setdefault(state, {})[ver] = file
+
+    extracted: dict[tuple[PetState, str], list[Image.Image]] = {}
+    all_heights: list[int] = []
+    for state, versions in grouped.items():
+        for ver, src_path in sorted(versions.items()):
+            with Image.open(src_path) as raw:
+                bg_rgb = np.array(raw.convert("RGB"))[0, 0]
+                frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
+            if not frames:
+                continue
+            target_n = min(GRID_COLS, max(len(ANIMATIONS[state].frame_times_ms), len(frames)))
+            picked = _pick_uniform_frames(frames, min(GRID_COLS, target_n))
+            extracted[(state, ver)] = picked
+            if ver == "v1":
+                all_heights.extend(f.height for f in picked)
+
+    base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    variants_dir = out_dir / "variants"
+    variants_dir.mkdir(exist_ok=True)
+
+    atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
+    written: list[Path] = []
+    variants_meta: dict[str, list[dict]] = {}
+
+    for state, spec in ANIMATIONS.items():
+        src_state = PetState.RUNNING_RIGHT if state == PetState.RUNNING_LEFT else state
+        v1_frames = extracted.get((src_state, "v1"), [])
+        if v1_frames:
+            max_w = max(f.width for f in v1_frames)
+            max_h = max(f.height for f in v1_frames)
+            strip_scale = min((CELL_WIDTH - 14) / max(1, max_w), (CELL_HEIGHT - 14) / max(1, max_h))
+        else:
+            strip_scale = base_scale
+        for col, frame in enumerate(v1_frames[:GRID_COLS]):
+            oriented = (
+                frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                if state == PetState.RUNNING_LEFT
+                else frame
+            )
+            cell = fit_cell_bottom_center(oriented, fixed_scale=strip_scale)
+            atlas.paste(cell, (col * CELL_WIDTH, spec.row * CELL_HEIGHT))
+
+        versions = grouped.get(src_state, {})
+        for ver in sorted(v for v in versions if v != "v1"):
+            v_frames = extracted.get((src_state, ver), [])
+            if not v_frames:
+                continue
+            vmax_w = max(f.width for f in v_frames)
+            vmax_h = max(f.height for f in v_frames)
+            v_scale = min((CELL_WIDTH - 14) / max(1, vmax_w), (CELL_HEIGHT - 14) / max(1, vmax_h))
+            strip_img = Image.new("RGBA", (len(v_frames) * CELL_WIDTH, CELL_HEIGHT), (0, 0, 0, 0))
+            for col, frame in enumerate(v_frames):
+                oriented = (
+                    frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                    if state == PetState.RUNNING_LEFT
+                    else frame
+                )
+                cell = fit_cell_bottom_center(oriented, fixed_scale=v_scale)
+                strip_img.paste(cell, (col * CELL_WIDTH, 0))
+            rel_path = f"variants/{state.value}_{ver}.webp"
+            out_variant = out_dir / rel_path
+            strip_img.save(out_variant, format="WEBP", lossless=True)
+            written.append(out_variant)
+            triggers = list(_VARIANT_TRIGGERS.get((state, ver), ()))
+            variants_meta.setdefault(state.value, []).append(
+                {
+                    "id": ver,
+                    "path": rel_path,
+                    "frames": len(v_frames),
+                    "triggers": triggers,
+                }
+            )
+
+    atlas_path = out_dir / "spritesheet.webp"
+    atlas.save(atlas_path, format="WEBP", lossless=True)
+    written.append(atlas_path)
+
+    manifest_payload: dict = {
+        "id": pet_id,
+        "displayName": display_name,
+        "description": description,
+        "spriteVersionNumber": 2,
+        "spritesheetPath": "spritesheet.webp",
+    }
+    if author:
+        manifest_payload["author"] = author
+    if variants_meta:
+        manifest_payload["variants"] = variants_meta
+
+    manifest_path = out_dir / "pet.json"
+    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+    written.append(manifest_path)
     return written

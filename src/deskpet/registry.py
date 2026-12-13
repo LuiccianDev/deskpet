@@ -8,6 +8,8 @@ from pathlib import Path
 from deskpet.models import (
     ATLAS_HEIGHT,
     ATLAS_WIDTH,
+    CELL_HEIGHT,
+    CELL_WIDTH,
     ManifestError,
     PetPack,
     load_manifest,
@@ -99,5 +101,37 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                 f"{pack.manifest.id}: expected {ATLAS_WIDTH}x{ATLAS_HEIGHT} atlas, "
                 f"got {size[0]}x{size[1]}"
             )
+
+    for state_key, variants in pack.manifest.variants.items():
+        for var in variants:
+            vfile = (root / var.path).resolve()
+            if not vfile.is_relative_to(root):
+                errors.append(
+                    f"{pack.manifest.id}: variant {state_key}/{var.id} path '{var.path}' "
+                    f"escapes outside pet directory {root}"
+                )
+                continue
+            if not vfile.is_file() or vfile.stat().st_size == 0:
+                errors.append(
+                    f"{pack.manifest.id}: missing or empty variant {state_key}/{var.id} at {vfile}"
+                )
+                continue
+            if check_dimensions:
+                try:
+                    from PIL import Image
+
+                    with Image.open(vfile) as vimg:
+                        vsize = vimg.size
+                except OSError as exc:
+                    errors.append(
+                        f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
+                    )
+                    continue
+                expected_size = (var.frames * CELL_WIDTH, CELL_HEIGHT)
+                if vsize != expected_size:
+                    errors.append(
+                        f"{pack.manifest.id}: variant {state_key}/{var.id} expected "
+                        f"{expected_size[0]}x{expected_size[1]}, got {vsize[0]}x{vsize[1]}"
+                    )
 
     return errors
