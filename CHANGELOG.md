@@ -7,14 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
 ### Added
 
-- Plugin logo (`plugin/assets/logo.webp`) declared through the `logo` field in `plugin/plugin.json`.
+- Animation `variants` (`v2`/`v3` strips and hook/click trigger routing) plus Flow v2 chroma-green spritesheet assembly (`assemble_v2_pack()`, `despill_green()`).
 - Shipped pet pack `femme_soule` (`pets/femme_soule/`, `1536x2288` RGBA `spritesheet.webp`).
+- Plugin logo (`plugin/assets/logo.webp`) declared through the `logo` field in `plugin/plugin.json`.
 
 ### Fixed
 
 - Sidecar no longer flashes default colors on first paint; `GET /` serves `index.html` with the active Antigravity theme already applied.
+- Sidecar WebGL Aurora shader no longer flickers on horizontal panel resize (`drawCurrent()` synchronous redraw on resize, `u_aspect` centering, and micro-dithering).
 - `deskpet install-plugin` now copies the plugin `assets/` directory so the logo is installed.
 
 ## [0.1.3] - 2026-12-08
