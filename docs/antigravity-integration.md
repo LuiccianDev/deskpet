@@ -21,7 +21,9 @@ deskpet install-plugin
 deskpet install-plugin --without-sidecar
 ```
 
-By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from `./plugin` or the wheel-bundled `_bundled/plugin`) and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
+By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from `./plugin` or the wheel-bundled `_bundled/plugin`) copies `plugin.json`, `assets/` (the plugin logo referenced by the `logo` field), `scripts/`, `hooks.json`, and `sidecars/`, and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
+
+The `logo` field in `plugin.json` must be a path relative to the plugin directory ending in `.png`, `.svg`, `.jpg`, `.jpeg`, or `.webp`; the shipped plugin uses a square `assets/logo.webp`.
 
 To enable or inspect the plugin, open **Customizations** in Antigravity and restart Antigravity if `hooks.json` was added for the first time. Because `server.py` caches `index.html` in memory on startup, reload the Antigravity window (**Reload Window**) after re-running `deskpet install-plugin` to pick up sidecar UI changes.
 
@@ -52,6 +54,8 @@ To enable or inspect the plugin, open **Customizations** in Antigravity and rest
 ## Theme Sync
 
 `deskpet.theme.load_ide_theme()` reads Antigravity's `app_storage.json` (`theme-preset-dark`, `theme-preset-light`, `hubSurfaceBackgroundColor`, and custom color overrides) read-only with an `(mtime_ns, st_size)` cache, falling back safely to `#18191c` / `#e4e6eb` / `#4da8da` (`Default`) if missing or malformed. Both the sidecar panel (`Control` / `Stage` tabs and `Aurora` shader) and the floating Qt window (speech bubble and `QMenu`) follow the active theme automatically.
+
+To avoid a flash of default colors on first paint, `GET /` on the sidecar returns `index.html` with the active theme already baked in (`--ide-bg`, `--ide-fg`, `--ide-accent`, and the initial `ideTheme` object). The values are injected only when `background`, `foreground`, and `accent` are valid `#rrggbb` colors; otherwise the unmodified page is served. The page keeps polling `GET /api/status` to apply later theme changes live.
 
 ## Sidecar & Bridge Endpoints
 

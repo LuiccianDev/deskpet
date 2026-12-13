@@ -56,6 +56,7 @@ deskpet --no-bridge
 | `aqua-maid` | Aqua Maid | A blue-haired chibi maid companion. |
 | `ryu-chan` | Ryu-chan | A silver-haired dragon girl companion. |
 | `kitsune` | Kitsune | A cheerful fox-girl companion. |
+| `femme_soule` | Femme Soule | A pink-haired horned gothic companion. |
 
 ## Antigravity Integration
 
@@ -69,7 +70,7 @@ deskpet install-plugin
 deskpet install-plugin --without-sidecar
 ```
 
-The optional sidecar panel features a compact 2-tab layout (**Control** and **Stage**), a WebGL1 **Aurora** shader (`Aurora`, `Glow`, and `Solid` backdrop modes with `Character`, `IDE Theme`, and `Custom` palettes), live Antigravity theme synchronization (reading `%APPDATA%\Antigravity\app_storage.json` read-only on Windows, overridable via `DESKPET_THEME_FILE`), and **Release to Desktop** / **Recall to Panel** controls so the companion never appears duplicated.
+The optional sidecar panel features a compact 2-tab layout (**Control** and **Stage**), a WebGL1 **Aurora** shader (`Aurora`, `Glow`, and `Solid` backdrop modes with `Character`, `IDE Theme`, and `Custom` palettes), live Antigravity theme synchronization (applied from the first paint, reading `%APPDATA%\Antigravity\app_storage.json` read-only on Windows, overridable via `DESKPET_THEME_FILE`), and **Release to Desktop** / **Recall to Panel** controls so the companion never appears duplicated.
 
 See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, HTTP endpoints, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
 
@@ -114,4 +115,4 @@ On POSIX shells, use `./scripts/deskpet.sh` and `./scripts/verify.sh` (`--fix` a
 
 ## License
 
-MIT License (see [LICENSE](https://github.com/LuiccianDev/deskpet/blob/master/LICENSE)).
+Code is released under the MIT License (see [LICENSE](https://github.com/LuiccianDev/deskpet/blob/master/LICENSE)). Shipped sprite packs in `pets/` and project artwork in `assets/` are AI-generated and assembled for `deskpet` by **LuiccianDev** (inspired by classic anime character archetypes) and may be freely reused with attribution under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

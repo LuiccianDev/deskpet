@@ -5,7 +5,7 @@ description = "Lightweight PySide6 desktop pet companion with data-driven sprite
 readme = "README.md"
 license = "MIT"
 authors = [
-  { name = "Luiccian"},
+  { name = "LuiccianDev"},
 ]
 maintainers = [
   { name = "LuiccianDev"},
