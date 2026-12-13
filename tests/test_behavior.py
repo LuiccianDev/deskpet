@@ -55,3 +55,40 @@ def test_autonomous_mood_respects_flags():
     assert ctrl.pick_autonomous_mood(is_dragging=True) is None
     chosen = ctrl.pick_autonomous_mood(is_dragging=False)
     assert chosen in set(PetState)
+
+
+def test_controller_selects_trigger_variant_and_alternates():
+    from deskpet.models import AnimationVariant
+
+    ctrl = PetController()
+    ctrl.set_variants(
+        {
+            "coding": (
+                AnimationVariant("v2", "variants/coding_v2.webp", 6, ("PreToolUse:run_command",)),
+                AnimationVariant("v3", "variants/coding_v3.webp", 6, ("PreToolUse:edit",)),
+            )
+        }
+    )
+
+    ctrl.apply_external_event(
+        PetState.CODING, "Running...", agent_busy=True, trigger="PreToolUse:run_command"
+    )
+    assert ctrl.active_variant == "v2"
+
+    ctrl.apply_external_event(
+        PetState.CODING, "Coding...", agent_busy=True, trigger="PreToolUse:edit_file"
+    )
+    assert ctrl.active_variant == "v3"
+
+    # Without matching trigger, alternates across v1 (None) -> v2 -> v3
+    seen = []
+    for _ in range(4):
+        ctrl.set_manual_state(PetState.CODING, "")
+        seen.append(ctrl.active_variant)
+    assert seen == [None, "v2", "v3", None]
+
+
+def test_controller_falls_back_when_variant_missing():
+    ctrl = PetController()
+    ctrl.set_manual_state(PetState.IDLE, "")
+    assert ctrl.active_variant is None

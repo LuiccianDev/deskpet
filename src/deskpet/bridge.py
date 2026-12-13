@@ -162,6 +162,7 @@ class BridgeCallbacks:
     on_character: Callable[[str], bool]
     get_status: Callable[[], dict]
     on_quit: Callable[[], None] | None = None
+    on_trigger_event: Callable[[PetState, str, bool, str], None] | None = None
 
 
 def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
@@ -189,7 +190,12 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                 raw_msg = data.get("message")
                 message = raw_msg if isinstance(raw_msg, str) else ""
                 busy = bool(data.get("agentBusy", False))
-                callbacks.on_event(state, message, busy)
+                raw_trigger = data.get("trigger")
+                trigger = raw_trigger.strip() if isinstance(raw_trigger, str) else ""
+                if callbacks.on_trigger_event is not None:
+                    callbacks.on_trigger_event(state, message, busy, trigger)
+                else:
+                    callbacks.on_event(state, message, busy)
                 self._send_json(200, {"ok": True, "state": state.value})
                 return
 

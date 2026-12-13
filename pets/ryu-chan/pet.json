@@ -4,5 +4,72 @@
   "description": "A silver-haired dragon girl companion.",
   "spriteVersionNumber": 2,
   "spritesheetPath": "spritesheet.webp",
-  "author": "LuiccianDev"
+  "author": "LuiccianDev",
+  "variants": {
+    "idle": [
+      {
+        "id": "v2",
+        "path": "variants/idle_v2.webp",
+        "frames": 6,
+        "triggers": []
+      }
+    ],
+    "running_right": [
+      {
+        "id": "v2",
+        "path": "variants/running_right_v2.webp",
+        "frames": 8,
+        "triggers": []
+      }
+    ],
+    "running_left": [
+      {
+        "id": "v2",
+        "path": "variants/running_left_v2.webp",
+        "frames": 8,
+        "triggers": []
+      }
+    ],
+    "failed": [
+      {
+        "id": "v2",
+        "path": "variants/failed_v2.webp",
+        "frames": 8,
+        "triggers": [
+          "PostToolUse:error",
+          "Stop:error"
+        ]
+      }
+    ],
+    "coding": [
+      {
+        "id": "v2",
+        "path": "variants/coding_v2.webp",
+        "frames": 6,
+        "triggers": [
+          "PreToolUse:run_command",
+          "PreToolUse:bash"
+        ]
+      },
+      {
+        "id": "v3",
+        "path": "variants/coding_v3.webp",
+        "frames": 6,
+        "triggers": [
+          "PreToolUse:edit",
+          "PreToolUse:write"
+        ]
+      }
+    ],
+    "review": [
+      {
+        "id": "v2",
+        "path": "variants/review_v2.webp",
+        "frames": 6,
+        "triggers": [
+          "PostToolUse"
+        ]
+      }
+    ]
+  }
 }

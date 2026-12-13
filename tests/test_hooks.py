@@ -78,3 +78,13 @@ def test_dispatch_hook_stdin_survives_closed_port_and_bad_json(tmp_path: Path):
     snap = load_state_snapshot(state_file)
     assert snap is not None
     assert snap.state == PetState.REVIEW
+
+
+def test_map_hook_payload_captures_trigger_hint():
+    ev_cmd = map_hook_payload({"hookEventName": "PreToolUse", "toolName": "run_command"})
+    assert ev_cmd is not None
+    assert ev_cmd.trigger == "PreToolUse:run_command"
+
+    ev_err = map_hook_payload({"hookEventName": "PostToolUse", "isError": True})
+    assert ev_err is not None
+    assert ev_err.trigger == "PostToolUse:error"

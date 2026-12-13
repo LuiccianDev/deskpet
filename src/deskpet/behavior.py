@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from deskpet.models import ANIMATIONS, PetState
+from deskpet.models import ANIMATIONS, AnimationVariant, PetState
 
 WALK_SPEED_PX = 3
 SCREEN_MARGIN_PX = 12
@@ -57,6 +57,9 @@ class PetController:
         self._startled = False
         self._agent_busy = False
         self._busy_since: float | None = None
+        self._variants: dict[str, tuple[AnimationVariant, ...]] = {}
+        self._active_variant: str | None = None
+        self._variant_cursor: dict[str, int] = {}
 
     @property
     def state(self) -> PetState:
@@ -75,6 +78,38 @@ class PetController:
         return self._bubble_text
 
     @property
+    def active_variant(self) -> str | None:
+        return self._active_variant
+
+    def set_variants(self, variants: dict[str, tuple[AnimationVariant, ...]]) -> None:
+        self._variants = dict(variants)
+        self._active_variant = None
+        self._variant_cursor.clear()
+
+    def current_frame_count(self) -> int:
+        if self._active_variant is not None:
+            for var in self._variants.get(self._state.value, ()):
+                if var.id == self._active_variant:
+                    return var.frames
+        return len(ANIMATIONS[self._state].frame_times_ms)
+
+    def _pick_variant(self, state: PetState, trigger: str = "") -> str | None:
+        variants = self._variants.get(state.value, ())
+        if not variants:
+            return None
+        trig_lower = trigger.strip().lower()
+        if trig_lower:
+            for var in variants:
+                for pattern in var.triggers:
+                    pat = pattern.lower()
+                    if trig_lower == pat or trig_lower.startswith(pat) or pat in trig_lower:
+                        return var.id
+        options: list[str | None] = [None, *(var.id for var in variants)]
+        idx = self._variant_cursor.get(state.value, 0) % len(options)
+        self._variant_cursor[state.value] = (idx + 1) % len(options)
+        return options[idx]
+
+    @property
     def walk_velocity(self) -> int:
         if self._state == PetState.RUNNING_RIGHT:
             return WALK_SPEED_PX
@@ -87,13 +122,14 @@ class PetController:
         return times[self._frame_index % len(times)]
 
     def advance_frame(self) -> int:
-        times = ANIMATIONS[self._state].frame_times_ms
-        self._frame_index = (self._frame_index + 1) % len(times)
+        count = self.current_frame_count()
+        self._frame_index = (self._frame_index + 1) % max(1, count)
         return self.current_frame_duration_ms()
 
-    def set_state(self, state: PetState, message: str | None = None) -> None:
+    def set_state(self, state: PetState, message: str | None = None, *, trigger: str = "") -> None:
         self._state = state
         self._frame_index = 0
+        self._active_variant = self._pick_variant(state, trigger)
         resolved = ANIMATIONS[state].default_message if message is None else message
         self._bubble_text = resolved
 
@@ -109,11 +145,12 @@ class PetController:
         message: str | None = None,
         *,
         agent_busy: bool = False,
+        trigger: str = "",
     ) -> None:
         self._startled = False
         self._agent_busy = agent_busy
         self._busy_since = self._clock() if agent_busy else None
-        self.set_state(state, message)
+        self.set_state(state, message, trigger=trigger)
 
     def clear_bubble(self) -> None:
         self._bubble_text = ""
@@ -124,7 +161,7 @@ class PetController:
     def on_click(self) -> None:
         self._startled = False
         next_state = PetState.WAVING if self._state == PetState.JUMPING else PetState.JUMPING
-        self.set_state(next_state, self._rng.choice(HAPPY_MESSAGES))
+        self.set_state(next_state, self._rng.choice(HAPPY_MESSAGES), trigger="click")
 
     def on_double_click(self) -> None:
         self._startled = False

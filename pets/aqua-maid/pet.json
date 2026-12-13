@@ -4,5 +4,38 @@
   "description": "A blue-haired chibi maid companion.",
   "spriteVersionNumber": 2,
   "spritesheetPath": "spritesheet.webp",
-  "author": "David"
+  "author": "LuiccianDev",
+  "variants": {
+    "jumping": [
+      {
+        "id": "v2",
+        "path": "variants/jumping_v2.webp",
+        "frames": 5,
+        "triggers": [
+          "click"
+        ]
+      }
+    ],
+    "coding": [
+      {
+        "id": "v2",
+        "path": "variants/coding_v2.webp",
+        "frames": 6,
+        "triggers": [
+          "PreToolUse:run_command",
+          "PreToolUse:bash"
+        ]
+      }
+    ],
+    "review": [
+      {
+        "id": "v2",
+        "path": "variants/review_v2.webp",
+        "frames": 6,
+        "triggers": [
+          "PostToolUse"
+        ]
+      }
+    ]
+  }
 }

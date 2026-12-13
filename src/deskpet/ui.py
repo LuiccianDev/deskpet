@@ -22,7 +22,7 @@ from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
 
 
 class _BridgeSignals(QObject):
-    event_received = Signal(object, str, bool)
+    event_received = Signal(object, str, bool, str)
     character_requested = Signal(str)
     quit_requested = Signal()
 
@@ -60,6 +60,7 @@ class PetWindow(QWidget):
         self.move(screen_geo.right() - 264, screen_geo.bottom() - 294)
 
         self._sheet = QPixmap()
+        self._variant_sheets: dict[tuple[str, str], QPixmap] = {}
         self.select_pet(initial_pet_id, persist=False)
 
         self._drag_offset: QPoint | None = None
@@ -72,13 +73,17 @@ class PetWindow(QWidget):
             snap = load_state_snapshot(default_state_file())
             if snap is not None and snap.agent_busy:
                 self._controller.apply_external_event(
-                    snap.state, snap.message, agent_busy=snap.agent_busy
+                    snap.state,
+                    snap.message,
+                    agent_busy=snap.agent_busy,
+                    trigger=snap.trigger,
                 )
             callbacks = BridgeCallbacks(
                 on_event=self._emit_bridge_event,
                 on_character=self._emit_character_request,
                 get_status=self._bridge_status,
                 on_quit=self._emit_quit_request,
+                on_trigger_event=self._emit_bridge_event,
             )
             server = BridgeServer(callbacks, port=hook_port)
             if server.start():
@@ -102,9 +107,11 @@ class PetWindow(QWidget):
         self._mood_timer.timeout.connect(self._pick_autonomous_mood)
         self._mood_timer.start(self._controller.next_mood_delay_ms())
 
-    def _emit_bridge_event(self, state: PetState, message: str, agent_busy: bool) -> None:
+    def _emit_bridge_event(
+        self, state: PetState, message: str, agent_busy: bool, trigger: str = ""
+    ) -> None:
         with contextlib.suppress(RuntimeError):
-            self._signals.event_received.emit(state, message, agent_busy)
+            self._signals.event_received.emit(state, message, agent_busy, trigger)
 
     def _emit_character_request(self, pet_id: str) -> bool:
         if pet_id not in self._packs:
@@ -127,8 +134,12 @@ class PetWindow(QWidget):
             "agentBusy": self._controller.agent_busy,
         }
 
-    def _handle_bridge_event(self, state: PetState, message: str, agent_busy: bool) -> None:
-        self._controller.apply_external_event(state, message, agent_busy=agent_busy)
+    def _handle_bridge_event(
+        self, state: PetState, message: str, agent_busy: bool, trigger: str = ""
+    ) -> None:
+        self._controller.apply_external_event(
+            state, message, agent_busy=agent_busy, trigger=trigger
+        )
         self._sync_after_transition()
 
     def stop_bridge(self) -> None:
@@ -143,6 +154,16 @@ class PetWindow(QWidget):
     def select_pet(self, pet_id: str, *, persist: bool = True) -> None:
         pack = self._packs[pet_id]
         self._pet_id = pet_id
+        self._controller.set_variants(pack.manifest.variants)
+        self._variant_sheets = {}
+        root_resolved = pack.root_dir.resolve()
+        for state_key, variants in pack.manifest.variants.items():
+            for var in variants:
+                vpath = (root_resolved / var.path).resolve()
+                if vpath.is_relative_to(root_resolved) and vpath.is_file():
+                    pix = QPixmap(str(vpath))
+                    if not pix.isNull():
+                        self._variant_sheets[(state_key, var.id)] = pix
         self._sheet = QPixmap(str(pack.spritesheet_file))
         if self._sheet.isNull():
             print(
@@ -215,20 +236,36 @@ class PetWindow(QWidget):
             painter.setPen(QColor(fg_hex))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, bubble)
 
-        row = ANIMATIONS[self._controller.state].row
-        src = QRect(
-            self._controller.frame_index * CELL_WIDTH,
-            row * CELL_HEIGHT,
-            CELL_WIDTH,
-            CELL_HEIGHT,
+        active_var = self._controller.active_variant
+        variant_pix = (
+            self._variant_sheets.get((self._controller.state.value, active_var))
+            if active_var is not None
+            else None
         )
+        if variant_pix is not None:
+            src = QRect(
+                self._controller.frame_index * CELL_WIDTH,
+                0,
+                CELL_WIDTH,
+                CELL_HEIGHT,
+            )
+            source_pix = variant_pix
+        else:
+            row = ANIMATIONS[self._controller.state].row
+            src = QRect(
+                self._controller.frame_index * CELL_WIDTH,
+                row * CELL_HEIGHT,
+                CELL_WIDTH,
+                CELL_HEIGHT,
+            )
+            source_pix = self._sheet
         dst = QRect(
             (self.width() - CELL_WIDTH) // 2,
             self.height() - CELL_HEIGHT - 6,
             CELL_WIDTH,
             CELL_HEIGHT,
         )
-        painter.drawPixmap(dst, self._sheet, src)
+        painter.drawPixmap(dst, source_pix, src)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

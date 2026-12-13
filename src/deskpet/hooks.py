@@ -28,6 +28,7 @@ class HookEvent:
     message: str
     agent_busy: bool
     source: str
+    trigger: str = ""
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class StateSnapshot:
     pet_id: str
     source: str
     updated_at: str
+    trigger: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -49,6 +51,7 @@ class StateSnapshot:
             "petId": self.pet_id,
             "source": self.source,
             "updatedAt": self.updated_at,
+            "trigger": self.trigger,
         }
 
 
@@ -113,24 +116,59 @@ def map_hook_payload(payload: dict) -> HookEvent | None:
     source = f"hook:{event_name}"
     if event_name in _SIMPLE_EVENT_MAP:
         state, message, busy = _SIMPLE_EVENT_MAP[event_name]
-        return HookEvent(state=state, message=message, agent_busy=busy, source=source)
+        return HookEvent(
+            state=state,
+            message=message,
+            agent_busy=busy,
+            source=source,
+            trigger=event_name,
+        )
 
     if event_name == "PreToolUse":
         tool = _extract_tool_name(payload)
         msg = "Running..." if "command" in tool.lower() else "Coding..."
-        return HookEvent(state=PetState.CODING, message=msg, agent_busy=True, source=source)
+        trigger = f"PreToolUse:{tool}" if tool else "PreToolUse"
+        return HookEvent(
+            state=PetState.CODING,
+            message=msg,
+            agent_busy=True,
+            source=source,
+            trigger=trigger,
+        )
 
     if event_name == "PostToolUse":
         if _is_error_payload(payload):
-            return HookEvent(state=PetState.FAILED, message="ERR!", agent_busy=True, source=source)
-        return HookEvent(state=PetState.CODING, message="", agent_busy=True, source=source)
+            return HookEvent(
+                state=PetState.FAILED,
+                message="ERR!",
+                agent_busy=True,
+                source=source,
+                trigger="PostToolUse:error",
+            )
+        return HookEvent(
+            state=PetState.CODING,
+            message="",
+            agent_busy=True,
+            source=source,
+            trigger="PostToolUse",
+        )
 
     if event_name == "Stop":
         if _is_error_payload(payload):
             return HookEvent(
-                state=PetState.FAILED, message="Stopped!", agent_busy=False, source=source
+                state=PetState.FAILED,
+                message="Stopped!",
+                agent_busy=False,
+                source=source,
+                trigger="Stop:error",
             )
-        return HookEvent(state=PetState.REVIEW, message="LGTM!", agent_busy=False, source=source)
+        return HookEvent(
+            state=PetState.REVIEW,
+            message="LGTM!",
+            agent_busy=False,
+            source=source,
+            trigger="Stop",
+        )
 
     return None
 
@@ -172,6 +210,7 @@ def load_state_snapshot(path: Path) -> StateSnapshot | None:
         pet_id=str(raw.get("petId") or DEFAULT_PET_ID),
         source=str(raw.get("source") or ""),
         updated_at=str(raw.get("updatedAt") or ""),
+        trigger=str(raw.get("trigger") or ""),
     )
 
 
@@ -183,6 +222,7 @@ def update_state_snapshot(
     agent_busy: bool | None = None,
     pet_id: str | None = None,
     source: str,
+    trigger: str | None = None,
 ) -> StateSnapshot:
     """Read-modify-write state.json preserving unspecified fields."""
     prev = load_state_snapshot(path)
@@ -193,6 +233,7 @@ def update_state_snapshot(
         pet_id=pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID),
         source=source,
         updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        trigger=trigger if trigger is not None else (prev.trigger if prev else ""),
     )
     save_state_snapshot(path, snapshot)
     return snapshot
@@ -225,6 +266,7 @@ def dispatch_hook_stdin(
             message=hook_event.message,
             agent_busy=hook_event.agent_busy,
             source=hook_event.source,
+            trigger=hook_event.trigger,
         )
 
     safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
@@ -236,6 +278,7 @@ def dispatch_hook_stdin(
                 "message": hook_event.message,
                 "agentBusy": hook_event.agent_busy,
                 "source": hook_event.source,
+                "trigger": hook_event.trigger,
             }
         ).encode("utf-8"),
         headers={"Content-Type": "application/json"},
