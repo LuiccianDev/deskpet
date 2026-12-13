@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -96,13 +98,38 @@ class SidecarHandler(JsonHTTPHandler):
 
     ctx: _SidecarContext
 
+    def _boot_index(self) -> bytes:
+        """Return index.html with the active IDE theme baked in to avoid a default-color flash."""
+        theme = load_ide_theme(self.ctx.theme_file).to_dict()
+        hex_re = re.compile(r"^#[0-9a-fA-F]{6}$")
+        if not all(
+            hex_re.match(str(theme.get(k, ""))) for k in ("background", "foreground", "accent")
+        ):
+            return self.ctx.index_html
+
+        def _hex_lum(color: str) -> float:
+            r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+            return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+
+        scheme = "light" if _hex_lum(theme["background"]) > 0.6 else "dark"
+        accent_ink = "#ffffff" if _hex_lum(theme["accent"]) < 0.45 else "#0e1116"
+        css = (
+            f":root{{color-scheme:{scheme};--ide-bg:{theme['background']};"
+            f"--ide-fg:{theme['foreground']};--ide-accent:{theme['accent']};"
+            f"--accent-ink:{accent_ink};}}"
+        )
+        boot = json.dumps(theme).replace("<", "\\u003c")
+        return self.ctx.index_html.replace(b"/*__BOOT_CSS__*/", css.encode()).replace(
+            b"/*__BOOT_THEME__*/ null", boot.encode()
+        )
+
     def do_GET(self) -> None:
         if not self._verify_loopback_request():
             return
 
         path = urlsplit(self.path).path
         if path == "/":
-            self._send_bytes(200, "text/html; charset=utf-8", self.ctx.index_html)
+            self._send_bytes(200, "text/html; charset=utf-8", self._boot_index())
             return
 
         if path == "/api/config":
@@ -143,6 +170,17 @@ class SidecarHandler(JsonHTTPHandler):
                         "displayName": pack.manifest.display_name,
                         "description": pack.manifest.description,
                         "author": pack.manifest.author or "",
+                        "variants": {
+                            s_key: [
+                                {
+                                    "id": var.id,
+                                    "frames": var.frames,
+                                    "triggers": list(var.triggers),
+                                }
+                                for var in v_list
+                            ]
+                            for s_key, v_list in pack.manifest.variants.items()
+                        },
                     }
                     for pid, pack in packs.items()
                 ],
@@ -166,6 +204,38 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_bytes(200, "image/webp", pack.spritesheet_file.read_bytes())
             except OSError as exc:
                 self._send_json(500, {"error": f"Failed to read sprite ({exc})"})
+            return
+
+        if path.startswith("/api/variant/"):
+            parts = [unquote(p) for p in path.removeprefix("/api/variant/").split("/")]
+            if len(parts) != 3 or not all(parts):
+                self._send_json(404, {"error": "Invalid variant path"})
+                return
+            pet_id, state_key, variant_id = parts
+            packs, error = self.ctx.safe_discover_pets()
+            if error:
+                self._send_json(500, {"error": error})
+                return
+            pack = packs.get(pet_id)
+            if pack is None or validate_pack(pack, check_dimensions=False):
+                self._send_json(404, {"error": "Unknown or invalid pet pack"})
+                return
+            var = next(
+                (v for v in pack.manifest.variants.get(state_key, ()) if v.id == variant_id),
+                None,
+            )
+            if var is None:
+                self._send_json(404, {"error": "Unknown variant"})
+                return
+            root = pack.root_dir.resolve()
+            vfile = (root / var.path).resolve()
+            if not vfile.is_relative_to(root) or not vfile.is_file():
+                self._send_json(404, {"error": "Variant file not found"})
+                return
+            try:
+                self._send_bytes(200, "image/webp", vfile.read_bytes())
+            except OSError as exc:
+                self._send_json(500, {"error": f"Failed to read variant ({exc})"})
             return
 
         self._send_json(404, {"error": "Not found"})

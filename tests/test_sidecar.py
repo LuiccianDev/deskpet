@@ -443,3 +443,132 @@ def test_sidecar_status_theme_fallback(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_serves_variant_and_blocks_traversal(tmp_path: Path):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(
+        amber / "variants" / "coding_v2.webp", format="WEBP"
+    )
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                            "triggers": ["PreToolUse:run_command"],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        amber_info = next(p for p in status["pets"] if p["id"] == "amber")
+        assert "coding" in amber_info["variants"]
+        assert amber_info["variants"]["coding"][0]["id"] == "v2"
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/variant/amber/coding/v2", timeout=2
+        ) as vresp:
+            assert vresp.status == 200
+            assert vresp.headers["Content-Type"] == "image/webp"
+
+        try:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/variant/amber/coding/missing", timeout=2
+            )
+            raise AssertionError("expected 404")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
+    mod = _load_sidecar_module()
+    theme_file = tmp_path / "app_storage.json"
+    theme_file.write_text(
+        json.dumps({"theme-preset-dark": "Dracula", "hubSurfaceBackgroundColor": "#282A36"}),
+        encoding="utf-8",
+    )
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+        theme_file=theme_file,
+    )
+    port = srv.server_address[1]
+    mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+        injected_css = (
+            ":root{color-scheme:dark;--ide-bg:#282a36;--ide-fg:#f8f8f2;"
+            "--ide-accent:#bd93f9;--accent-ink:#0e1116;}"
+        )
+        assert injected_css in html
+        assert html.index("--ide-bg: #18191c;") < html.index(injected_css)
+        assert "/*__BOOT_CSS__*/" not in html
+        assert "/*__BOOT_THEME__*/" not in html
+        assert "uniform float u_aspect;" in html
+        assert "drawCurrent();" in html
+
+        import re
+        import shutil
+        import subprocess
+
+        m = re.search(
+            r"let ideTheme = Object\.assign\(\{.*?\},\s*(\{.*?\})\s*\);",
+            html,
+            re.DOTALL,
+        )
+        assert m is not None, "Injected ideTheme Object.assign payload is malformed"
+        assert json.loads(m.group(1)) == {
+            "background": "#282a36",
+            "foreground": "#f8f8f2",
+            "accent": "#bd93f9",
+            "preset": "Dracula",
+        }
+        assert "} null)" not in html
+
+        node = shutil.which("node")
+        if node:
+            script_match = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+            assert script_match is not None
+            js_file = tmp_path / "boot_check.js"
+            js_file.write_text(script_match.group(1), encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"Sidecar JS syntax error: {proc.stderr}"
+    finally:
+        srv.shutdown()
+        srv.server_close()

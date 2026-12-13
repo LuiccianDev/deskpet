@@ -3,6 +3,10 @@
   "name": "deskpet",
   "displayName": "Deskpet",
   "version": "0.1.3",
+  "author": "LuiccianDev",
+  "homepage": "https://github.com/LuiccianDev/deskpet",
+  "repository": "https://github.com/LuiccianDev/deskpet",
+  "logo": "assets/logo.webp",
   "description": "Lightweight PySide6 desktop pet companion synced via Antigravity lifecycle hooks and an optional sidecar panel.",
   "suggestedPrompts": [
     "Open the Deskpet sidecar panel",
