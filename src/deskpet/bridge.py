@@ -416,12 +416,35 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         return data
 
 
+LOOPBACK_CONNECT_TIMEOUT_S = 0.06
+
+
 class _LoopbackHTTPConnection(http.client.HTTPConnection):
-    """Loopback HTTP/1.1 connection with TCP_NODELAY enabled."""
+    """Loopback HTTP/1.1 connection with TCP_NODELAY and fast connect timeout."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        timeout: float | None = None,
+        *,
+        connect_timeout: float | None = None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout)
+        self._connect_timeout = connect_timeout
 
     def connect(self) -> None:
-        super().connect()
+        read_timeout = self.timeout
+        if self._connect_timeout is not None and (
+            read_timeout is None or self._connect_timeout < read_timeout
+        ):
+            self.timeout = self._connect_timeout
+        try:
+            super().connect()
+        finally:
+            self.timeout = read_timeout
         if self.sock is not None:
+            self.sock.settimeout(read_timeout)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
@@ -480,7 +503,12 @@ def _request_loopback(
             reused = slot.conn is not None
             conn = slot.conn
             if conn is None:
-                conn = _LoopbackHTTPConnection("127.0.0.1", port, timeout=timeout_s)
+                conn = _LoopbackHTTPConnection(
+                    "127.0.0.1",
+                    port,
+                    timeout=timeout_s,
+                    connect_timeout=min(timeout_s, LOOPBACK_CONNECT_TIMEOUT_S),
+                )
                 slot.conn = conn
             try:
                 conn.timeout = timeout_s

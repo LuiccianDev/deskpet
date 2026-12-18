@@ -651,14 +651,6 @@ class SidecarHandler(JsonHTTPHandler):
         if data is None:
             return
         self.ctx.invalidate_bridge_probe()
-        if probe_bridge(self.ctx.bridge_port) is not None:
-            self.ctx.clear_launching()
-            self._send_json(200, {"ok": True, "alreadyRunning": True})
-            return
-        packs, error = self.ctx.safe_discover_pets()
-        if error or not packs:
-            self._send_json(500, {"error": error or "No valid pet packs available"})
-            return
 
         with self.ctx.launch_lock:
             if probe_bridge(self.ctx.bridge_port) is not None:
@@ -670,6 +662,11 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(200, {"ok": True, "launching": True})
                 return
             self.ctx.launch_deadline_mono = None
+
+            packs, error = self.ctx.safe_discover_pets()
+            if error or not packs:
+                self._send_json(500, {"error": error or "No valid pet packs available"})
+                return
 
             snap = load_state_snapshot(self.ctx.state_file)
             candidate = snap.pet_id if snap else DEFAULT_PET_ID

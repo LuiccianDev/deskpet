@@ -2693,18 +2693,12 @@ def test_sidecar_launch_already_running_empty_packs_and_oserror(
             )
             return urllib.request.urlopen(req, timeout=2)
 
-        # 1. Pre-lock alreadyRunning
+        # 1. alreadyRunning inside launch lock
         monkeypatch.setattr(mod, "probe_bridge", lambda _p: {"ok": True})
         with post_launch() as resp:
             assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "alreadyRunning": True}
 
-        # 2. Inside-lock alreadyRunning race
-        probe_calls = iter([None, {"ok": True}])
-        monkeypatch.setattr(mod, "probe_bridge", lambda _p: next(probe_calls))
-        with post_launch() as resp:
-            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "alreadyRunning": True}
-
-        # 3. subprocess.Popen OSError -> 500 + stderr log
+        # 2. subprocess.Popen OSError -> 500 + stderr log
         monkeypatch.setattr(mod, "probe_bridge", lambda _p: None)
         monkeypatch.setattr(
             mod.subprocess,
@@ -2765,6 +2759,44 @@ def test_sidecar_resolve_port_default_and_boot_index_invalid_theme(tmp_path: Pat
             html = resp.read().decode("utf-8")
         assert "/*__BOOT_CSS__*/" in html
         assert "/*__BOOT_TOKEN__*/" not in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_probes_bridge_once_per_launch(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47891,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    probe_calls: list[int] = []
+    popen_calls: list[list[str]] = []
+    try:
+        monkeypatch.setattr(mod, "probe_bridge", lambda p: probe_calls.append(p) or None)
+        monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **_kw: popen_calls.append(cmd))
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "launched": True}
+
+        assert len(probe_calls) == 1
+        assert len(popen_calls) == 1
     finally:
         srv.shutdown()
         srv.server_close()

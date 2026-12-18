@@ -1414,3 +1414,27 @@ def test_is_deskpet_bridge_health_distinguishes_deskpet_from_other_services():
     assert is_deskpet_bridge_health({"ok": False, "petId": "amber", "state": "idle"}) is False
     assert is_deskpet_bridge_health({"ok": True, "petId": "", "state": "idle"}) is False
     assert is_deskpet_bridge_health({"ok": True, "petId": "amber", "state": ""}) is False
+
+
+def test_probe_bridge_preserves_read_timeout_after_fast_connect(tmp_path: Path):
+    import time
+
+    from deskpet.bridge import LOOPBACK_CONNECT_TIMEOUT_S
+
+    def _slow_status() -> dict:
+        time.sleep(LOOPBACK_CONNECT_TIMEOUT_S + 0.05)
+        return {"ok": True, "service": "deskpet", "petId": "amber", "state": "idle"}
+
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=_slow_status,
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        health = probe_bridge(server.port, timeout_s=0.5)
+        assert health is not None
+        assert health["petId"] == "amber"
+    finally:
+        server.stop()

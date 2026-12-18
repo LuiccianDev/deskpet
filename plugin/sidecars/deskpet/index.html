@@ -1363,6 +1363,7 @@ let lastPetKey = '';
 let mutating = false;
 let clickTimer = null;
 let mutationError = '';
+const POLL_LAUNCH_MS = 180;
 const POLL_ACTIVE_MS = 800;
 const POLL_UNCHANGED_MS = 2000;
 const POLL_DESKTOP_MS = 2500;
@@ -1925,7 +1926,7 @@ function stopStatusPolling() {
 
 function computePollDelayMs(ok) {
   if (!ok) return POLL_ERROR_MS;
-  if (desktopLaunching) return POLL_ACTIVE_MS;
+  if (desktopLaunching) return POLL_LAUNCH_MS;
   if (desktopRunning) return POLL_DESKTOP_MS;
   if (agentBusy) return POLL_ACTIVE_MS;
   if (unchangedPollCount >= 3) return POLL_UNCHANGED_MS;
@@ -1961,6 +1962,11 @@ async function postMutation(url, payload) {
     }
     if (res.ok && (!data || data.ok !== false)) {
       clearMutationError();
+      if (url === '/api/launch' && data && (data.launched || data.launching)) {
+        desktopLaunching = true;
+        syncDesktopControls();
+        return true;
+      }
       await pollStatus(true);
       return true;
     }
@@ -1977,7 +1983,7 @@ async function postMutation(url, payload) {
   } finally {
     mutating = false;
     if (!document.hidden && pollTimer === null && !pollInFlight) {
-      scheduleNextPoll(POLL_ACTIVE_MS);
+      scheduleNextPoll(desktopLaunching ? POLL_LAUNCH_MS : POLL_ACTIVE_MS);
     }
   }
 }
