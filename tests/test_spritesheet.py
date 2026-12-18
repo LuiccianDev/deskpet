@@ -1,9 +1,12 @@
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+import pytest
+from PIL import Image, UnidentifiedImageError
 
+from deskpet import spritesheet
 from deskpet.spritesheet import (
+    assemble_v2_pack,
     convert_sheet,
     despill_green,
     fit_cell_bottom_center,
@@ -72,3 +75,112 @@ def test_segment_strip_frames_ignores_dark_green_floor_shadow():
                 strip.putpixel((x, y), (220, 120, 90))
     frames = segment_strip_frames(strip, bg_rgb=np.array([2, 255, 4], dtype=np.uint8))
     assert len(frames) == 2
+
+
+@pytest.mark.parametrize(
+    ("ext", "fmt"),
+    [
+        (".webp", "WEBP"),
+        (".png", "PNG"),
+        (".jpg", "JPEG"),
+    ],
+)
+def test_convert_sheet_accepts_allowed_formats(tmp_path: Path, ext: str, fmt: str):
+    src = tmp_path / f"sheet{ext}"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format=fmt)
+    out = tmp_path / f"out_{fmt.lower()}"
+    outputs = convert_sheet(src, out, bg_mode="white", no_upscale=True)
+    assert (out / "spritesheet.webp").is_file()
+    assert len(outputs) == 10
+
+
+@pytest.mark.parametrize("filename", ["sheet.bmp", "sheet.png"])
+def test_convert_sheet_rejects_unsupported_format(tmp_path: Path, filename: str):
+    src = tmp_path / filename
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="BMP")
+    with pytest.raises(UnidentifiedImageError):
+        convert_sheet(src, tmp_path / "out", bg_mode="white", no_upscale=True)
+
+
+def test_convert_sheet_rejects_oversized_file(tmp_path: Path, monkeypatch):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_BYTES", src.stat().st_size - 1)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        convert_sheet(src, tmp_path / "out", bg_mode="white", no_upscale=True)
+
+
+def test_convert_sheet_rejects_decompression_bomb_and_preserves_stricter_limit(
+    tmp_path: Path, monkeypatch
+):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+
+    # 80 * 110 = 8800 pixels > 2 * 1000 triggers DecompressionBombError
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_PIXELS", 1000)
+    with pytest.raises(Image.DecompressionBombError):
+        convert_sheet(src, tmp_path / "out", bg_mode="white", no_upscale=True)
+
+    # Stricter caller-configured MAX_IMAGE_PIXELS must be preserved and restored
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_PIXELS", 40_000_000)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)
+    with pytest.raises(Image.DecompressionBombError):
+        convert_sheet(src, tmp_path / "out", bg_mode="white", no_upscale=True)
+    assert Image.MAX_IMAGE_PIXELS == 1000
+
+
+def test_assemble_v2_pack_rejects_unsupported_oversized_and_bomb(tmp_path: Path, monkeypatch):
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    # Disguised BMP with .png extension must be rejected by formats allowlist
+    bad_strip = ref_dir / "01_idle_abcdef.png"
+    Image.new("RGB", (200, 100), (0, 255, 0)).save(bad_strip, format="BMP")
+    with pytest.raises(UnidentifiedImageError):
+        assemble_v2_pack(
+            ref_dir,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+
+    # Valid PNG strip succeeds
+    strip = Image.new("RGB", (200, 100), (0, 255, 0))
+    for y in range(20, 85):
+        for x in range(30, 90):
+            strip.putpixel((x, y), (220, 120, 90))
+    strip.save(bad_strip, format="PNG")
+
+    written = assemble_v2_pack(
+        ref_dir,
+        out_dir,
+        pet_id="test",
+        display_name="Test",
+        description="Test pet",
+    )
+    assert (out_dir / "spritesheet.webp") in written
+
+    # Oversized file rejected
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_BYTES", bad_strip.stat().st_size - 1)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        assemble_v2_pack(
+            ref_dir,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_BYTES", 50 * 1024 * 1024)
+
+    # Decompression bomb rejected (200 * 100 = 20_000 pixels > 2 * 5_000)
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_PIXELS", 5_000)
+    with pytest.raises(Image.DecompressionBombError):
+        assemble_v2_pack(
+            ref_dir,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )

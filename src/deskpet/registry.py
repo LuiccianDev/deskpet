@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from deskpet.models import (
     ATLAS_HEIGHT,
@@ -16,6 +19,20 @@ from deskpet.models import (
     PetPack,
     load_manifest,
 )
+
+ALLOWED_PACK_FORMATS: tuple[str, ...] = ("WEBP",)
+MAX_PACK_IMAGE_PIXELS = 16_000_000
+
+
+@contextlib.contextmanager
+def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
+    """Clamp Pillow's MAX_IMAGE_PIXELS ceiling without raising a stricter caller limit."""
+    previous = image_module.MAX_IMAGE_PIXELS
+    image_module.MAX_IMAGE_PIXELS = max_pixels if previous is None else min(previous, max_pixels)
+    try:
+        yield
+    finally:
+        image_module.MAX_IMAGE_PIXELS = previous
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
@@ -167,9 +184,12 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
             return errors
 
         try:
-            with Image.open(sprite) as img:
+            with (
+                _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
+                Image.open(sprite, formats=list(ALLOWED_PACK_FORMATS)) as img,
+            ):
                 size = img.size
-        except OSError as exc:
+        except (OSError, Image.DecompressionBombError) as exc:
             errors.append(f"{pack.manifest.id}: unreadable spritesheet ({exc})")
             return errors
 
@@ -196,9 +216,12 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                 try:
                     from PIL import Image
 
-                    with Image.open(vfile) as vimg:
+                    with (
+                        _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
+                        Image.open(vfile, formats=list(ALLOWED_PACK_FORMATS)) as vimg,
+                    ):
                         vsize = vimg.size
-                except OSError as exc:
+                except (OSError, Image.DecompressionBombError) as exc:
                     errors.append(
                         f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
                     )

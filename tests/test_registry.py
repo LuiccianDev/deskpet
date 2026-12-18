@@ -191,3 +191,83 @@ def test_validate_pack_rejects_symlinked_internal_file_and_oversized_assets(tmp_
     big_pack = discover_pets(pets_dir)["oversized"]
     big_errors = validate_pack(big_pack, check_dimensions=False)
     assert any("byte limit" in err.lower() for err in big_errors)
+
+
+def test_validate_pack_rejects_non_webp_renamed_to_webp(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "disguised")
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="PNG")
+    pack = discover_pets(tmp_path)["disguised"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable spritesheet" in err for err in errors)
+
+
+def test_validate_pack_rejects_non_webp_variant_renamed_to_webp(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "amber")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="PNG")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["amber"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable variant coding/v2" in err for err in errors)
+
+
+def test_validate_pack_rejects_oversized_spritesheet_and_variant(tmp_path: Path, monkeypatch):
+    pet_dir = _write_pack(tmp_path, "large")
+    sprite_size = (pet_dir / "spritesheet.webp").stat().st_size
+    monkeypatch.setattr(registry, "MAX_SPRITE_BYTES", sprite_size - 1)
+    pack = discover_pets(tmp_path)["large"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("byte limit" in err.lower() for err in errors)
+
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    variant_path = vdir / "coding_v2.webp"
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(variant_path, format="WEBP")
+    variant_size = variant_path.stat().st_size
+    (pet_dir / "spritesheet.webp").write_bytes(b"\x00" * 16)
+    monkeypatch.setattr(registry, "MAX_SPRITE_BYTES", variant_size - 1)
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["large"]
+    errors = validate_pack(pack, check_dimensions=False)
+    assert any("variant coding/v2" in err and "byte limit" in err.lower() for err in errors)
+
+
+def test_validate_pack_catches_decompression_bomb_and_preserves_stricter_limit(
+    tmp_path: Path, monkeypatch
+):
+    _write_pack(tmp_path, "bomb")
+    pack = discover_pets(tmp_path)["bomb"]
+
+    # 1536 * 2288 = 3_514_368 pixels; ceiling of 1_000_000 triggers DecompressionBombError (> 2x)
+    monkeypatch.setattr(registry, "MAX_PACK_IMAGE_PIXELS", 1_000_000)
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable spritesheet" in err and "limit" in err.lower() for err in errors)
+
+    # Stricter caller-configured MAX_IMAGE_PIXELS must be preserved and restored
+    monkeypatch.setattr(registry, "MAX_PACK_IMAGE_PIXELS", 16_000_000)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 500_000)
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable spritesheet" in err and "limit" in err.lower() for err in errors)
+    assert Image.MAX_IMAGE_PIXELS == 500_000
+
+
+def test_validate_pack_catches_variant_decompression_bomb(tmp_path: Path, monkeypatch):
+    pet_dir = _write_pack(tmp_path, "vbomb")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["vbomb"]
+
+    # 1152 * 208 = 239_616 pixels; ceiling of 100_000 triggers DecompressionBombError
+    monkeypatch.setattr(registry, "MAX_PACK_IMAGE_PIXELS", 100_000)
+    Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable variant coding/v2" in err and "limit" in err.lower() for err in errors)

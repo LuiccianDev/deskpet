@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,33 @@ from deskpet.models import (
     GRID_ROWS,
     PetState,
 )
+
+ALLOWED_SOURCE_FORMATS: tuple[str, ...] = ("WEBP", "PNG", "JPEG")
+MAX_SOURCE_IMAGE_BYTES = 50 * 1024 * 1024  # 50 MiB
+MAX_SOURCE_IMAGE_PIXELS = 40_000_000
+
+
+@contextlib.contextmanager
+def _open_source_image(path: Path) -> Iterator[Image.Image]:
+    """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
+    size_bytes = path.stat().st_size
+    if size_bytes > MAX_SOURCE_IMAGE_BYTES:
+        raise ValueError(
+            f"Source image {path} exceeds maximum allowed size "
+            f"({size_bytes} > {MAX_SOURCE_IMAGE_BYTES} bytes)"
+        )
+    previous_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = (
+        MAX_SOURCE_IMAGE_PIXELS
+        if previous_max is None
+        else min(previous_max, MAX_SOURCE_IMAGE_PIXELS)
+    )
+    try:
+        with Image.open(path, formats=list(ALLOWED_SOURCE_FORMATS)) as img:
+            yield img
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_max
+
 
 ANIMATION_FILENAMES: dict[PetState, str] = {
     PetState.IDLE: "idle",
@@ -103,7 +132,7 @@ def convert_sheet(
     no_upscale: bool = False,
 ) -> list[Path]:
     """Slice an 8x11 spritesheet into a 1536x2288 RGBA atlas and 9 animated WebP files."""
-    with Image.open(input_path) as source:
+    with _open_source_image(input_path) as source:
         img = source.convert("RGBA")
 
     bg_rgb = detect_bg_color(img, bg_mode)
@@ -401,7 +430,7 @@ def assemble_v2_pack(
     all_heights: list[int] = []
     for state, versions in grouped.items():
         for ver, src_path in sorted(versions.items()):
-            with Image.open(src_path) as raw:
+            with _open_source_image(src_path) as raw:
                 bg_rgb = np.array(raw.convert("RGB"))[0, 0]
                 frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
             if not frames:
