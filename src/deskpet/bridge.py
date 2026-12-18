@@ -33,6 +33,7 @@ from deskpet.models import PetState
 MAX_REQUEST_BYTES = 16384
 MAX_DRAIN_BYTES = 65536
 MAX_HEALTH_RESPONSE_BYTES = 16384
+BRIDGE_SERVICE_NAME = "deskpet"
 DEFAULT_REQUEST_TIMEOUT_S = 5.0
 MAX_CONCURRENT_REQUESTS = 32
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -360,7 +361,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 
 def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
     """Query the running desktop pet health endpoint, returning None if unreachable."""
-    if not (1 <= port <= 65535):
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         return None
     try:
         with LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
@@ -369,7 +370,13 @@ def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
                 if len(raw) > MAX_HEALTH_RESPONSE_BYTES:
                     return None
                 data = json.loads(raw.decode("utf-8"))
-                return data if isinstance(data, dict) else None
+                if (
+                    isinstance(data, dict)
+                    and data.get("ok") is True
+                    and data.get("service") == BRIDGE_SERVICE_NAME
+                ):
+                    return data
+                return None
     except (
         OSError,
         http.client.HTTPException,
@@ -430,7 +437,9 @@ def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTT
             if path != "/health":
                 self._send_json(404, {"error": "Not found"})
                 return
-            self._send_json(200, callbacks.get_status())
+            status = dict(callbacks.get_status())
+            status.setdefault("service", BRIDGE_SERVICE_NAME)
+            self._send_json(200, status)
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path

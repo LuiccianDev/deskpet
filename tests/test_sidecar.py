@@ -1216,3 +1216,160 @@ def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: 
         with pytest.raises(ValueError, match="regular file"):
             mod._read_bounded_regular_file(fifo, max_bytes=16)
         assert time.monotonic() - start < 1.0
+
+
+def test_sidecar_ignores_foreign_listener_on_bridge_port(tmp_path: Path, monkeypatch):
+    import threading
+
+    from deskpet.bridge import JsonHTTPHandler, LoopbackHTTPServer
+
+    mod = _load_sidecar_module()
+    foreign_payload = {"body": {"status": "healthy"}}
+
+    class ForeignHandler(JsonHTTPHandler):
+        def do_GET(self) -> None:
+            self._send_json(200, foreign_payload["body"])
+
+    foreign = LoopbackHTTPServer(("127.0.0.1", 0), ForeignHandler)
+    foreign_port = foreign.server_address[1]
+    foreign_thread = threading.Thread(target=foreign.serve_forever, daemon=True)
+    foreign_thread.start()
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(
+        mod.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd) or object()
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=foreign_port,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for body in ({}, {"status": "healthy"}, {"ok": True}, {"ok": False, "service": "deskpet"}):
+            foreign_payload["body"] = body
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                status = json.loads(resp.read().decode("utf-8"))
+            assert status["desktopRunning"] is False
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            launch_payload = json.loads(resp.read().decode("utf-8"))
+        assert launch_payload == {"ok": True, "launched": True}
+        assert len(launched) == 1
+
+        foreign_payload["body"] = {
+            "ok": True,
+            "service": "deskpet",
+            "petId": "kitsune",
+            "state": "coding",
+            "agentBusy": True,
+        }
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        assert status["desktopRunning"] is True
+        assert status["snapshot"]["petId"] == "kitsune"
+        assert status["snapshot"]["state"] == "coding"
+        assert status["snapshot"]["agentBusy"] is True
+
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp:
+            launch_payload2 = json.loads(resp.read().decode("utf-8"))
+        assert launch_payload2 == {"ok": True, "alreadyRunning": True}
+        assert len(launched) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+        foreign.shutdown()
+        foreign.server_close()
+        foreign_thread.join(timeout=2)
+
+
+def test_sidecar_resolve_port_rejects_invalid_explicit_ports():
+    import pytest
+
+    mod = _load_sidecar_module()
+    assert mod._resolve_sidecar_port(0) == 0
+    assert mod._resolve_sidecar_port(65535) == 65535
+
+    for bad_port in (True, False, -1, 65536, "8080"):
+        with pytest.raises(ValueError):
+            mod._resolve_sidecar_port(bad_port)
+
+
+def test_sidecar_create_server_and_main_handle_busy_port_and_missing_index(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = Path(__file__).resolve().parents[1] / "pets"
+
+    # 1) Busy sidecar port raises contextual OSError in create_server and exits 1 in main
+    occupant = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    busy_port = occupant.server_address[1]
+    try:
+        with pytest.raises(OSError, match=f"127\\.0\\.0\\.1:{busy_port}"):
+            mod.create_server(
+                host="127.0.0.1",
+                port=busy_port,
+                state_file=tmp_path / "state.json",
+                bridge_port=1,
+                pets_dir=pets_dir,
+            )
+
+        monkeypatch.setenv("ANTIGRAVITY_SIDECAR_WEB_PORT", str(busy_port))
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+        assert exc_info.value.code == 1
+        err = capsys.readouterr().err
+        assert "deskpet sidecar: failed to start:" in err
+        assert str(busy_port) in err
+    finally:
+        occupant.server_close()
+
+    # 2) Missing index.html raises contextual OSError in create_server and exits 1 in main
+    monkeypatch.delenv("ANTIGRAVITY_SIDECAR_WEB_PORT", raising=False)
+    monkeypatch.setattr(mod, "SIDECAR_DIR", tmp_path)
+    with pytest.raises(OSError, match="index\\.html"):
+        mod.create_server(
+            host="127.0.0.1",
+            port=0,
+            state_file=tmp_path / "state.json",
+            bridge_port=1,
+            pets_dir=pets_dir,
+        )
+
+    with pytest.raises(SystemExit) as exc_info:
+        mod.main()
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "deskpet sidecar: failed to start:" in err
+    assert "index.html" in err
