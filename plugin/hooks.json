@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python scripts/run_hook.py",
+        "command": "python -S scripts/run_hook.py",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python scripts/run_hook.py",
+        "command": "python -S scripts/run_hook.py",
         "timeout": 10
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/run_hook.py",
+            "command": "python -S scripts/run_hook.py",
             "timeout": 10
           }
         ]
@@ -32,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/run_hook.py",
+            "command": "python -S scripts/run_hook.py",
             "timeout": 10
           }
         ]
@@ -41,14 +41,14 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "python scripts/run_hook.py",
+        "command": "python -S scripts/run_hook.py",
         "timeout": 10
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python scripts/run_hook.py",
+        "command": "python -S scripts/run_hook.py",
         "timeout": 10
       }
     ]

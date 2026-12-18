@@ -496,3 +496,161 @@ def test_read_bridge_token_rejects_symlink_fifo_and_oversized(tmp_path: Path):
         start = time.monotonic()
         assert read_bridge_token(fifo) is None
         assert time.monotonic() - start < 1.0
+
+
+def test_run_hook_script_only_imports_minimal_stdlib():
+    import ast
+
+    script_path = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "run_hook.py"
+    tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert imported <= {"__future__", "json", "os", "socket", "sys", "time"}
+
+
+def test_run_hook_parity_with_deskpet_hooks_across_all_lifecycle_events(tmp_path: Path):
+    import subprocess
+    import sys
+
+    script_path = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "run_hook.py"
+    cases: list[dict] = [
+        {"hook_event_name": "SessionStart"},
+        {"hookEventName": "SessionStart"},
+        {"hook_event_name": "PreInvocation"},
+        {"hookEventName": "PreInvocation"},
+        {"hook_event_name": "PreToolUse", "tool_name": "edit_file"},
+        {"hookEventName": "PreToolUse", "toolName": "run_command"},
+        {"hookEventName": "PreToolUse", "toolCall": {"name": "execute_command"}},
+        {
+            "hookEventName": "PreToolUse",
+            "toolName": "\x1b[31mrun_command\x00\r\n\x1b]0;title\x07\x1b[0m",
+        },
+        {"hookEventName": "PreToolUse", "toolName": " \x00\r\n\x1b[31m\x1b[0m "},
+        {"hook_event_name": "PostToolUse"},
+        {"hook_event_name": "PostToolUse", "is_error": True},
+        {"hookEventName": "PostToolUse", "isError": True},
+        {"hookEventName": "PostToolUse", "toolResponse": {"isError": True}},
+        {"hook_event_name": "PostToolUse", "tool_response": {"error": "boom"}},
+        {"hook_event_name": "PostInvocation"},
+        {"hookEventName": "PostInvocation"},
+        {"hook_event_name": "Stop"},
+        {"hookEventName": "Stop", "terminationReason": "ERROR"},
+        {"event": "Stop", "error": True},
+        {"hookEventName": "UnknownEvent"},
+        {},
+    ]
+
+    for idx, payload in enumerate(cases):
+        expected_event = map_hook_payload(payload)
+        runner_dir = tmp_path / f"runner_{idx}"
+        ref_dir = tmp_path / f"ref_{idx}"
+        # Seed a custom petId so we also verify read-modify-write preservation.
+        for directory in (runner_dir, ref_dir):
+            save_state_snapshot(
+                directory / "state.json",
+                StateSnapshot(
+                    PetState.IDLE,
+                    "init",
+                    False,
+                    "kitsune",
+                    "seed",
+                    "2026-12-07T22:00:00Z",
+                    "seed",
+                ),
+            )
+
+        env = os.environ.copy()
+        env["DESKPET_DATA_DIR"] = str(runner_dir)
+        env.pop("DESKPET_PORT", None)
+        proc = subprocess.run(
+            [sys.executable, "-S", str(script_path), "--port=1"],
+            input=json.dumps(payload).encode("utf-8"),
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        runner_snap = load_state_snapshot(runner_dir / "state.json")
+        assert runner_snap is not None
+
+        if expected_event is None:
+            assert runner_snap.source == "seed"
+            assert runner_snap.pet_id == "kitsune"
+            continue
+
+        ref_snap = update_state_snapshot(
+            ref_dir / "state.json",
+            state=expected_event.state,
+            message=expected_event.message,
+            agent_busy=expected_event.agent_busy,
+            source=expected_event.source,
+            trigger=expected_event.trigger,
+        )
+        assert runner_snap.state == ref_snap.state
+        assert runner_snap.message == ref_snap.message
+        assert runner_snap.agent_busy == ref_snap.agent_busy
+        assert runner_snap.pet_id == ref_snap.pet_id == "kitsune"
+        assert runner_snap.source == ref_snap.source
+        assert runner_snap.trigger == ref_snap.trigger
+        assert runner_snap.updated_at.endswith("Z")
+
+
+def test_run_hook_raw_socket_posts_to_live_bridge_server(tmp_path: Path):
+    import subprocess
+    import sys
+
+    from deskpet.hooks import default_bridge_token_file
+
+    script_path = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "run_hook.py"
+    state_file = tmp_path / "state.json"
+    received: list[tuple[PetState, str, bool, str]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy, "")),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
+    )
+    server = BridgeServer(cb, port=0, token_file=default_bridge_token_file(state_file))
+    assert server.start() is True
+    try:
+        env = os.environ.copy()
+        env["DESKPET_DATA_DIR"] = str(tmp_path)
+        proc = subprocess.run(
+            [sys.executable, "-S", str(script_path), "--port", str(server.port)],
+            input=b'{"hookEventName": "PreToolUse", "toolName": "run_command"}',
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        assert proc.stderr == b""
+        assert received == [(PetState.CODING, "Running...", True, "PreToolUse:run_command")]
+    finally:
+        server.stop()
+
+
+def test_deskpet_package_import_loads_version_lazily():
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys, deskpet; "
+        "assert 'tomllib' not in sys.modules; "
+        "assert 'importlib.metadata' not in sys.modules; "
+        "ver = deskpet.__version__; "
+        "assert isinstance(ver, str) and len(ver) > 0; "
+        "print(ver)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip()

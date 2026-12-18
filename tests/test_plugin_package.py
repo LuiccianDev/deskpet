@@ -136,7 +136,7 @@ def test_format_hook_command_posix_escapes_special_characters(monkeypatch):
     script_path = Path('/tmp/my "quoted" $USER_DIR/plugin/scripts/run_hook.py')  # noqa: S108
 
     cmd = cli._format_hook_command(python_exe, script_path, 49123)
-    assert shlex.split(cmd) == [python_exe, str(script_path), "--port", "49123"]
+    assert shlex.split(cmd) == [python_exe, "-S", str(script_path), "--port", "49123"]
 
 
 @pytest.mark.skipif(
@@ -157,7 +157,7 @@ def test_install_plugin_posix_escapes_spaces_quotes_and_dollar(tmp_path: Path, m
     hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
     commands = _all_hook_commands(hooks)
     assert commands
-    expected = [fake_python, str(target / "scripts" / "run_hook.py"), "--port", "49123"]
+    expected = [fake_python, "-S", str(target / "scripts" / "run_hook.py"), "--port", "49123"]
     for cmd in commands:
         assert shlex.split(cmd) == expected
 
@@ -175,7 +175,7 @@ def test_install_plugin_windows_quotes_paths_with_spaces(tmp_path: Path, monkeyp
 
     hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
     expected = subprocess.list2cmdline(
-        [fake_python, str(target / "scripts" / "run_hook.py"), "--port", "49123"]
+        [fake_python, "-S", str(target / "scripts" / "run_hook.py"), "--port", "49123"]
     )
     commands = _all_hook_commands(hooks)
     assert commands

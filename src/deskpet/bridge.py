@@ -20,7 +20,6 @@ from urllib.parse import urlsplit
 from deskpet.fs_safety import atomic_write_text, read_regular_file_text
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
-    LOOPBACK_OPENER,
     MAX_BRIDGE_TOKEN_BYTES,
     MAX_MESSAGE_LEN,
     MAX_TRIGGER_LEN,
@@ -29,6 +28,8 @@ from deskpet.hooks import (
     sanitize_text,
 )
 from deskpet.models import PetState
+
+LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 MAX_REQUEST_BYTES = 16384
 MAX_DRAIN_BYTES = 65536

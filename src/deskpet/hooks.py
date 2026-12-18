@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import http.client
 import json
 import os
 import re
+import socket
 import sys
-import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,9 +18,9 @@ from deskpet.models import PetState
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
 DEFAULT_PET_ID = "ryu-chan"
-LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_STATE_FILE_BYTES = 64 * 1024
 MAX_BRIDGE_TOKEN_BYTES = 4096
+MAX_BRIDGE_RESPONSE_BYTES = 64 * 1024
 STATE_LOCK_FILENAME = ".state.lock"
 MAX_HOOK_STDIN_BYTES = 65536
 MAX_TOOL_NAME_LEN = 128
@@ -303,6 +302,41 @@ def update_state_snapshot(
         return snapshot
 
 
+def _post_loopback_event(
+    port: int,
+    payload: dict,
+    *,
+    timeout_s: float = DEFAULT_HOOK_TIMEOUT_S,
+    token: str | None = None,
+) -> None:
+    """Best-effort raw-socket HTTP/1.1 POST /event to 127.0.0.1, draining the response."""
+    safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
+    body = json.dumps(payload).encode("utf-8")
+    header_lines = [
+        "POST /event HTTP/1.1",
+        f"Host: 127.0.0.1:{safe_port}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+    ]
+    if token and "\r" not in token and "\n" not in token:
+        header_lines.append(f"Authorization: Bearer {token}")
+    header_lines.append("Connection: close")
+    request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
+
+    try:
+        with socket.create_connection((b"127.0.0.1", safe_port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(request_bytes)
+            received = 0
+            while received < MAX_BRIDGE_RESPONSE_BYTES:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += len(chunk)
+    except (OSError, ValueError, OverflowError):
+        pass
+
+
 def dispatch_hook_stdin(
     raw_stdin: str,
     *,
@@ -338,28 +372,17 @@ def dispatch_hook_stdin(
             trigger=hook_event.trigger,
         )
 
-    safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
-    headers = {"Content-Type": "application/json"}
     token = read_bridge_token(default_bridge_token_file(target_file))
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{safe_port}/event",
-        data=json.dumps(
-            {
-                "state": hook_event.state.value,
-                "message": hook_event.message,
-                "agentBusy": hook_event.agent_busy,
-                "source": hook_event.source,
-                "trigger": hook_event.trigger,
-            }
-        ).encode("utf-8"),
-        headers=headers,
-        method="POST",
+    _post_loopback_event(
+        port,
+        {
+            "state": hook_event.state.value,
+            "message": hook_event.message,
+            "agentBusy": hook_event.agent_busy,
+            "source": hook_event.source,
+            "trigger": hook_event.trigger,
+        },
+        timeout_s=timeout_s,
+        token=token,
     )
-    try:
-        with LOOPBACK_OPENER.open(req, timeout=timeout_s):
-            pass
-    except (OSError, http.client.HTTPException, ValueError, OverflowError):
-        pass
     return True

@@ -11,10 +11,32 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from deskpet.bridge import post_bridge
 from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_text
 from deskpet.hooks import default_bridge_token_file
 from deskpet.models import MAX_MANIFEST_BYTES
+
+
+def post_bridge(
+    port: int,
+    path: str,
+    payload: dict,
+    *,
+    timeout_s: float = 0.3,
+    token: str | None = None,
+    token_file: Path | None = None,
+) -> bool:
+    """Lazy proxy to deskpet.bridge.post_bridge to keep CLI startup fast."""
+    from deskpet.bridge import post_bridge as _post_bridge
+
+    return _post_bridge(
+        port,
+        path,
+        payload,
+        timeout_s=timeout_s,
+        token=token,
+        token_file=token_file,
+    )
+
 
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY_S = 0.1
