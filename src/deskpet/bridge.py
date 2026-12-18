@@ -202,7 +202,12 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: dict) -> None:
         self._send_bytes(status, "application/json", json.dumps(payload).encode("utf-8"))
 
+    def _has_transfer_encoding(self) -> bool:
+        return any(value.strip() for value in (self.headers.get_all("Transfer-Encoding") or ()))
+
     def _drain_bounded_body(self) -> bool:
+        if self._has_transfer_encoding():
+            return True
         raw_len = self.headers.get("Content-Length")
         try:
             length = int(raw_len) if raw_len is not None else 0
@@ -325,6 +330,17 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
             self._reject_json(415, {"error": "Content-Type must be application/json"})
+            return None
+
+        if self._has_transfer_encoding():
+            self.close_connection = True
+            if self.headers.get_all("Content-Length"):
+                self._send_json(
+                    400,
+                    {"error": "Conflicting Transfer-Encoding and Content-Length headers"},
+                )
+            else:
+                self._send_json(501, {"error": "Transfer-Encoding is not supported"})
             return None
 
         raw_len = self.headers.get("Content-Length")

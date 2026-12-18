@@ -749,3 +749,180 @@ def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():
     assert strict._is_loopback_origin("https://localhost:8443", expected_port=8443) is False
     assert strict._is_loopback_origin("http://localhost", expected_port=80) is True
     assert strict._is_loopback_origin("http://127.0.0.1:47891", expected_port=47891) is True
+
+
+def test_http_https_origin_default_port_for_relaxed_and_strict_handlers():
+    class RelaxedHandler(JsonHTTPHandler):
+        strict_loopback_port = False
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+    class StrictHandler(JsonHTTPHandler):
+        strict_loopback_port = True
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+    relaxed_srv = LoopbackHTTPServer(("127.0.0.1", 0), RelaxedHandler)
+    relaxed_port = relaxed_srv.server_address[1]
+    relaxed_thread = threading.Thread(target=relaxed_srv.serve_forever, daemon=True)
+    relaxed_thread.start()
+
+    strict_srv = LoopbackHTTPServer(("127.0.0.1", 0), StrictHandler)
+    strict_port = strict_srv.server_address[1]
+    strict_thread = threading.Thread(target=strict_srv.serve_forever, daemon=True)
+    strict_thread.start()
+    try:
+        # Relaxed proxy mode: Origin: https://localhost matches Host: localhost:443 -> 200
+        status, _, body = _raw_http_request(
+            relaxed_port,
+            (
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: localhost:443\r\n"
+                b"Origin: https://localhost\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+
+        # Relaxed proxy mode: Origin: https://localhost does NOT match Host: localhost:80 -> 403
+        status, _, _ = _raw_http_request(
+            relaxed_port,
+            (
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: localhost:80\r\n"
+                b"Origin: https://localhost\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+        )
+        assert status == 403
+
+        # Strict mode: https origin is rejected even when port matches bound port -> 403
+        status, _, _ = _raw_http_request(
+            strict_port,
+            (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{strict_port}\r\n"
+                f"Origin: https://127.0.0.1:{strict_port}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert status == 403
+    finally:
+        relaxed_srv.shutdown()
+        relaxed_srv.server_close()
+        relaxed_thread.join(timeout=2.0)
+        strict_srv.shutdown()
+        strict_srv.server_close()
+        strict_thread.join(timeout=2.0)
+
+
+def test_bridge_rejects_chunked_and_dual_framed_post_requests(tmp_path: Path):
+    events: list[tuple[PetState, str, bool]] = []
+    quit_calls: list[bool] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+
+        def _chunk(payload: bytes) -> bytes:
+            return f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n"
+
+        # 1) Chunked valid JSON POST /event -> 501, no callback
+        valid_body = _chunk(b'{"state":"coding","message":"hi","agentBusy":true}')
+        status, headers, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /event HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+            ).encode("ascii")
+            + valid_body,
+        )
+        assert status == 501
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        # 2) Chunked invalid JSON POST /event -> 501, no callback
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /event HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+            ).encode("ascii")
+            + _chunk(b"{not-json"),
+        )
+        assert status == 501
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        # 3) Chunked valid and invalid JSON POST /shutdown -> 501, no on_quit
+        for payload in (b"{}", b"{malformed"):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{server.port}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Transfer-Encoding: chunked\r\n\r\n"
+                ).encode("ascii")
+                + _chunk(payload),
+            )
+            assert status == 501
+            assert "error" in json.loads(body.decode("utf-8"))
+
+        # 4) Both Transfer-Encoding and Content-Length -> 400 immediately without draining
+        t0 = time.monotonic()
+        status, headers, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Length: 4096\r\n\r\n"
+                f"2\r\n{{}}\r\n0\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert time.monotonic() - t0 < 1.5
+        assert status == 400
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        assert events == []
+        assert quit_calls == []
+
+        # 5) Empty-body POST /shutdown without Transfer-Encoding or Content-Length still works
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+        assert quit_calls == [True]
+    finally:
+        server.stop()
