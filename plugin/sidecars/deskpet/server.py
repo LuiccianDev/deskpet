@@ -130,6 +130,9 @@ class SidecarHandler(JsonHTTPHandler):
     """HTTP handler serving the sidecar UI, snapshot status, sprites, and pet launcher."""
 
     ctx: _SidecarContext
+    # Antigravity proxies the sidecar through its own loopback port, so Host carries the
+    # proxy port while Origin must still match Host's port and /api/* requires same-origin.
+    strict_loopback_port = False
 
     def _boot_index(self) -> bytes:
         """Return index.html with the session token and active IDE theme baked in."""
@@ -159,10 +162,10 @@ class SidecarHandler(JsonHTTPHandler):
         )
 
     def do_GET(self) -> None:
-        if not self._verify_loopback_request():
+        path = urlsplit(self.path).path
+        if not self._verify_loopback_request(allow_cross_site=(path == "/")):
             return
 
-        path = urlsplit(self.path).path
         if path == "/":
             self._send_bytes(200, "text/html; charset=utf-8", self._boot_index())
             return

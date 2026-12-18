@@ -39,12 +39,11 @@ _HTML_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data:; "
+    "img-src 'self' data: blob:; "
     "connect-src 'self'; "
     "object-src 'none'; "
     "base-uri 'self'; "
-    "form-action 'self'; "
-    "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*"
+    "form-action 'self'"
 )
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
@@ -129,9 +128,20 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
     """Shared JSON/static HTTP handler with loopback Host/Origin/CSRF protections."""
 
     timeout = DEFAULT_REQUEST_TIMEOUT_S
+    # When True, Host/Origin must target the exact bound port and only same-origin/none
+    # fetch metadata is accepted. Embedded UIs served through an IDE proxy set this to False.
+    strict_loopback_port = True
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
+
+    def _log_rejection(self, reason: str) -> None:
+        print(
+            f"deskpet http: rejected {self.command} {urlsplit(self.path).path}: {reason} "
+            f"(Host={self.headers.get('Host')!r}, Origin={self.headers.get('Origin')!r}, "
+            f"Sec-Fetch-Site={self.headers.get('Sec-Fetch-Site')!r})",
+            file=sys.stderr,
+        )
 
     def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
         media_type = content_type.split(";", 1)[0].strip().lower()
@@ -142,7 +152,8 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Frame-Options", "SAMEORIGIN" if is_html else "DENY")
+        if not is_html:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", _HTML_CSP if is_html else _API_CSP)
         self.send_header("Connection", "close")
         self.end_headers()
@@ -172,7 +183,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             return
         self._send_json(status, payload)
 
-    def _is_bound_loopback_host(self, raw_host: str) -> bool:
+    def _parse_loopback_host_port(self, raw_host: str) -> int | None:
         parsed = urlsplit(f"//{raw_host}")
         if (
             parsed.path
@@ -181,20 +192,20 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             or parsed.username is not None
             or parsed.password is not None
         ):
-            return False
+            return None
         hostname = (parsed.hostname or "").lower()
         if hostname not in _LOOPBACK_HOSTS:
-            return False
+            return None
         try:
-            port = parsed.port if parsed.port is not None else 80
+            return parsed.port if parsed.port is not None else 80
         except ValueError:
-            return False
-        return port == self.server.server_port
+            return None
 
-    def _is_loopback_origin(self, origin: str) -> bool:
+    def _is_loopback_origin(self, origin: str, *, expected_port: int) -> bool:
         parsed = urlsplit(origin)
+        allowed_schemes = ("http",) if self.strict_loopback_port else ("http", "https")
         if (
-            parsed.scheme != "http"
+            parsed.scheme not in allowed_schemes
             or parsed.path
             or parsed.query
             or parsed.fragment
@@ -209,21 +220,37 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             port = parsed.port if parsed.port is not None else 80
         except ValueError:
             return False
-        return port == self.server.server_port
+        return port == expected_port
 
-    def _verify_loopback_request(self, *, require_json_ct: bool = False) -> bool:
+    def _verify_loopback_request(
+        self,
+        *,
+        require_json_ct: bool = False,
+        allow_cross_site: bool = False,
+    ) -> bool:
         raw_host = (self.headers.get("Host") or "").strip()
-        if not raw_host or not self._is_bound_loopback_host(raw_host):
+        host_port = self._parse_loopback_host_port(raw_host) if raw_host else None
+        if host_port is None or (
+            self.strict_loopback_port and host_port != self.server.server_port
+        ):
+            self._log_rejection("forbidden host")
             self._reject_json(403, {"error": "Forbidden host"})
             return False
 
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if fetch_site and fetch_site not in ("same-origin", "none"):
+        if not allow_cross_site and fetch_site and fetch_site not in ("same-origin", "none"):
+            self._log_rejection("cross-site fetch metadata")
             self._reject_json(403, {"error": "Cross-site request rejected"})
             return False
 
         origin = (self.headers.get("Origin") or "").strip()
-        if origin and not self._is_loopback_origin(origin):
+        expected_origin_port = self.server.server_port if self.strict_loopback_port else host_port
+        if (
+            not allow_cross_site
+            and origin
+            and not self._is_loopback_origin(origin, expected_port=expected_origin_port)
+        ):
+            self._log_rejection("forbidden origin")
             self._reject_json(403, {"error": "Forbidden origin"})
             return False
 

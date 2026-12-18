@@ -564,7 +564,7 @@ def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
         assert f'const SIDECAR_TOKEN = "{_sidecar_token(srv)}";' in html
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
         assert resp.headers["Referrer-Policy"] == "no-referrer"
-        assert resp.headers["X-Frame-Options"] == "SAMEORIGIN"
+        assert "X-Frame-Options" not in resp.headers
         assert "default-src 'self'" in resp.headers["Content-Security-Policy"]
         assert "uniform float u_aspect;" in html
         assert "drawCurrent();" in html
@@ -1009,6 +1009,72 @@ def test_sidecar_sanitizes_500_errors_and_logs_to_stderr(tmp_path: Path, monkeyp
 
         stderr = capsys.readouterr().err
         assert "secret_local_path" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_allows_ide_embedding_while_keeping_api_strict(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for site in ("same-site", "cross-site"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                headers={"Sec-Fetch-Site": site},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert "X-Frame-Options" not in resp.headers
+                csp = resp.headers["Content-Security-Policy"]
+                assert "object-src 'none'" in csp
+                assert "frame-ancestors" not in csp
+
+            api_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/status",
+                headers={"Sec-Fetch-Site": site},
+            )
+            try:
+                urllib.request.urlopen(api_req, timeout=2)
+                raise AssertionError(f"expected 403 on /api/status with Sec-Fetch-Site: {site}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 403
+                assert exc.headers["X-Frame-Options"] == "DENY"
+
+        proxy_port = port + 1 if port < 65535 else port - 1
+        proxied_status = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/status",
+            headers={
+                "Host": f"127.0.0.1:{proxy_port}",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        with urllib.request.urlopen(proxied_status, timeout=2) as resp:
+            assert resp.status == 200
+
+        proxied_post = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            data=json.dumps({"state": "coding"}).encode(),
+            headers={
+                "Host": f"127.0.0.1:{proxy_port}",
+                "Origin": f"http://127.0.0.1:{proxy_port}",
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(proxied_post, timeout=2) as resp:
+            assert resp.status == 200
     finally:
         srv.shutdown()
         srv.server_close()
