@@ -36,7 +36,8 @@ class UninstallReport:
         return 0
 
 
-def _verify_ownership(target_dir: Path) -> str | None:
+def verify_plugin_ownership(target_dir: Path) -> str | None:
+    """Return an error reason if ``target_dir`` is not a deskpet-owned plugin directory."""
     if target_dir.is_symlink():
         return f"Refusing to remove symlinked directory: {target_dir}"
     if not target_dir.is_dir():
@@ -53,10 +54,23 @@ def _verify_ownership(target_dir: Path) -> str | None:
     return None
 
 
+_verify_ownership = verify_plugin_ownership
+
+
+def _add_owner_write_bit(path: Path | str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    current_mode = stat.S_IMODE(st.st_mode)
+    new_mode = current_mode | stat.S_IWUSR
+    if new_mode != current_mode:
+        os.chmod(path, new_mode)
+
+
 def _clear_readonly(_func, path: str, exc: BaseException) -> None:
     if isinstance(exc, PermissionError):
         with contextlib.suppress(OSError):
-            os.chmod(path, stat.S_IWRITE)
+            _add_owner_write_bit(path)
 
 
 def _unlink_nested_symlinks(root: Path) -> None:
@@ -98,10 +112,21 @@ def _remove_file_with_retry(
     last_exc: OSError | None = None
     for attempt in range(_RETRY_ATTEMPTS):
         try:
-            os.chmod(path, stat.S_IWRITE)
             path.unlink()
             removed.append(path)
             return
+        except PermissionError as exc:
+            last_exc = exc
+            with contextlib.suppress(OSError):
+                _add_owner_write_bit(path)
+            try:
+                path.unlink()
+                removed.append(path)
+                return
+            except OSError as retry_exc:
+                last_exc = retry_exc
+            if attempt < _RETRY_ATTEMPTS - 1:
+                time.sleep(_RETRY_DELAY_S)
         except OSError as exc:
             last_exc = exc
             if attempt < _RETRY_ATTEMPTS - 1:
@@ -147,23 +172,25 @@ def _purge_state_dir(
     removed: list[Path],
     skipped: list[tuple[Path, str]],
 ) -> None:
-    _remove_file_with_retry(state_file, None, removed, skipped)
     parent = state_file.parent
     if not parent.is_dir() or parent.is_symlink():
         return
 
     env_dir = os.environ.get("DESKPET_DATA_DIR", "").strip()
+    resolved_parent = parent.resolve()
     is_owned_dir = parent.name == ".deskpet" or (
-        bool(env_dir) and parent.resolve() == Path(env_dir).resolve()
+        bool(env_dir) and resolved_parent == Path(env_dir).resolve()
     )
     if not is_owned_dir:
         return
 
+    _remove_file_with_retry(state_file, resolved_parent, removed, skipped)
+
     entries = list(parent.iterdir())
-    if any(entry.suffix != ".tmp" for entry in entries):
+    if any(entry.suffix != ".tmp" and entry.name != ".state.lock" for entry in entries):
         return
-    for tmp_entry in entries:
-        _remove_file_with_retry(tmp_entry, parent.resolve(), removed, skipped)
+    for ephemeral_entry in entries:
+        _remove_file_with_retry(ephemeral_entry, resolved_parent, removed, skipped)
     if not any(parent.iterdir()):
         try:
             parent.rmdir()

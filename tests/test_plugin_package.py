@@ -1,5 +1,8 @@
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from deskpet import cli
 from deskpet.cli import main
@@ -58,3 +61,55 @@ def test_default_plugin_src_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeyp
     cwd_plugin = cwd_dir / "plugin"
     cwd_plugin.mkdir()
     assert cli._default_plugin_src_dir() == cwd_plugin
+
+
+def test_install_plugin_without_sidecar_unlinks_symlinked_sidecars_in_owned_dir(tmp_path: Path):
+    target = tmp_path / "deskpet"
+    assert main(["install-plugin", "--target", str(target), "--without-sidecar"]) == 0
+
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("important", encoding="utf-8")
+
+    sidecar_link = target / "sidecars"
+    try:
+        os.symlink(outside, sidecar_link, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code = main(["install-plugin", "--target", str(target), "--without-sidecar"])
+    assert code == 0
+    assert not sidecar_link.exists() and not sidecar_link.is_symlink()
+    assert keep.read_text(encoding="utf-8") == "important"
+
+
+def test_install_plugin_without_sidecar_refuses_unowned_target_with_sidecars(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    unowned = tmp_path / "unowned"
+    sidecars = unowned / "sidecars"
+    sidecars.mkdir(parents=True)
+    marker = sidecars / "keep.txt"
+    marker.write_text("do-not-delete", encoding="utf-8")
+
+    code = main(["install-plugin", "--target", str(unowned), "--without-sidecar"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "plugin.json" in err.lower()
+    assert marker.read_text(encoding="utf-8") == "do-not-delete"
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "plugin.json").write_text(json.dumps({"name": "other"}), encoding="utf-8")
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    try:
+        os.symlink(outside, foreign / "sidecars", target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code2 = main(["install-plugin", "--target", str(foreign), "--without-sidecar"])
+    assert code2 == 1
+    assert (foreign / "sidecars").is_symlink()
+    assert outside.is_dir()

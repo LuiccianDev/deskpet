@@ -18,7 +18,12 @@ from deskpet.hooks import (
 )
 from deskpet.models import ManifestError
 from deskpet.registry import default_pets_dir, discover_pets, validate_pack
-from deskpet.uninstall import uninstall_plugin
+from deskpet.uninstall import (
+    _clear_readonly,
+    _unlink_nested_symlinks,
+    uninstall_plugin,
+    verify_plugin_ownership,
+)
 
 
 def _read_utf8_stdin() -> str:
@@ -75,6 +80,17 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
         print(f"Error: Plugin template directory not found at {src_dir}", file=sys.stderr)
         return 1
 
+    if target_dir.is_symlink():
+        print(f"Error: Refusing to install into symlinked directory: {target_dir}", file=sys.stderr)
+        return 1
+
+    sidecar_dst = target_dir / "sidecars"
+    if not include_sidecar and (sidecar_dst.is_symlink() or sidecar_dst.exists()):
+        refusal = verify_plugin_ownership(target_dir)
+        if refusal is not None:
+            print(f"Error: {refusal}", file=sys.stderr)
+            return 1
+
     target_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "plugin.json", target_dir / "plugin.json")
 
@@ -91,7 +107,6 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
     hook_cmd = f'"{python_exe}" "{scripts_dst / "run_hook.py"}" --port {hook_port}'
     _rewrite_hook_commands(hooks_dst, hook_cmd)
 
-    sidecar_dst = target_dir / "sidecars"
     if include_sidecar and (src_dir / "sidecars").is_dir():
         shutil.copytree(src_dir / "sidecars", sidecar_dst, dirs_exist_ok=True)
         sidecar_cfg = sidecar_dst / "deskpet" / "sidecar.json"
@@ -104,8 +119,25 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
                 "DESKPET_PETS_DIR": str(default_pets_dir().resolve()),
             }
             sidecar_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    elif not include_sidecar and sidecar_dst.exists():
-        shutil.rmtree(sidecar_dst)
+    elif not include_sidecar and (sidecar_dst.is_symlink() or sidecar_dst.exists()):
+        try:
+            if sidecar_dst.is_symlink():
+                sidecar_dst.unlink()
+            elif sidecar_dst.is_dir():
+                resolved_root = target_dir.resolve()
+                if not sidecar_dst.resolve().is_relative_to(resolved_root):
+                    print(
+                        f"Error: Refusing to remove sidecar outside {target_dir}: {sidecar_dst}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _unlink_nested_symlinks(sidecar_dst)
+                shutil.rmtree(sidecar_dst, onexc=_clear_readonly)
+            else:
+                sidecar_dst.unlink()
+        except OSError as exc:
+            print(f"Error: Failed to remove sidecar at {sidecar_dst}: {exc}", file=sys.stderr)
+            return 1
 
     print(f"Installed deskpet plugin at {target_dir}")
     return 0
