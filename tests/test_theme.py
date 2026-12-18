@@ -147,3 +147,135 @@ def test_load_ide_theme_uses_lstat_cache_without_rereading_unchanged_file(
     )
     assert load_ide_theme(storage).preset == "Nord"
     assert calls == 2
+
+
+def test_load_ide_theme_guards_dark_surface_contrast_over_light_preset(tmp_path: Path):
+    clear_theme_cache()
+    storage = tmp_path / "app_storage.json"
+    storage.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": "GitHub Light",
+                "hubSurfaceBackgroundColor": "#18191c",
+            }
+        ),
+        encoding="utf-8",
+    )
+    theme = load_ide_theme(storage)
+    assert theme.preset == "GitHub Light"
+    assert theme.background == "#18191c"
+    assert theme.foreground == "#e4e6eb"
+    assert theme.accent == "#0969da"
+
+
+def test_load_ide_theme_preserves_explicit_fg_on_dark_surface_and_midtone_bg(tmp_path: Path):
+    clear_theme_cache()
+    storage_fg = tmp_path / "explicit_fg.json"
+    storage_fg.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": "GitHub Light",
+                "hubSurfaceBackgroundColor": "#18191c",
+                "theme-foreground": "#222222",
+            }
+        ),
+        encoding="utf-8",
+    )
+    theme_fg = load_ide_theme(storage_fg)
+    assert theme_fg.background == "#18191c"
+    assert theme_fg.foreground == "#222222"
+
+    storage_custom = tmp_path / "custom_fg.json"
+    storage_custom.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": "GitHub Light",
+                "theme-custom-light": {"background": "#18191c", "foreground": "#333333"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    theme_custom = load_ide_theme(storage_custom)
+    assert theme_custom.background == "#18191c"
+    assert theme_custom.foreground == "#333333"
+
+    # Mid-tone background (luminance ~0.502) is left untouched by both guards.
+    storage_mid_light = tmp_path / "mid_light.json"
+    storage_mid_light.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": "GitHub Light",
+                "hubSurfaceBackgroundColor": "#808080",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_ide_theme(storage_mid_light).foreground == "#1f2328"
+
+    storage_mid_dark = tmp_path / "mid_dark.json"
+    storage_mid_dark.write_text(
+        json.dumps(
+            {
+                "theme-mode": "dark",
+                "theme-preset-dark": "Dracula",
+                "hubSurfaceBackgroundColor": "#808080",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_ide_theme(storage_mid_dark).foreground == "#f8f8f2"
+
+
+def test_load_ide_theme_skips_non_string_and_blank_preset_values(tmp_path: Path):
+    clear_theme_cache()
+    # Truthy non-string primary preset falls back to theme-preset-dark.
+    storage_non_str = tmp_path / "non_str.json"
+    storage_non_str.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": 123,
+                "theme-preset-dark": "  Dracula  ",
+            }
+        ),
+        encoding="utf-8",
+    )
+    theme = load_ide_theme(storage_non_str)
+    assert theme.preset == "Dracula"
+    assert theme.background == "#282a36"
+    assert theme.foreground == "#f8f8f2"
+
+    # Whitespace-only primary preset falls back to theme-preset-light.
+    storage_blank = tmp_path / "blank.json"
+    storage_blank.write_text(
+        json.dumps(
+            {
+                "theme-mode": "dark",
+                "theme-preset-dark": "   ",
+                "theme-preset-light": "GitHub Light",
+            }
+        ),
+        encoding="utf-8",
+    )
+    theme_blank = load_ide_theme(storage_blank)
+    assert theme_blank.preset == "GitHub Light"
+    assert theme_blank.background == "#ffffff"
+    assert theme_blank.foreground == "#1f2328"
+
+    # All invalid/blank presets fall back to Default.
+    storage_all_bad = tmp_path / "all_bad.json"
+    storage_all_bad.write_text(
+        json.dumps(
+            {
+                "theme-mode": "light",
+                "theme-preset-light": ["not-a-string"],
+                "theme-preset-dark": "   ",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_ide_theme(storage_all_bad) == DEFAULT_THEME
