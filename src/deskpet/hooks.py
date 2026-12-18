@@ -19,6 +19,7 @@ from deskpet.models import PetState
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
 DEFAULT_PET_ID = "ryu-chan"
+LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_STATE_FILE_BYTES = 64 * 1024
 STATE_LOCK_FILENAME = ".state.lock"
 MAX_HOOK_STDIN_BYTES = 65536
@@ -335,7 +336,7 @@ def dispatch_hook_stdin(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s):
+        with LOOPBACK_OPENER.open(req, timeout=timeout_s):
             pass
     except (OSError, http.client.HTTPException, ValueError, OverflowError):
         pass
