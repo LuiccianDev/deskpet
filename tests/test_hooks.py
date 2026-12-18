@@ -1,12 +1,20 @@
+import multiprocessing
+import os
+import stat
+import time
 from pathlib import Path
 
+import pytest
+
 from deskpet.hooks import (
+    MAX_STATE_FILE_BYTES,
     StateSnapshot,
     dispatch_hook_stdin,
     load_state_snapshot,
     map_hook_payload,
     resolve_bridge_port,
     save_state_snapshot,
+    update_state_snapshot,
 )
 from deskpet.models import PetState
 
@@ -88,3 +96,113 @@ def test_map_hook_payload_captures_trigger_hint():
     ev_err = map_hook_payload({"hookEventName": "PostToolUse", "isError": True})
     assert ev_err is not None
     assert ev_err.trigger == "PostToolUse:error"
+
+
+def _concurrent_update_worker(state_file_str: str, kwargs: dict) -> None:
+    update_state_snapshot(Path(state_file_str), **kwargs)
+
+
+def test_save_state_snapshot_enforces_permissions_and_rejects_symlinks(tmp_path: Path):
+    state_dir = tmp_path / ".deskpet"
+    state_file = state_dir / "state.json"
+    snap = StateSnapshot(
+        PetState.CODING,
+        "Coding...",
+        True,
+        "kitsune",
+        "hook:PreToolUse",
+        "2026-12-07T22:00:00Z",
+    )
+
+    if os.name == "posix":
+        old_umask = os.umask(0o022)
+        try:
+            save_state_snapshot(state_file, snap)
+        finally:
+            os.umask(old_umask)
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+    else:
+        save_state_snapshot(state_file, snap)
+
+    foreign_dir = tmp_path / "foreign"
+    foreign_dir.mkdir()
+    foreign_state = foreign_dir / "state.json"
+    foreign_state.write_text("original", encoding="utf-8")
+
+    sym_parent = tmp_path / "sym_parent"
+    try:
+        os.symlink(foreign_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    with pytest.raises(OSError):
+        save_state_snapshot(sym_parent / "state.json", snap)
+    assert foreign_state.read_text(encoding="utf-8") == "original"
+
+    sym_target = state_dir / "sym_state.json"
+    os.symlink(foreign_state, sym_target)
+    with pytest.raises(OSError):
+        save_state_snapshot(sym_target, snap)
+    assert foreign_state.read_text(encoding="utf-8") == "original"
+
+
+def test_update_state_snapshot_preserves_concurrent_multiprocess_writes(tmp_path: Path):
+    state_file = tmp_path / ".deskpet" / "state.json"
+    ctx = multiprocessing.get_context("spawn")
+    worker_specs: list[dict] = [
+        {"pet_id": "kitsune", "source": "sidecar"},
+        {"state": PetState.CODING, "source": "hook:PreToolUse"},
+        {"message": "Coding...", "source": "hook:PreToolUse"},
+        {"agent_busy": True, "source": "hook:PreToolUse"},
+        {"trigger": "PreToolUse:edit_file", "source": "hook:PreToolUse"},
+    ]
+    worker_specs.extend({"source": f"worker:{i}"} for i in range(20))
+
+    procs = [
+        ctx.Process(target=_concurrent_update_worker, args=(str(state_file), spec))
+        for spec in worker_specs
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=15)
+        assert proc.exitcode == 0
+
+    final_snap = load_state_snapshot(state_file)
+    assert final_snap is not None
+    assert final_snap.pet_id == "kitsune"
+    assert final_snap.state == PetState.CODING
+    assert final_snap.message == "Coding..."
+    assert final_snap.agent_busy is True
+    assert final_snap.trigger == "PreToolUse:edit_file"
+
+
+def test_load_state_snapshot_rejects_symlink_fifo_and_oversized(tmp_path: Path):
+    real_state = tmp_path / "real_state.json"
+    save_state_snapshot(
+        real_state,
+        StateSnapshot(PetState.IDLE, "", False, "amber", "test", "2026-12-07T22:00:00Z"),
+    )
+
+    sym_state = tmp_path / "sym_state.json"
+    try:
+        os.symlink(real_state, sym_state)
+    except OSError:
+        sym_state = None
+    if sym_state is not None:
+        assert load_state_snapshot(sym_state) is None
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_text(
+        '{"state":"idle","message":"' + ("a" * (MAX_STATE_FILE_BYTES + 128)) + '"}',
+        encoding="utf-8",
+    )
+    assert load_state_snapshot(oversized) is None
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "state.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        assert load_state_snapshot(fifo) is None
+        assert time.monotonic() - start < 1.0

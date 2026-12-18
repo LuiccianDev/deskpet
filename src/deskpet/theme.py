@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from deskpet.fs_safety import read_regular_file_text
+
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+MAX_THEME_FILE_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -176,17 +180,21 @@ def load_ide_theme(storage_path: Path | None = None) -> IdeTheme:
         return DEFAULT_THEME
 
     try:
-        stat = path.stat()
+        lst = path.lstat()
     except OSError:
         return DEFAULT_THEME
 
-    key = (path, stat.st_mtime_ns, stat.st_size)
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > MAX_THEME_FILE_BYTES:
+        return DEFAULT_THEME
+
+    key = (path, lst.st_mtime_ns, lst.st_size)
     with _cache_lock:
         if _cached_key == key:
             return _cached_theme
 
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_text, fst = read_regular_file_text(path, max_bytes=MAX_THEME_FILE_BYTES)
+        raw = json.loads(raw_text)
     except (OSError, ValueError):
         return DEFAULT_THEME
 
@@ -194,8 +202,9 @@ def load_ide_theme(storage_path: Path | None = None) -> IdeTheme:
         return DEFAULT_THEME
 
     theme = _resolve_from_mapping(raw)
+    verified_key = (path, fst.st_mtime_ns, fst.st_size)
     with _cache_lock:
-        _cached_key = key
+        _cached_key = verified_key
         _cached_theme = theme
     return theme
 

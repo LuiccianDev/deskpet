@@ -1,9 +1,18 @@
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
-from deskpet.uninstall import UninstallReport, uninstall_plugin
+import pytest
+
+from deskpet.uninstall import (
+    UninstallReport,
+    _clear_readonly,
+    _purge_state_dir,
+    _remove_file_with_retry,
+    uninstall_plugin,
+)
 
 
 def _make_owned_plugin(plugin_dir: Path, *, name: str = "deskpet") -> None:
@@ -240,3 +249,82 @@ def test_uninstall_purge_state_preserves_extra_files(tmp_path: Path, monkeypatch
     assert not state_extra.exists()
     assert state_dir_extra.is_dir()
     assert notes.is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission bits")
+def test_remove_file_with_retry_preserves_read_bits_on_failed_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target_file = tmp_path / "readonly.txt"
+    target_file.write_text("keep", encoding="utf-8")
+    os.chmod(target_file, 0o444)
+
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+
+    def fail_unlink(_self: Path, *_args, **_kwargs) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+
+    removed: list[Path] = []
+    skipped: list[tuple[Path, str]] = []
+    _remove_file_with_retry(target_file, tmp_path.resolve(), removed, skipped)
+
+    assert removed == []
+    assert len(skipped) == 1
+    mode = stat.S_IMODE(target_file.stat().st_mode)
+    assert mode != 0o200
+    assert mode & stat.S_IRUSR
+    assert mode == 0o644
+
+    readonly2 = tmp_path / "readonly2.txt"
+    readonly2.write_text("keep", encoding="utf-8")
+    os.chmod(readonly2, 0o400)
+    _clear_readonly(os.unlink, str(readonly2), PermissionError(13, "Permission denied"))
+    assert stat.S_IMODE(readonly2.stat().st_mode) == 0o600
+
+
+def test_purge_state_dir_refuses_symlinked_or_unowned_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+
+    foreign_dir = tmp_path / "foreign_data"
+    foreign_dir.mkdir()
+    foreign_state = foreign_dir / "state.json"
+    foreign_state.write_text('{"state": "idle"}', encoding="utf-8")
+
+    removed: list[Path] = []
+    skipped: list[tuple[Path, str]] = []
+    _purge_state_dir(foreign_state, removed, skipped)
+    assert foreign_state.is_file()
+    assert removed == []
+
+    sym_parent = tmp_path / ".deskpet"
+    try:
+        os.symlink(foreign_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    _purge_state_dir(sym_parent / "state.json", removed, skipped)
+    assert foreign_state.is_file()
+    assert removed == []
+
+
+def test_purge_state_dir_cleans_up_state_lock_alongside_tmp_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+    state_dir = tmp_path / ".deskpet"
+    state_dir.mkdir()
+    state_file = state_dir / "state.json"
+    state_file.write_text("{}", encoding="utf-8")
+    (state_dir / ".state.lock").write_text("", encoding="utf-8")
+    (state_dir / ".state-abc.tmp").write_text("{}", encoding="utf-8")
+
+    removed: list[Path] = []
+    skipped: list[tuple[Path, str]] = []
+    _purge_state_dir(state_file, removed, skipped)
+
+    assert skipped == []
+    assert not state_dir.exists()

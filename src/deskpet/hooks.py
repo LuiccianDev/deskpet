@@ -6,18 +6,19 @@ import contextlib
 import http.client
 import json
 import os
-import tempfile
-import time
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from deskpet.fs_safety import advisory_file_lock, atomic_write_text, read_regular_file_text
 from deskpet.models import PetState
 
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
 DEFAULT_PET_ID = "ryu-chan"
+MAX_STATE_FILE_BYTES = 64 * 1024
+STATE_LOCK_FILENAME = ".state.lock"
 
 
 @dataclass(frozen=True)
@@ -175,30 +176,22 @@ def map_hook_payload(payload: dict) -> HookEvent | None:
 
 def save_state_snapshot(path: Path, snapshot: StateSnapshot) -> None:
     """Write state snapshot atomically via a temporary file in the same directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(snapshot.to_dict(), indent=2)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".state-", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(body)
-        for attempt in range(3):
-            try:
-                os.replace(tmp_path, path)
-                return
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.01)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    atomic_write_text(
+        path,
+        body,
+        dir_mode=0o700,
+        file_mode=0o600,
+        prefix=".state-",
+        suffix=".tmp",
+    )
 
 
 def load_state_snapshot(path: Path) -> StateSnapshot | None:
     """Read state snapshot from disk, returning None if absent or invalid."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_text, _st = read_regular_file_text(path, max_bytes=MAX_STATE_FILE_BYTES)
+        raw = json.loads(raw_text)
         state = PetState(raw["state"])
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, TypeError):
         return None
@@ -224,19 +217,23 @@ def update_state_snapshot(
     source: str,
     trigger: str | None = None,
 ) -> StateSnapshot:
-    """Read-modify-write state.json preserving unspecified fields."""
-    prev = load_state_snapshot(path)
-    snapshot = StateSnapshot(
-        state=state if state is not None else (prev.state if prev else PetState.IDLE),
-        message=message if message is not None else (prev.message if prev else ""),
-        agent_busy=(agent_busy if agent_busy is not None else (prev.agent_busy if prev else False)),
-        pet_id=pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID),
-        source=source,
-        updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        trigger=trigger if trigger is not None else (prev.trigger if prev else ""),
-    )
-    save_state_snapshot(path, snapshot)
-    return snapshot
+    """Read-modify-write state.json under a cross-process lock, preserving unspecified fields."""
+    lock_path = path.parent / STATE_LOCK_FILENAME
+    with advisory_file_lock(lock_path, dir_mode=0o700, file_mode=0o600):
+        prev = load_state_snapshot(path)
+        snapshot = StateSnapshot(
+            state=state if state is not None else (prev.state if prev else PetState.IDLE),
+            message=message if message is not None else (prev.message if prev else ""),
+            agent_busy=(
+                agent_busy if agent_busy is not None else (prev.agent_busy if prev else False)
+            ),
+            pet_id=pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID),
+            source=source,
+            updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            trigger=trigger if trigger is not None else (prev.trigger if prev else ""),
+        )
+        save_state_snapshot(path, snapshot)
+        return snapshot
 
 
 def dispatch_hook_stdin(
