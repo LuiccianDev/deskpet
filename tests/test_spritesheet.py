@@ -5,10 +5,20 @@ import pytest
 from PIL import Image, UnidentifiedImageError
 
 from deskpet import spritesheet
+from deskpet.models import (
+    ANIMATIONS,
+    ATLAS_HEIGHT,
+    ATLAS_WIDTH,
+    CELL_HEIGHT,
+    CELL_WIDTH,
+    GRID_COLS,
+    GRID_ROWS,
+)
 from deskpet.spritesheet import (
     assemble_v2_pack,
     convert_sheet,
     despill_green,
+    detect_bg_color,
     fit_cell_bottom_center,
     remove_outer_bg,
     segment_strip_frames,
@@ -184,3 +194,95 @@ def test_assemble_v2_pack_rejects_unsupported_oversized_and_bomb(tmp_path: Path,
             display_name="Test",
             description="Test pet",
         )
+
+
+def test_convert_sheet_leaves_unused_cells_transparent_even_with_source_pixels(tmp_path: Path):
+    # Create a source sheet where every cell (including unused cells) has an opaque red center
+    # against a white background.
+    src_img = Image.new("RGB", (80, 110), (255, 255, 255))
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            cx = col * 10 + 5
+            cy = row * 10 + 5
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    src_img.putpixel((cx + dx, cy + dy), (220, 40, 40))
+
+    src = tmp_path / "sheet.png"
+    src_img.save(src)
+    out = tmp_path / "out"
+    outputs = convert_sheet(src, out, bg_mode="auto", no_upscale=True)
+    assert len(outputs) == 10
+
+    active_cells = {
+        (spec.row, col) for spec in ANIMATIONS.values() for col in range(len(spec.frame_times_ms))
+    }
+
+    with Image.open(out / "spritesheet.webp") as atlas:
+        assert atlas.size == (ATLAS_WIDTH, ATLAS_HEIGHT)
+        assert atlas.mode == "RGBA"
+        atlas_arr = np.array(atlas)
+
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            y0, y1 = row * CELL_HEIGHT, (row + 1) * CELL_HEIGHT
+            x0, x1 = col * CELL_WIDTH, (col + 1) * CELL_WIDTH
+            cell_alpha = atlas_arr[y0:y1, x0:x1, 3]
+            if (row, col) in active_cells:
+                assert np.any(cell_alpha > 0), f"Active cell ({row}, {col}) should be populated"
+            else:
+                assert np.all(cell_alpha == 0), f"Unused cell ({row}, {col}) must be transparent"
+
+
+def test_convert_sheet_skips_noop_resize_for_native_atlas_size(tmp_path: Path, monkeypatch):
+    src = tmp_path / "native.png"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (255, 255, 255, 255)).save(src)
+    out = tmp_path / "out"
+
+    resize_calls = 0
+    original_resize = Image.Image.resize
+
+    def counting_resize(self, *args, **kwargs):
+        nonlocal resize_calls
+        resize_calls += 1
+        return original_resize(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", counting_resize)
+    convert_sheet(src, out, bg_mode="none", no_upscale=True)
+    assert resize_calls == 0
+
+
+def test_detect_bg_color_auto_samples_top_left_across_modes():
+    rgba_img = Image.new("RGBA", (8, 8), (12, 34, 56, 128))
+    rgba_img.putpixel((7, 7), (200, 200, 200, 255))
+    rgba_bg = detect_bg_color(rgba_img, "auto")
+    assert rgba_bg is not None
+    assert rgba_bg.dtype == np.uint8
+    assert rgba_bg.shape == (3,)
+    assert tuple(rgba_bg) == (12, 34, 56)
+
+    rgb_img = Image.new("RGB", (8, 8), (78, 90, 123))
+    rgb_img.putpixel((4, 4), (1, 2, 3))
+    rgb_bg = detect_bg_color(rgb_img, "auto")
+    assert rgb_bg is not None
+    assert rgb_bg.dtype == np.uint8
+    assert rgb_bg.shape == (3,)
+    assert tuple(rgb_bg) == (78, 90, 123)
+
+    palette_img = Image.new("P", (8, 8), 1)
+    palette = [0] * (256 * 3)
+    palette[3:6] = [17, 142, 233]
+    palette_img.putpalette(palette)
+    p_bg = detect_bg_color(palette_img, "auto")
+    assert p_bg is not None
+    assert p_bg.dtype == np.uint8
+    assert p_bg.shape == (3,)
+    assert tuple(p_bg) == (17, 142, 233)
+
+    gray_img = Image.new("L", (8, 8), 164)
+    gray_img.putpixel((3, 3), 20)
+    l_bg = detect_bg_color(gray_img, "auto")
+    assert l_bg is not None
+    assert l_bg.dtype == np.uint8
+    assert l_bg.shape == (3,)
+    assert tuple(l_bg) == (164, 164, 164)

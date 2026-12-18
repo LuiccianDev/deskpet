@@ -119,7 +119,11 @@ def detect_bg_color(img: Image.Image, mode: str) -> np.ndarray | None:
     if mode == "white":
         return np.array([255, 255, 255], dtype=np.uint8)
     if mode == "auto":
-        return np.array(img.convert("RGB"))[0, 0]
+        if img.mode in ("RGB", "RGBA"):
+            pixel = img.getpixel((0, 0))
+        else:
+            pixel = img.crop((0, 0, 1, 1)).convert("RGB").getpixel((0, 0))
+        return np.array(pixel[:3], dtype=np.uint8)
     raise ValueError(f"Unsupported bg_mode: {mode!r}")
 
 
@@ -145,22 +149,29 @@ def convert_sheet(
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     native_cells: dict[tuple[int, int], Image.Image] = {}
 
-    for row in range(GRID_ROWS):
-        for col in range(GRID_COLS):
+    for spec in ANIMATIONS.values():
+        row = spec.row
+        y1 = round(row * img.height / GRID_ROWS)
+        y2 = round((row + 1) * img.height / GRID_ROWS)
+        for col in range(len(spec.frame_times_ms)):
             x1 = round(col * img.width / GRID_COLS)
             x2 = round((col + 1) * img.width / GRID_COLS)
-            y1 = round(row * img.height / GRID_ROWS)
-            y2 = round((row + 1) * img.height / GRID_ROWS)
             cell = img.crop((x1, y1, x2, y2))
             if bg_rgb is not None:
                 cell = remove_outer_bg(cell, bg_rgb, tolerance)
 
             if no_upscale:
-                native_cells[(row, col)] = cell.resize(
-                    (native_w, native_h), Image.Resampling.LANCZOS
+                native_cells[(row, col)] = (
+                    cell
+                    if cell.size == (native_w, native_h)
+                    else cell.resize((native_w, native_h), Image.Resampling.LANCZOS)
                 )
 
-            resized = cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+            resized = (
+                cell
+                if cell.size == (CELL_WIDTH, CELL_HEIGHT)
+                else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+            )
             if is_small_source:
                 resized = ImageEnhance.Sharpness(resized).enhance(1.25)
             atlas.paste(resized, (col * CELL_WIDTH, row * CELL_HEIGHT))
@@ -431,7 +442,9 @@ def assemble_v2_pack(
     for state, versions in grouped.items():
         for ver, src_path in sorted(versions.items()):
             with _open_source_image(src_path) as raw:
-                bg_rgb = np.array(raw.convert("RGB"))[0, 0]
+                bg_rgb = detect_bg_color(raw, "auto")
+                if bg_rgb is None:
+                    continue
                 frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
             if not frames:
                 continue
