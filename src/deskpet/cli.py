@@ -33,8 +33,8 @@ from deskpet.hooks import (
     read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
-from deskpet.models import ManifestError
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.models import PetPack
+from deskpet.registry import default_pets_dir, discover_pets_with_errors, validate_pack
 from deskpet.uninstall import (
     _clear_readonly,
     _unlink_nested_symlinks,
@@ -548,16 +548,24 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_packs_or_error(pets_dir: Path) -> dict | None:
-    try:
-        packs = discover_pets(pets_dir)
-    except ManifestError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+def _load_packs_or_error(
+    pets_dir: Path,
+    *,
+    allow_empty_with_errors: bool = False,
+    warn_on_errors: bool = True,
+) -> tuple[dict[str, PetPack], list[str]] | None:
+    packs, errors = discover_pets_with_errors(pets_dir)
+    if not packs and not (allow_empty_with_errors and errors):
+        if errors:
+            for err in errors:
+                print(f"Error: {err}", file=sys.stderr)
+        else:
+            print(f"Error: No pets found in {pets_dir}", file=sys.stderr)
         return None
-    if not packs:
-        print(f"Error: No pets found in {pets_dir}", file=sys.stderr)
-        return None
-    return packs
+    if warn_on_errors:
+        for err in errors:
+            print(f"Warning: {err}", file=sys.stderr)
+    return packs, errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -633,17 +641,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Generated: {path}")
         return 0
 
-    packs = _load_packs_or_error(pets_dir)
-    if packs is None:
-        return 1
-
-    if args.command == "list":
-        for pet_id, pack in packs.items():
-            print(f"{pet_id}\t{pack.manifest.display_name}\t{pack.manifest.description}")
-        return 0
-
     if args.command == "validate":
-        all_errors: list[str] = []
+        loaded = _load_packs_or_error(
+            pets_dir,
+            allow_empty_with_errors=True,
+            warn_on_errors=False,
+        )
+        if loaded is None:
+            return 1
+        packs, discovery_errors = loaded
+        all_errors: list[str] = list(discovery_errors)
         for pet_id, pack in packs.items():
             errors = validate_pack(pack, check_dimensions=True)
             if errors:
@@ -653,6 +660,16 @@ def main(argv: list[str] | None = None) -> int:
         for err in all_errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1 if all_errors else 0
+
+    loaded = _load_packs_or_error(pets_dir)
+    if loaded is None:
+        return 1
+    packs, _discovery_errors = loaded
+
+    if args.command == "list":
+        for pet_id, pack in packs.items():
+            print(f"{pet_id}\t{pack.manifest.display_name}\t{pack.manifest.description}")
+        return 0
 
     valid_packs = {
         pid: pack for pid, pack in packs.items() if not validate_pack(pack, check_dimensions=False)

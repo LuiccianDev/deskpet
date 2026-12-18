@@ -32,10 +32,9 @@ from deskpet.models import (
     CELL_WIDTH,
     GRID_COLS,
     MAX_SPRITE_BYTES,
-    ManifestError,
     PetState,
 )
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.registry import default_pets_dir, discover_pets_with_errors, validate_pack
 from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
@@ -97,16 +96,16 @@ class _SidecarContext:
     last_launch_mono: float | None = None
 
     def safe_discover_pets(self) -> tuple[dict, str | None]:
-        try:
-            packs = discover_pets(self.pets_dir)
-        except ManifestError as exc:
-            print(f"deskpet sidecar: failed to discover pets: {exc}", file=sys.stderr)
-            return {}, "Failed to load pet packs"
+        packs, errors = discover_pets_with_errors(self.pets_dir)
+        for err in errors:
+            print(f"deskpet sidecar: failed to discover pets: {err}", file=sys.stderr)
         valid_packs = {
             pid: pack
             for pid, pack in packs.items()
             if not validate_pack(pack, check_dimensions=False)
         }
+        if not valid_packs and errors:
+            return {}, "Failed to load pet packs"
         return valid_packs, None
 
     def build_config_payload(self) -> dict:

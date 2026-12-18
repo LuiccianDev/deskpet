@@ -1216,3 +1216,130 @@ def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: 
         with pytest.raises(ValueError, match="regular file"):
             mod._read_bounded_regular_file(fifo, max_bytes=16)
         assert time.monotonic() - start < 1.0
+
+
+def test_sidecar_serves_healthy_packs_when_sibling_pack_is_corrupt(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from PIL import Image
+
+    mod = _load_sidecar_module()
+    mixed_pets = tmp_path / "secret_local_path" / "pets"
+
+    # Healthy pack with a variant
+    healthy_dir = mixed_pets / "healthy"
+    vdir = healthy_dir / "variants"
+    vdir.mkdir(parents=True)
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(
+        healthy_dir / "spritesheet.webp", format="WEBP"
+    )
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    (healthy_dir / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "healthy",
+                "displayName": "Healthy",
+                "description": "Valid companion",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sibling corrupt pack
+    bad_pack = mixed_pets / "broken"
+    bad_pack.mkdir(parents=True)
+    (bad_pack / "pet.json").write_text("{invalid json", encoding="utf-8")
+
+    launched_cmds: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        launched_cmds.append(list(cmd))
+        return object()
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=mixed_pets,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # /api/status serves healthy pack without error or path leakage
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert resp.status == 200
+            status_payload = json.loads(resp.read().decode("utf-8"))
+        assert "error" not in status_payload
+        assert [p["id"] for p in status_payload["pets"]] == ["healthy"]
+        assert "secret_local_path" not in json.dumps(status_payload)
+
+        # /api/sprite/<healthy>
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/sprite/healthy", timeout=2
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert len(resp.read()) > 0
+
+        # /api/variant/<healthy>/coding/v2
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/variant/healthy/coding/v2", timeout=2
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert len(resp.read()) > 0
+
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        # /api/character
+        char_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/character",
+            data=json.dumps({"petId": "healthy"}).encode(),
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(char_req, timeout=2) as resp:
+            assert resp.status == 200
+            char_body = resp.read().decode("utf-8")
+            assert "secret_local_path" not in char_body
+            assert json.loads(char_body) == {"ok": True, "petId": "healthy"}
+
+        # /api/launch
+        launch_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(launch_req, timeout=2) as resp:
+            assert resp.status == 200
+            launch_body = resp.read().decode("utf-8")
+            assert "secret_local_path" not in launch_body
+            assert json.loads(launch_body) == {"ok": True, "launched": True}
+        assert len(launched_cmds) == 1
+        assert "--pet=healthy" in launched_cmds[0]
+
+        stderr = capsys.readouterr().err
+        assert "deskpet sidecar: failed to discover pets:" in stderr
+        assert "secret_local_path" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

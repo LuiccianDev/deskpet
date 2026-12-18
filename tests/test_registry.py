@@ -5,8 +5,13 @@ import pytest
 from PIL import Image
 
 from deskpet import registry
-from deskpet.models import ManifestError, PetManifest, PetPack
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.models import MAX_MANIFEST_BYTES, ManifestError, PetManifest, PetPack
+from deskpet.registry import (
+    default_pets_dir,
+    discover_pets,
+    discover_pets_with_errors,
+    validate_pack,
+)
 
 
 def _write_pack(root: Path, pet_id: str, size: tuple[int, int] = (1536, 2288)) -> Path:
@@ -275,3 +280,53 @@ def test_validate_pack_catches_variant_decompression_bomb(tmp_path: Path, monkey
     Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
     errors = validate_pack(pack, check_dimensions=True)
     assert any("unreadable variant coding/v2" in err and "limit" in err.lower() for err in errors)
+
+
+def test_discover_pets_with_errors_isolates_corrupt_non_utf8_oversized_and_duplicate_packs(
+    tmp_path: Path,
+):
+    _write_pack(tmp_path, "zeta")
+    first_alpha = _write_pack(tmp_path, "alpha")
+
+    # Duplicate ID in a directory that sorts after "alpha"
+    dup_dir = _write_pack(tmp_path, "beta_dup")
+    dup_data = json.loads((dup_dir / "pet.json").read_text(encoding="utf-8"))
+    dup_data["id"] = "alpha"
+    dup_data["displayName"] = "Duplicate Alpha"
+    (dup_dir / "pet.json").write_text(json.dumps(dup_data), encoding="utf-8")
+
+    # Malformed JSON manifest
+    bad_json = tmp_path / "broken_json"
+    bad_json.mkdir()
+    (bad_json / "pet.json").write_text("{not valid json", encoding="utf-8")
+
+    # Non-UTF-8 manifest
+    bad_utf8 = tmp_path / "broken_utf8"
+    bad_utf8.mkdir()
+    (bad_utf8 / "pet.json").write_bytes(b"\xff\xfe\x00invalid utf8")
+
+    # Oversized manifest (> MAX_MANIFEST_BYTES)
+    oversized = tmp_path / "broken_oversized"
+    oversized.mkdir()
+    (oversized / "pet.json").write_bytes(b"{" + b" " * (MAX_MANIFEST_BYTES + 1) + b"}")
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+
+    assert list(packs.keys()) == ["alpha", "zeta"]
+    assert packs["alpha"].root_dir == first_alpha.resolve()
+    assert packs["alpha"].manifest.display_name == "Alpha"
+    assert len(errors) == 4
+    assert any("Duplicate pet id 'alpha'" in err and "beta_dup" in err for err in errors)
+    assert any("broken_json" in err and "Invalid JSON" in err for err in errors)
+    assert any("broken_utf8" in err and "Invalid JSON" in err for err in errors)
+    assert any("broken_oversized" in err and "byte limit" in err for err in errors)
+
+    # Strict discover_pets() remains backward-compatible and raises on the first error
+    with pytest.raises(ManifestError):
+        discover_pets(tmp_path)
+
+
+def test_discover_pets_with_errors_missing_dir_returns_empty(tmp_path: Path):
+    packs, errors = discover_pets_with_errors(tmp_path / "does_not_exist")
+    assert packs == {}
+    assert errors == []

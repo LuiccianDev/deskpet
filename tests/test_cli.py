@@ -172,3 +172,131 @@ def test_cli_uninstall_plugin_absent_target_exits_0(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "already removed" in out.lower()
+
+
+def _write_valid_cli_pack(root: Path, pet_id: str) -> Path:
+    pet_dir = root / pet_id
+    pet_dir.mkdir(parents=True)
+    (pet_dir / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": pet_id,
+                "displayName": pet_id.title(),
+                "description": f"{pet_id} description",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    return pet_dir
+
+
+def test_cli_list_survives_corrupt_sibling_pack(tmp_path: Path, capsys):
+    _write_valid_cli_pack(tmp_path, "healthy")
+    bad = tmp_path / "corrupt"
+    bad.mkdir()
+    (bad / "pet.json").write_text("{bad json", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "list"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "healthy\tHealthy\thealthy description" in captured.out
+    assert "warning:" in captured.err.lower()
+    assert "corrupt" in captured.err
+
+
+def test_cli_validate_reports_discovery_and_asset_errors_together(tmp_path: Path, capsys):
+    _write_valid_cli_pack(tmp_path, "healthy")
+
+    # Broken manifest pack (non-UTF-8)
+    bad_manifest = tmp_path / "bad_utf8"
+    bad_manifest.mkdir()
+    (bad_manifest / "pet.json").write_bytes(b"\xff\xfe\x00")
+
+    # Valid manifest but missing spritesheet
+    bad_asset = tmp_path / "missing_asset"
+    bad_asset.mkdir()
+    (bad_asset / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "missing_asset",
+                "displayName": "Missing Asset",
+                "description": "No sprite",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "missing.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code = main(["--pets-dir", str(tmp_path), "validate"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "OK: healthy (Healthy)" in captured.out
+    assert "ERROR:" in captured.err
+    assert "bad_utf8" in captured.err
+    assert "missing spritesheet" in captured.err.lower()
+
+
+def test_cli_launch_starts_valid_pack_when_sibling_manifest_broken(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import types
+
+    _write_valid_cli_pack(tmp_path, "healthy")
+    bad = tmp_path / "corrupt"
+    bad.mkdir()
+    (bad / "pet.json").write_text("{bad json", encoding="utf-8")
+
+    launched: list[tuple[list[str], str]] = []
+
+    def fake_run_app(valid_packs, selected, **_kwargs):
+        launched.append((list(valid_packs.keys()), selected))
+        return 0
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+    code = main(["--pets-dir", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert launched == [(["healthy"], "healthy")]
+    assert "warning:" in captured.err.lower()
+    assert "corrupt" in captured.err
+
+
+def test_cli_all_broken_packs_exit_1_for_list_validate_and_launch(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import types
+
+    bad = tmp_path / "corrupt"
+    bad.mkdir()
+    (bad / "pet.json").write_text("{bad json", encoding="utf-8")
+
+    code_list = main(["--pets-dir", str(tmp_path), "list"])
+    err_list = capsys.readouterr().err
+    assert code_list == 1
+    assert "Error:" in err_list
+    assert "corrupt" in err_list
+
+    code_val = main(["--pets-dir", str(tmp_path), "validate"])
+    err_val = capsys.readouterr().err
+    assert code_val == 1
+    assert "ERROR:" in err_val
+    assert "corrupt" in err_val
+
+    called = False
+
+    def fake_run_app(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+    code_launch = main(["--pets-dir", str(tmp_path)])
+    err_launch = capsys.readouterr().err
+    assert code_launch == 1
+    assert not called
+    assert "Error:" in err_launch
+    assert "corrupt" in err_launch
