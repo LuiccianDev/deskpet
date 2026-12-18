@@ -1396,3 +1396,21 @@ def test_rejections_send_connection_close_and_drain_bounded_body(tmp_path: Path)
         assert headers.get("connection") == "close"
     finally:
         server.stop()
+
+
+def test_is_deskpet_bridge_health_distinguishes_deskpet_from_other_services():
+    from deskpet.bridge import is_deskpet_bridge_health
+
+    assert (
+        is_deskpet_bridge_health(
+            {"ok": True, "petId": "amber", "state": "idle", "agentBusy": False}
+        )
+        is True
+    )
+    assert is_deskpet_bridge_health(None) is False
+    assert is_deskpet_bridge_health({}) is False
+    assert is_deskpet_bridge_health({"ok": True}) is False
+    assert is_deskpet_bridge_health({"status": "UP"}) is False
+    assert is_deskpet_bridge_health({"ok": False, "petId": "amber", "state": "idle"}) is False
+    assert is_deskpet_bridge_health({"ok": True, "petId": "", "state": "idle"}) is False
+    assert is_deskpet_bridge_health({"ok": True, "petId": "amber", "state": ""}) is False

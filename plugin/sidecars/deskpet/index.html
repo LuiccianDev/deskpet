@@ -1010,6 +1010,12 @@
     filter: none;
     background: var(--surface-hover);
   }
+
+  button.primary:disabled {
+    opacity: 0.6;
+    cursor: default;
+    filter: none;
+  }
 </style>
 </head>
 <body>
@@ -1335,6 +1341,8 @@ let activePetId = '';
 let loaded = false;
 let currentState = 'idle';
 let desktopRunning = false;
+let desktopLaunching = false;
+let transitionAction = null;
 let agentBusy = false;
 let petsById = new Map();
 const thumbCache = new Map();
@@ -1848,6 +1856,46 @@ function showMutationError(message) {
   }, 5000);
 }
 
+function syncDesktopControls() {
+  const isRecalling = transitionAction === 'recalling';
+  const isLaunching = !desktopRunning && (transitionAction === 'launching' || desktopLaunching);
+  const isBusy = isRecalling || isLaunching;
+
+  if (desktopRunning) {
+    badge.textContent = isRecalling ? 'Recalling...' : 'Desktop active';
+  } else if (isLaunching) {
+    badge.textContent = 'Launching...';
+  } else {
+    badge.textContent = 'Desktop offline';
+  }
+  badge.classList.toggle('on', desktopRunning && !isRecalling);
+
+  if (isRecalling) {
+    launchBtn.textContent = 'Recalling...';
+  } else if (isLaunching) {
+    launchBtn.textContent = 'Launching...';
+  } else {
+    launchBtn.textContent = desktopRunning ? 'Recall to Panel' : 'Release to Desktop';
+  }
+  launchBtn.disabled = isBusy;
+  launchBtn.classList.toggle('running', desktopRunning || isRecalling);
+  canvas.classList.toggle('hidden', desktopRunning);
+  roamingNote.hidden = !desktopRunning;
+}
+
+async function triggerDesktopTransition(action) {
+  if (transitionAction !== null) return false;
+  if (action === 'launching' && (desktopRunning || desktopLaunching)) return false;
+  if (action === 'recalling' && !desktopRunning && !desktopLaunching) return false;
+  transitionAction = action;
+  syncDesktopControls();
+  try {
+    return await postMutation(action === 'recalling' ? '/api/recall' : '/api/launch', {});
+  } finally {
+    transitionAction = null;
+    syncDesktopControls();
+  }
+}
 async function postMutation(url, payload) {
   mutating = true;
   try {
@@ -1904,13 +1952,8 @@ async function pollStatus(force = false) {
 
     const wasRunning = desktopRunning;
     desktopRunning = Boolean(data.desktopRunning);
-    badge.textContent = desktopRunning ? 'Desktop active' : 'Desktop offline';
-    badge.classList.toggle('on', desktopRunning);
-
-    launchBtn.textContent = desktopRunning ? 'Recall to Panel' : 'Release to Desktop';
-    launchBtn.classList.toggle('running', desktopRunning);
-    canvas.classList.toggle('hidden', desktopRunning);
-    roamingNote.hidden = !desktopRunning;
+    desktopLaunching = !desktopRunning && Boolean(data.desktopLaunching);
+    syncDesktopControls();
     if (wasRunning && !desktopRunning) {
       prevCell = null;
     }
@@ -2059,9 +2102,9 @@ msgForm.addEventListener('submit', async (e) => {
   await handleCommandInput(text);
 });
 
-launchBtn.addEventListener('click', () =>
-  postMutation(desktopRunning ? '/api/recall' : '/api/launch', {})
-);
+launchBtn.addEventListener('click', () => {
+  triggerDesktopTransition(desktopRunning ? 'recalling' : 'launching');
+});
 
 for (const btn of document.querySelectorAll('#palette-modes [data-palette]')) {
   btn.addEventListener('click', () => {
@@ -2813,11 +2856,11 @@ async function handleCommandInput(raw) {
     return;
   }
   if (cmd === 'desktop' || cmd === 'release') {
-    await postMutation('/api/launch', {});
+    await triggerDesktopTransition('launching');
     return;
   }
   if (cmd === 'dock' || cmd === 'recall') {
-    await postMutation('/api/recall', {});
+    await triggerDesktopTransition('recalling');
     return;
   }
   if (cmd === 'help') {

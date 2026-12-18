@@ -519,6 +519,18 @@ def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
         return None
 
 
+def is_deskpet_bridge_health(payload: dict | None) -> bool:
+    """Return True if payload matches a live deskpet BridgeServer /health response."""
+    return (
+        isinstance(payload, dict)
+        and payload.get("ok") is True
+        and isinstance(payload.get("petId"), str)
+        and bool(payload["petId"])
+        and isinstance(payload.get("state"), str)
+        and bool(payload["state"])
+    )
+
+
 def post_bridge(
     port: int,
     path: str,

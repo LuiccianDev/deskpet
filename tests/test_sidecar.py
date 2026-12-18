@@ -398,7 +398,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
         )
         with urllib.request.urlopen(recall_req, timeout=2) as resp:
             recall_payload = json.loads(resp.read().decode("utf-8"))
-        assert recall_payload == {"ok": True, "recalled": True}
+        assert recall_payload == {"ok": True, "recalled": True, "stopped": True}
         assert posted == [(47890, "/shutdown", {}, tmp_path / "bridge.token")]
 
         r2 = urllib.request.Request(
@@ -1734,6 +1734,7 @@ def test_sidecar_recall_returns_502_when_bridge_reachable_but_shutdown_rejected(
             assert body == {
                 "ok": False,
                 "recalled": False,
+                "stopped": False,
                 "error": "Failed to recall desktop pet",
             }
 
@@ -1747,7 +1748,11 @@ def test_sidecar_recall_returns_502_when_bridge_reachable_but_shutdown_rejected(
         )
         with urllib.request.urlopen(recall_offline_req, timeout=2) as resp:
             assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "recalled": False}
+            assert json.loads(resp.read().decode("utf-8")) == {
+                "ok": True,
+                "recalled": False,
+                "stopped": True,
+            }
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1815,6 +1820,217 @@ def test_sidecar_post_returns_503_within_budget_under_held_state_lock(tmp_path: 
         release.set()
         holder.join(timeout=5.0)
         assert holder.exitcode == 0
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_window_tracks_desktop_launching_and_clears_on_bridge(
+    tmp_path: Path, monkeypatch
+):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    clock = {"now": 100.0}
+    bridge_health: dict[str, dict | None] = {"value": None}
+    spawned: list[list[str]] = []
+
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: bridge_health["value"])
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **_kw: spawned.append(cmd) or object())
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status0 = json.loads(resp.read().decode("utf-8"))
+        assert status0["desktopRunning"] is False
+        assert status0["desktopLaunching"] is False
+
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+        assert len(spawned) == 1
+
+        # Past the old 3.0s cooldown, still within the bounded startup window (12-15s).
+        clock["now"] = 108.0
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status1 = json.loads(resp.read().decode("utf-8"))
+        assert status1["desktopRunning"] is False
+        assert status1["desktopLaunching"] is True
+
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "launching": True}
+        assert len(spawned) == 1
+
+        # Once the desktop bridge responds, desktopLaunching clears immediately.
+        bridge_health["value"] = {"ok": True, "petId": "amber", "state": "idle", "agentBusy": False}
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status2 = json.loads(resp.read().decode("utf-8"))
+        assert status2["desktopRunning"] is True
+        assert status2["desktopLaunching"] is False
+
+        # If the bridge later closes before the original deadline, desktopLaunching stays False.
+        bridge_health["value"] = None
+        clock["now"] = 109.0
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status3 = json.loads(resp.read().decode("utf-8"))
+        assert status3["desktopRunning"] is False
+        assert status3["desktopLaunching"] is False
+
+        # Launch again, then expire the window without the bridge ever coming up.
+        req3 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req3, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+        assert len(spawned) == 2
+
+        clock["now"] = 109.0 + mod.LAUNCH_WINDOW_S + 0.1
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status4 = json.loads(resp.read().decode("utf-8"))
+        assert status4["desktopRunning"] is False
+        assert status4["desktopLaunching"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_recall_waits_for_bridge_shutdown_and_reports_stopped(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    monkeypatch.setattr(mod, "RECALL_WAIT_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(mod, "RECALL_POLL_INTERVAL_S", 0.02)
+
+    probe_calls = {"count": 0}
+    probes_until_stop = {"remaining": 3}
+
+    def fake_probe(_port: int):
+        probe_calls["count"] += 1
+        if probes_until_stop["remaining"] > 0:
+            probes_until_stop["remaining"] -= 1
+            return {"ok": True, "petId": "amber", "state": "idle", "agentBusy": False}
+        return None
+
+    monkeypatch.setattr(mod, "probe_bridge", fake_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda _port, _path, _payload, **_kw: True)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp:
+            payload1 = json.loads(resp.read().decode("utf-8"))
+        assert payload1 == {"ok": True, "recalled": True, "stopped": True}
+        assert probe_calls["count"] == 4
+
+        # Subsequent status poll immediately sees desktopRunning: False.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_after = json.loads(resp.read().decode("utf-8"))
+        assert status_after["desktopRunning"] is False
+
+        # When the bridge never stops before the bounded deadline, stopped is False.
+        monkeypatch.setattr(
+            mod,
+            "probe_bridge",
+            lambda _port: {"ok": True, "petId": "amber", "state": "idle", "agentBusy": False},
+        )
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp:
+            payload2 = json.loads(resp.read().decode("utf-8"))
+        assert payload2 == {"ok": True, "recalled": True, "stopped": False}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_contains_transitional_launch_recall_controls(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+        for marker in (
+            "desktopLaunching",
+            "Launching...",
+            "Recalling...",
+            "function syncDesktopControls()",
+            "async function triggerDesktopTransition(",
+            "button.primary:disabled",
+        ):
+            assert marker in html
+    finally:
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
