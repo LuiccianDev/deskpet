@@ -47,7 +47,7 @@ def test_ensure_private_dir_enforces_0o700_under_0o022_umask(tmp_path: Path):
 
 def test_ensure_private_dir_rejects_symlink_and_symlinked_ancestor(tmp_path: Path):
     real_dir = tmp_path / "real"
-    real_dir.mkdir()
+    (real_dir / "existing_nested").mkdir(parents=True)
     sym_dir = tmp_path / "sym"
     try:
         os.symlink(real_dir, sym_dir, target_is_directory=True)
@@ -59,6 +59,9 @@ def test_ensure_private_dir_rejects_symlink_and_symlinked_ancestor(tmp_path: Pat
 
     with pytest.raises(OSError):
         ensure_private_dir(sym_dir / "nested")
+
+    with pytest.raises(OSError):
+        ensure_private_dir(sym_dir / "existing_nested")
 
 
 def test_atomic_write_text_enforces_0o600_and_rejects_symlinks(tmp_path: Path):

@@ -28,10 +28,38 @@ DEFAULT_LOCK_POLL_INTERVAL_S = 0.005
 _READ_CHUNK_BYTES = 65536
 
 
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return True when ``path`` is a symlink or a Windows directory junction."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def reject_symlink_ancestors(path: Path) -> None:
+    """Raise ELOOP if ``path`` or any existing ancestor is a symlink or junction."""
+    abs_path = Path(os.path.abspath(path))
+    for ancestor in (abs_path, *abs_path.parents):
+        if ancestor == ancestor.parent:
+            break
+        if is_symlink_or_junction(ancestor):
+            raise OSError(errno.ELOOP, "Refusing symlinked directory or ancestor", str(ancestor))
+
+
+def replace_file_with_retry(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src`` without following symlinks, retrying on Windows."""
+    for attempt in range(3):
+        if is_symlink_or_junction(dst):
+            raise OSError(errno.ELOOP, "Refusing symlinked target file", str(dst))
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.01)
+
+
 def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> None:
     """Ensure ``path`` is a non-symlink directory, creating missing dirs with ``mode`` on POSIX."""
-    if path.is_symlink():
-        raise OSError(errno.ELOOP, "Refusing symlinked directory", str(path))
+    reject_symlink_ancestors(path)
 
     if path.exists():
         if not path.is_dir():
@@ -40,14 +68,14 @@ def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> N
 
     missing: list[Path] = []
     current = path
-    while not current.exists() and not current.is_symlink():
+    while not current.exists() and not is_symlink_or_junction(current):
         missing.append(current)
         parent = current.parent
         if parent == current:
             break
         current = parent
 
-    if current.is_symlink():
+    if is_symlink_or_junction(current):
         raise OSError(errno.ELOOP, "Refusing symlinked parent directory", str(current))
     if current.exists() and not current.is_dir():
         raise NotADirectoryError(errno.ENOTDIR, "Parent path is not a directory", str(current))
@@ -56,7 +84,7 @@ def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> N
         try:
             os.mkdir(directory, mode)
         except FileExistsError:
-            if directory.is_symlink():
+            if is_symlink_or_junction(directory):
                 raise OSError(errno.ELOOP, "Refusing symlinked directory", str(directory)) from None
             if not directory.is_dir():
                 raise NotADirectoryError(
@@ -65,6 +93,40 @@ def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> N
         else:
             if os.name == "posix":
                 os.chmod(directory, mode)
+
+
+def atomic_write_bytes(
+    path: Path,
+    content: bytes,
+    *,
+    dir_mode: int = DEFAULT_PRIVATE_DIR_MODE,
+    file_mode: int = DEFAULT_PRIVATE_FILE_MODE,
+    prefix: str = ".tmp-",
+    suffix: str = ".tmp",
+) -> None:
+    """Atomically write raw bytes to ``path`` without following symlinks or junctions."""
+    ensure_private_dir(path.parent, mode=dir_mode)
+    if is_symlink_or_junction(path):
+        raise OSError(errno.ELOOP, "Refusing symlinked target file", str(path))
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(errno.EISDIR, "Target path is a directory", str(path))
+
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=suffix)
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, file_mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content)
+        replace_file_with_retry(tmp_path, path)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists() or is_symlink_or_junction(tmp_path):
+                tmp_path.unlink(missing_ok=True)
 
 
 def atomic_write_text(
@@ -78,37 +140,14 @@ def atomic_write_text(
     encoding: str = "utf-8",
 ) -> None:
     """Atomically write UTF-8 text to ``path`` without following symlinks."""
-    ensure_private_dir(path.parent, mode=dir_mode)
-    if path.is_symlink():
-        raise OSError(errno.ELOOP, "Refusing symlinked target file", str(path))
-    if path.exists() and path.is_dir():
-        raise IsADirectoryError(errno.EISDIR, "Target path is a directory", str(path))
-
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=suffix)
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name == "posix":
-            os.fchmod(fd, file_mode)
-        with os.fdopen(fd, "w", encoding=encoding) as handle:
-            fd = -1
-            handle.write(content)
-        for attempt in range(3):
-            if path.is_symlink():
-                raise OSError(errno.ELOOP, "Refusing symlinked target file", str(path))
-            try:
-                os.replace(tmp_path, path)
-                return
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.01)
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            if tmp_path.exists() or tmp_path.is_symlink():
-                tmp_path.unlink(missing_ok=True)
+    atomic_write_bytes(
+        path,
+        content.encode(encoding),
+        dir_mode=dir_mode,
+        file_mode=file_mode,
+        prefix=prefix,
+        suffix=suffix,
+    )
 
 
 def read_regular_file_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, os.stat_result]:
@@ -116,7 +155,7 @@ def read_regular_file_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, os.st
     if max_bytes < 0:
         raise ValueError("max_bytes must be non-negative")
 
-    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+    if not hasattr(os, "O_NOFOLLOW") and is_symlink_or_junction(path):
         raise OSError(errno.ELOOP, "Refusing symlinked file", str(path))
 
     flags = os.O_RDONLY
@@ -208,7 +247,7 @@ def advisory_file_lock(
 ) -> Iterator[None]:
     """Acquire a bounded cross-process advisory exclusive lock on ``lock_path``."""
     ensure_private_dir(lock_path.parent, mode=dir_mode)
-    if lock_path.is_symlink():
+    if is_symlink_or_junction(lock_path):
         raise OSError(errno.ELOOP, "Refusing symlinked lock file", str(lock_path))
 
     flags = os.O_CREAT | os.O_RDWR
