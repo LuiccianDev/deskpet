@@ -1181,3 +1181,38 @@ def test_sidecar_frame_ancestors_env_appends_valid_and_rejects_malformed(
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: Path):
+    import os
+    import time
+
+    import pytest
+
+    mod = _load_sidecar_module()
+
+    real = tmp_path / "real.webp"
+    real.write_bytes(b"abcd")
+    assert mod._read_bounded_regular_file(real, max_bytes=4) == b"abcd"
+
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod._read_bounded_regular_file(dir_path, max_bytes=16)
+
+    sym = tmp_path / "link.webp"
+    try:
+        os.symlink(real, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        with pytest.raises(ValueError, match="regular file"):
+            mod._read_bounded_regular_file(sym, max_bytes=16)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "asset.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="regular file"):
+            mod._read_bounded_regular_file(fifo, max_bytes=16)
+        assert time.monotonic() - start < 1.0

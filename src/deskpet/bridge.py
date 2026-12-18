@@ -9,9 +9,7 @@ import os
 import re
 import secrets
 import sys
-import tempfile
 import threading
-import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,9 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from deskpet.fs_safety import atomic_write_text, read_regular_file_text
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
     LOOPBACK_OPENER,
+    MAX_BRIDGE_TOKEN_BYTES,
     MAX_MESSAGE_LEN,
     MAX_TRIGGER_LEN,
     default_bridge_token_file,
@@ -86,35 +86,21 @@ def _is_valid_frame_ancestor_token(entry: str) -> bool:
 
 def _write_bridge_token(path: Path, token: str) -> None:
     """Atomically write the bridge bearer token with user-only permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".bridge-token-", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name != "nt":
-            os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(token)
-        for attempt in range(3):
-            try:
-                os.replace(tmp_path, path)
-                if os.name != "nt":
-                    os.chmod(path, 0o600)
-                return
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.01)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    atomic_write_text(
+        path,
+        token,
+        dir_mode=0o700,
+        file_mode=0o600,
+        prefix=".bridge-token-",
+        suffix=".tmp",
+    )
 
 
 def _remove_bridge_token(path: Path, expected_token: str) -> None:
-    """Remove the bridge token file if it is not a symlink and still matches this session."""
+    """Remove the bridge token file if it is a regular non-symlink file matching this session."""
     try:
-        if path.is_symlink() or not path.exists():
-            return
-        current = path.read_text(encoding="utf-8").strip()
+        raw_text, _st = read_regular_file_text(path, max_bytes=MAX_BRIDGE_TOKEN_BYTES)
+        current = raw_text.strip()
         if hmac.compare_digest(current, expected_token):
             path.unlink(missing_ok=True)
     except (OSError, UnicodeDecodeError):

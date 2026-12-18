@@ -652,14 +652,24 @@ def test_bridge_enforces_host_origin_port_and_fetch_metadata(tmp_path: Path):
         server.stop()
 
 
-def test_bridge_token_write_replaces_symlink_without_modifying_target(tmp_path: Path):
+def test_bridge_token_write_rejects_symlink_target_and_parent_with_eloop(tmp_path: Path):
+    import errno
+
+    from deskpet.bridge import _write_bridge_token
+
     target = tmp_path / "victim.txt"
     target.write_text("original-secret", encoding="utf-8")
     token_link = tmp_path / "bridge.token"
     try:
         os.symlink(target, token_link)
     except OSError:
-        return
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    with pytest.raises(OSError) as exc_info:
+        _write_bridge_token(token_link, "new-token")
+    assert exc_info.value.errno == errno.ELOOP
+    assert token_link.is_symlink()
+    assert target.read_text(encoding="utf-8") == "original-secret"
 
     cb = BridgeCallbacks(
         on_event=lambda *_: None,
@@ -667,14 +677,57 @@ def test_bridge_token_write_replaces_symlink_without_modifying_target(tmp_path: 
         get_status=lambda: {"ok": True},
     )
     server = BridgeServer(cb, port=0, token_file=token_link)
-    assert server.start() is True
-    try:
-        assert not token_link.is_symlink()
-        assert target.read_text(encoding="utf-8") == "original-secret"
-        assert token_link.read_text(encoding="utf-8").strip() == server.token
-    finally:
-        server.stop()
+    assert server.start() is False
+    assert token_link.is_symlink()
     assert target.read_text(encoding="utf-8") == "original-secret"
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    os.symlink(real_dir, sym_parent, target_is_directory=True)
+    with pytest.raises(OSError) as parent_exc:
+        _write_bridge_token(sym_parent / "bridge.token", "new-token")
+    assert parent_exc.value.errno == errno.ELOOP
+    assert not (real_dir / "bridge.token").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
+def test_bridge_token_write_enforces_0o700_dir_and_0o600_file_under_umask(tmp_path: Path):
+    from deskpet.bridge import _write_bridge_token
+
+    data_dir = tmp_path / ".deskpet"
+    token_file = data_dir / "bridge.token"
+    old_umask = os.umask(0o022)
+    try:
+        _write_bridge_token(token_file, "secret-token")
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+    os.chmod(data_dir, 0o755)  # noqa: S103 - intentionally permissive before tightening check
+    _write_bridge_token(token_file, "secret-token-2")
+    assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+
+def test_remove_bridge_token_handles_fifo_symlink_and_oversized_promptly(tmp_path: Path):
+    from deskpet.bridge import _remove_bridge_token
+    from deskpet.hooks import MAX_BRIDGE_TOKEN_BYTES
+
+    oversized = tmp_path / "oversized.token"
+    oversized.write_text("a" * (MAX_BRIDGE_TOKEN_BYTES + 128), encoding="utf-8")
+    _remove_bridge_token(oversized, "a" * (MAX_BRIDGE_TOKEN_BYTES + 128))
+    assert oversized.exists()
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "bridge.token.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        _remove_bridge_token(fifo, "expected")
+        assert time.monotonic() - start < 1.0
+        assert fifo.exists()
 
 
 def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():

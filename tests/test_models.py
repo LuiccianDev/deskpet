@@ -271,3 +271,18 @@ def test_load_manifest_rejects_symlink_and_directory(tmp_path: Path):
 
     with pytest.raises(ManifestError, match="regular file"):
         load_manifest(link_manifest)
+
+
+def test_load_manifest_rejects_fifo_promptly(tmp_path: Path):
+    import os
+    import time
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFOs not supported on this platform")
+
+    fifo = tmp_path / "pet.json"
+    os.mkfifo(fifo)
+    start = time.monotonic()
+    with pytest.raises(ManifestError, match="regular file"):
+        load_manifest(fifo)
+    assert time.monotonic() - start < 1.0
