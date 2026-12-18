@@ -1216,3 +1216,189 @@ def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: 
         with pytest.raises(ValueError, match="regular file"):
             mod._read_bounded_regular_file(fifo, max_bytes=16)
         assert time.monotonic() - start < 1.0
+
+
+def test_sidecar_isolates_corrupt_pack_and_serves_valid_pack(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+
+    valid = pets_dir / "ryu-chan"
+    (valid / "variants").mkdir(parents=True)
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(valid / "spritesheet.webp", format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(
+        valid / "variants" / "coding_v2.webp", format="WEBP"
+    )
+    (valid / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "ryu-chan",
+                "displayName": "Ryu-chan",
+                "description": "valid",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    broken = pets_dir / "broken"
+    broken.mkdir(parents=True)
+    (broken / "pet.json").write_text("{corrupt json", encoding="utf-8")
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(
+        mod.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd) or object()
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert resp.status == 200
+            status = json.loads(resp.read().decode("utf-8"))
+        assert [p["id"] for p in status["pets"]] == ["ryu-chan"]
+        assert "error" not in status
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/sprite/ryu-chan", timeout=2
+        ) as sresp:
+            assert sresp.status == 200
+            assert sresp.headers["Content-Type"] == "image/webp"
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/variant/ryu-chan/coding/v2", timeout=2
+        ) as vresp:
+            assert vresp.status == 200
+            assert vresp.headers["Content-Type"] == "image/webp"
+
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sprite/broken", timeout=2)
+            raise AssertionError("expected 404 for broken sprite")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        char_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/character",
+            data=json.dumps({"petId": "ryu-chan"}).encode(),
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(char_req, timeout=2) as cresp:
+            assert cresp.status == 200
+            assert json.loads(cresp.read().decode("utf-8")) == {"ok": True, "petId": "ryu-chan"}
+
+        launch_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(launch_req, timeout=2) as lresp:
+            assert lresp.status == 200
+            assert json.loads(lresp.read().decode("utf-8"))["launched"] is True
+        assert len(launched) == 1
+        assert "--pet=ryu-chan" in launched[0]
+
+        stderr = capsys.readouterr().err
+        assert "failed to discover pets" in stderr
+        assert "broken" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_handles_unreadable_pets_dir_without_dropping_connections(
+    tmp_path: Path, monkeypatch, capsys
+):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "unreadable_pets"
+    pets_dir.mkdir(parents=True)
+
+    orig_iterdir = Path.iterdir
+
+    def guarded_iterdir(self: Path):
+        if self == pets_dir:
+            raise PermissionError("Permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert resp.status == 200
+            status = json.loads(resp.read().decode("utf-8"))
+        assert status["pets"] == []
+        assert status["error"] == "Failed to load pet packs"
+        assert "unreadable_pets" not in json.dumps(status)
+
+        for path in ("/api/sprite/ryu-chan", "/api/variant/ryu-chan/coding/v2"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
+                raise AssertionError(f"expected 500 on {path}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 500
+                body = exc.read().decode("utf-8")
+                assert "unreadable_pets" not in body
+                assert json.loads(body) == {"error": "Failed to load pet packs"}
+
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        for endpoint, payload in (
+            ("/api/character", {"petId": "ryu-chan"}),
+            ("/api/launch", {}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(payload).encode(),
+                headers=auth_headers,
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=2)
+                raise AssertionError(f"expected 500 on {endpoint}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 500
+                body = exc.read().decode("utf-8")
+                assert "unreadable_pets" not in body
+                assert json.loads(body) == {"error": "Failed to load pet packs"}
+
+        stderr = capsys.readouterr().err
+        assert "unreadable_pets" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

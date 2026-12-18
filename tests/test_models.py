@@ -286,3 +286,69 @@ def test_load_manifest_rejects_fifo_promptly(tmp_path: Path):
     with pytest.raises(ManifestError, match="regular file"):
         load_manifest(fifo)
     assert time.monotonic() - start < 1.0
+
+
+@pytest.mark.parametrize("bad_version", [2.0, True, False, "2", None])
+def test_load_manifest_rejects_non_integer_sprite_version(tmp_path: Path, bad_version: object):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": bad_version,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="spriteVersionNumber"):
+        load_manifest(path)
+
+
+def test_load_manifest_rejects_duplicate_variant_ids_in_same_state(tmp_path: Path):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {"id": "v2", "path": "variants/coding_a.webp", "frames": 6},
+                        {"id": "v2", "path": "variants/coding_b.webp", "frames": 6},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match=r"duplicate variant id 'v2' in state 'coding'"):
+        load_manifest(path)
+
+
+def test_load_manifest_accepts_same_variant_id_across_different_states(tmp_path: Path):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}],
+                    "review": [{"id": "v2", "path": "variants/review_v2.webp", "frames": 6}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = load_manifest(path)
+    assert manifest.variants["coding"][0].id == "v2"
+    assert manifest.variants["review"][0].id == "v2"

@@ -36,6 +36,16 @@ def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
         image_module.MAX_IMAGE_PIXELS = previous
 
 
+def _decode_pack_image(image_module: Any, path: Path) -> tuple[tuple[int, int], str]:
+    """Open, fully decode, and return (size, mode) for a WebP pack image."""
+    with (
+        _bounded_image_pixels(image_module, MAX_PACK_IMAGE_PIXELS),
+        image_module.open(path, formats=list(ALLOWED_PACK_FORMATS)) as img,
+    ):
+        img.load()
+        return img.size, img.mode
+
+
 def _has_symlink_component(root: Path, rel_path: Path) -> bool:
     current = root
     for part in rel_path.parts:
@@ -104,36 +114,55 @@ def default_pets_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "pets"
 
 
+def discover_pets_with_errors(pets_dir: Path) -> tuple[dict[str, PetPack], list[str]]:
+    """Scan pets_dir/*/pet.json, isolating per-pack errors and returning (packs, errors)."""
+    try:
+        if not pets_dir.is_dir():
+            return {}, []
+        resolved_pets_dir = pets_dir.resolve()
+        entries = sorted(pets_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        return {}, [f"Failed to scan pets directory {pets_dir}: {exc}"]
+
+    discovered: dict[str, PetPack] = {}
+    errors: list[str] = []
+    for entry in entries:
+        try:
+            if _is_symlink_or_junction(entry) or not entry.is_dir():
+                continue
+            root_dir = entry.resolve()
+            if not root_dir.is_relative_to(resolved_pets_dir):
+                continue
+            manifest_path = entry / "pet.json"
+            if _is_symlink_or_junction(manifest_path) or not manifest_path.is_file():
+                continue
+            manifest = load_manifest(manifest_path)
+            if manifest.id in discovered:
+                errors.append(
+                    f"Duplicate pet id '{manifest.id}' in {manifest_path} "
+                    f"(already defined in {discovered[manifest.id].root_dir})"
+                )
+                continue
+            sprite_file = (root_dir / manifest.spritesheet_path).resolve()
+            discovered[manifest.id] = PetPack(
+                manifest=manifest,
+                root_dir=root_dir,
+                spritesheet_file=sprite_file,
+            )
+        except ManifestError as exc:
+            errors.append(str(exc))
+        except OSError as exc:
+            errors.append(f"{entry}: {exc}")
+
+    return dict(sorted(discovered.items(), key=lambda item: item[0].lower())), errors
+
+
 def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
     """Scan pets_dir/*/pet.json and return packs keyed and sorted by pet id."""
-    if not pets_dir.is_dir():
-        return {}
-
-    resolved_pets_dir = pets_dir.resolve()
-    discovered: dict[str, PetPack] = {}
-    for entry in sorted(pets_dir.iterdir(), key=lambda p: p.name.lower()):
-        if _is_symlink_or_junction(entry) or not entry.is_dir():
-            continue
-        root_dir = entry.resolve()
-        if not root_dir.is_relative_to(resolved_pets_dir):
-            continue
-        manifest_path = entry / "pet.json"
-        if _is_symlink_or_junction(manifest_path) or not manifest_path.is_file():
-            continue
-        manifest = load_manifest(manifest_path)
-        if manifest.id in discovered:
-            raise ManifestError(
-                f"Duplicate pet id '{manifest.id}' in {manifest_path} "
-                f"(already defined in {discovered[manifest.id].root_dir})"
-            )
-        sprite_file = (root_dir / manifest.spritesheet_path).resolve()
-        discovered[manifest.id] = PetPack(
-            manifest=manifest,
-            root_dir=root_dir,
-            spritesheet_file=sprite_file,
-        )
-
-    return dict(sorted(discovered.items(), key=lambda item: item[0].lower()))
+    packs, errors = discover_pets_with_errors(pets_dir)
+    if errors:
+        raise ManifestError(errors[0])
+    return packs
 
 
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
@@ -167,6 +196,7 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         )
         return errors
 
+    image_module: Any = None
     if check_dimensions:
         try:
             from PIL import Image
@@ -176,16 +206,16 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                 "(install with `deskpet[tools]`)"
             )
             return errors
+        image_module = Image
 
         try:
-            with (
-                _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
-                Image.open(sprite, formats=list(ALLOWED_PACK_FORMATS)) as img,
-            ):
-                size = img.size
-        except (OSError, Image.DecompressionBombError) as exc:
+            size, mode = _decode_pack_image(image_module, sprite)
+        except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
             errors.append(f"{pack.manifest.id}: unreadable spritesheet ({exc})")
             return errors
+
+        if mode != "RGBA":
+            errors.append(f"{pack.manifest.id}: spritesheet must be RGBA, got {mode}")
 
         if size != (ATLAS_WIDTH, ATLAS_HEIGHT):
             errors.append(
@@ -206,20 +236,19 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                     var_err or f"{pack.manifest.id}: invalid variant {state_key}/{var.id}"
                 )
                 continue
-            if check_dimensions:
+            if image_module is not None:
                 try:
-                    from PIL import Image
-
-                    with (
-                        _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
-                        Image.open(vfile, formats=list(ALLOWED_PACK_FORMATS)) as vimg,
-                    ):
-                        vsize = vimg.size
-                except (OSError, Image.DecompressionBombError) as exc:
+                    vsize, vmode = _decode_pack_image(image_module, vfile)
+                except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
                     errors.append(
                         f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
                     )
                     continue
+                if vmode != "RGBA":
+                    errors.append(
+                        f"{pack.manifest.id}: variant {state_key}/{var.id} "
+                        f"must be RGBA, got {vmode}"
+                    )
                 expected_size = (var.frames * CELL_WIDTH, CELL_HEIGHT)
                 if vsize != expected_size:
                     errors.append(

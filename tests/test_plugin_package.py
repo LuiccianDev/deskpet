@@ -441,3 +441,133 @@ def test_install_plugin_cleans_staging_dir_on_commit_failure(
     assert "simulated disk error" in err
     assert not (target / "hooks.json").exists()
     assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--without-sidecar"]])
+def test_install_plugin_refuses_foreign_plugin_dir_without_sidecars(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
+):
+    foreign = tmp_path / "foreign_plugin"
+    foreign.mkdir()
+    manifest_payload = json.dumps({"name": "other-plugin", "version": "1.0.0"})
+    (foreign / "plugin.json").write_text(manifest_payload, encoding="utf-8")
+
+    code = main(["install-plugin", "--target", str(foreign), *extra_args])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "plugin.json" in err.lower()
+    assert (foreign / "plugin.json").read_text(encoding="utf-8") == manifest_payload
+    assert not (foreign / "hooks.json").exists()
+    assert not (foreign / "sidecars").exists()
+    assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--without-sidecar"]])
+def test_install_plugin_refuses_unowned_non_empty_dir_without_sidecars(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
+):
+    unowned = tmp_path / "unowned_dir"
+    unowned.mkdir()
+    keep_file = unowned / "notes.txt"
+    keep_file.write_text("important user file", encoding="utf-8")
+
+    code = main(["install-plugin", "--target", str(unowned), *extra_args])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "plugin.json" in err.lower()
+    assert keep_file.read_text(encoding="utf-8") == "important user file"
+    assert not (unowned / "hooks.json").exists()
+    assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--without-sidecar"]])
+def test_install_plugin_refuses_regular_file_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
+):
+    target_file = tmp_path / "not_a_dir"
+    target_file.write_text("original content", encoding="utf-8")
+
+    code = main(["install-plugin", "--target", str(target_file), *extra_args])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "not a directory" in err.lower()
+    assert target_file.read_text(encoding="utf-8") == "original content"
+
+
+def test_install_plugin_handles_unreadable_target_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "unreadable_dir"
+    target.mkdir()
+    orig_iterdir = Path.iterdir
+
+    def _fail_iterdir(self: Path):
+        if self == target:
+            raise PermissionError("simulated permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _fail_iterdir)
+    code = main(["install-plugin", "--target", str(target)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "simulated permission denied" in err
+
+
+def test_install_plugin_handles_malformed_template_json_and_read_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    bad_hooks_src = _make_minimal_plugin_src(tmp_path / "bad_hooks_src")
+    (bad_hooks_src / "hooks.json").write_text("{not valid json", encoding="utf-8")
+    target1 = tmp_path / "target_bad_hooks"
+
+    code1 = main(["install-plugin", "--target", str(target1), "--plugin-src", str(bad_hooks_src)])
+    err1 = capsys.readouterr().err
+    assert code1 == 1
+    assert "hooks.json" in err1.lower()
+    assert not target1.exists()
+
+    bad_sidecar_src = _make_minimal_plugin_src(tmp_path / "bad_sidecar_src")
+    (bad_sidecar_src / "sidecars" / "deskpet" / "sidecar.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+    target2 = tmp_path / "target_bad_sidecar"
+
+    code2 = main(["install-plugin", "--target", str(target2), "--plugin-src", str(bad_sidecar_src)])
+    err2 = capsys.readouterr().err
+    assert code2 == 1
+    assert "error:" in err2.lower()
+    assert not target2.exists()
+
+    valid_src = _make_minimal_plugin_src(tmp_path / "valid_src")
+    target3 = tmp_path / "target_read_err"
+
+    def _boom_read(_path: Path, **_kwargs):
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr(cli, "read_regular_file_text", _boom_read)
+    code3 = main(["install-plugin", "--target", str(target3), "--plugin-src", str(valid_src)])
+    err3 = capsys.readouterr().err
+    assert code3 == 1
+    assert "simulated read failure" in err3
+    assert not target3.exists()
+
+
+def test_install_plugin_allows_idempotent_reinstall_and_mode_switch(tmp_path: Path):
+    target = tmp_path / "deskpet"
+
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert (target / "sidecars" / "deskpet" / "sidecar.json").is_file()
+
+    # Idempotent upgrade with sidecar
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert (target / "sidecars" / "deskpet" / "sidecar.json").is_file()
+
+    # Switch to --without-sidecar
+    assert main(["install-plugin", "--target", str(target), "--without-sidecar"]) == 0
+    assert not (target / "sidecars").exists()
+    assert (target / "plugin.json").is_file()
+    assert (target / "hooks.json").is_file()
+
+    # Switch back to with-sidecar
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert (target / "sidecars" / "deskpet" / "sidecar.json").is_file()

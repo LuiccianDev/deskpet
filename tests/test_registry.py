@@ -6,7 +6,12 @@ from PIL import Image
 
 from deskpet import registry
 from deskpet.models import ManifestError, PetManifest, PetPack
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.registry import (
+    default_pets_dir,
+    discover_pets,
+    discover_pets_with_errors,
+    validate_pack,
+)
 
 
 def _write_pack(root: Path, pet_id: str, size: tuple[int, int] = (1536, 2288)) -> Path:
@@ -218,6 +223,91 @@ def test_validate_pack_rejects_non_webp_variant_renamed_to_webp(tmp_path: Path):
     assert any("unreadable variant coding/v2" in err for err in errors)
 
 
+def _corrupt_webp_payload(path: Path) -> None:
+    raw = bytearray(path.read_bytes())
+    # Preserve the RIFF/WEBP header so lazy Image.open() reads size/mode,
+    # while corrupting the compressed pixel payload so img.load() fails.
+    assert len(raw) > 48
+    raw[40:] = b"\xff" * (len(raw) - 40)
+    path.write_bytes(bytes(raw))
+
+
+def test_validate_pack_rejects_opaque_rgb_atlas_and_continues_variant_checks(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "opaque")
+    Image.new("RGB", (1536, 2288), (255, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["opaque"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any(
+        "opaque" in err and "spritesheet" in err and "RGBA" in err and "RGB" in err
+        for err in errors
+    )
+    assert any("variant coding/v2" in err and "1152x208" in err for err in errors)
+
+
+def test_validate_pack_rejects_opaque_rgb_variant(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "amber")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGB", (1152, 208), (0, 255, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["amber"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any(
+        "amber" in err and "variant coding/v2" in err and "RGBA" in err and "RGB" in err
+        for err in errors
+    )
+
+
+def test_validate_pack_rejects_corrupt_payload_webp_atlas(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "corrupt-atlas")
+    sprite_path = pet_dir / "spritesheet.webp"
+    img = Image.effect_noise((1536, 2288), 100).convert("RGBA")
+    img.putalpha(128)
+    img.save(sprite_path, format="WEBP", lossless=True)
+    _corrupt_webp_payload(sprite_path)
+
+    with Image.open(sprite_path, formats=["WEBP"]) as lazy_img:
+        assert lazy_img.size == (1536, 2288)
+        assert lazy_img.mode == "RGBA"
+
+    pack = discover_pets(tmp_path)["corrupt-atlas"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable spritesheet" in err for err in errors)
+
+
+def test_validate_pack_rejects_corrupt_payload_webp_variant(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "corrupt-var")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    variant_path = vdir / "coding_v2.webp"
+    img = Image.effect_noise((1152, 208), 100).convert("RGBA")
+    img.putalpha(128)
+    img.save(variant_path, format="WEBP", lossless=True)
+    _corrupt_webp_payload(variant_path)
+
+    with Image.open(variant_path, formats=["WEBP"]) as lazy_img:
+        assert lazy_img.size == (1152, 208)
+        assert lazy_img.mode == "RGBA"
+
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["corrupt-var"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable variant coding/v2" in err for err in errors)
+
+
 def test_validate_pack_rejects_oversized_spritesheet_and_variant(tmp_path: Path, monkeypatch):
     pet_dir = _write_pack(tmp_path, "large")
     sprite_size = (pet_dir / "spritesheet.webp").stat().st_size
@@ -275,3 +365,70 @@ def test_validate_pack_catches_variant_decompression_bomb(tmp_path: Path, monkey
     Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
     errors = validate_pack(pack, check_dimensions=True)
     assert any("unreadable variant coding/v2" in err and "limit" in err.lower() for err in errors)
+
+
+def test_discover_pets_with_errors_isolates_corrupt_manifest(tmp_path: Path):
+    _write_pack(tmp_path, "amber")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{not json", encoding="utf-8")
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["amber"]
+    assert len(errors) == 1
+    assert "broken" in errors[0]
+
+    with pytest.raises(ManifestError, match="broken"):
+        discover_pets(tmp_path)
+
+
+def test_discover_pets_with_errors_keeps_first_sorted_pack_on_duplicate_id(tmp_path: Path):
+    _write_pack(tmp_path, "alpha")
+    dup = _write_pack(tmp_path, "beta")
+    data = json.loads((dup / "pet.json").read_text(encoding="utf-8"))
+    data["id"] = "alpha"
+    (dup / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["alpha"]
+    assert packs["alpha"].root_dir == (tmp_path / "alpha").resolve()
+    assert len(errors) == 1
+    assert "Duplicate pet id 'alpha'" in errors[0]
+
+
+def test_discover_pets_with_errors_guards_unreadable_pets_dir(tmp_path: Path, monkeypatch):
+    _write_pack(tmp_path, "amber")
+    orig_iterdir = Path.iterdir
+
+    def guarded_iterdir(self: Path):
+        if self == tmp_path:
+            raise PermissionError("Permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert packs == {}
+    assert len(errors) == 1
+    assert "Failed to scan pets directory" in errors[0]
+
+    with pytest.raises(ManifestError, match="Failed to scan pets directory"):
+        discover_pets(tmp_path)
+
+
+def test_discover_pets_with_errors_isolates_per_pack_oserror(tmp_path: Path, monkeypatch):
+    bad_dir = _write_pack(tmp_path, "amber")
+    _write_pack(tmp_path, "kitsune")
+    orig_resolve = Path.resolve
+
+    def guarded_resolve(self: Path, strict: bool = False):
+        if self == bad_dir:
+            raise PermissionError("Cannot resolve amber")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", guarded_resolve)
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["kitsune"]
+    assert len(errors) == 1
+    assert "amber" in errors[0]

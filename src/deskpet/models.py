@@ -191,7 +191,11 @@ def load_manifest(manifest_path: Path) -> PetManifest:
     spritesheet_path = _require_non_empty_str(raw, "spritesheetPath", manifest_path)
 
     version = raw.get("spriteVersionNumber")
-    if version != SUPPORTED_SPRITE_VERSION:
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != SUPPORTED_SPRITE_VERSION
+    ):
         raise ManifestError(
             f"{manifest_path}: unsupported spriteVersionNumber {version!r} "
             f"(expected {SUPPORTED_SPRITE_VERSION})"
@@ -234,12 +238,18 @@ def _parse_variants(
         if not isinstance(items, list):
             raise ManifestError(f"{manifest_path}: variants['{state_key}'] must be a list")
         entries: list[AnimationVariant] = []
+        seen_ids: set[str] = set()
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
                 raise ManifestError(
                     f"{manifest_path}: variants['{state_key}'][{idx}] must be an object"
                 )
             vid = _require_safe_id(item, "id", manifest_path)
+            if vid in seen_ids:
+                raise ManifestError(
+                    f"{manifest_path}: duplicate variant id '{vid}' in state '{state_key}'"
+                )
+            seen_ids.add(vid)
             vpath = _require_non_empty_str(item, "path", manifest_path)
             frames = item.get("frames")
             if (
