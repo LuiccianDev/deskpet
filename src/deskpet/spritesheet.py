@@ -208,8 +208,22 @@ def convert_sheet(
 ) -> list[Path]:
     """Slice an 8x11 spritesheet into a 1536x2288 RGBA atlas and 9 animated WebP files."""
     method = _validate_webp_method(webp_method)
+    if isinstance(tolerance, bool) or not isinstance(tolerance, int) or not (0 <= tolerance <= 255):
+        raise ValueError(f"tolerance must be an integer between 0 and 255, got {tolerance!r}")
+    if not input_path.exists():
+        raise ValueError(f"Input spritesheet not found: {input_path}")
+    if not input_path.is_file():
+        raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:
         img = source.convert("RGBA")
+
+    if img.width < GRID_COLS or img.height < GRID_ROWS:
+        raise ValueError(
+            f"Spritesheet {input_path} is too small ({img.width}x{img.height}); "
+            f"minimum supported size is {GRID_COLS}x{GRID_ROWS} pixels"
+        )
 
     bg_rgb = detect_bg_color(img, bg_mode)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -463,6 +477,10 @@ def _classify_strip(path: Path) -> tuple[PetState, str] | None:
 
 
 def _pick_uniform_frames(frames: list[Image.Image], target_count: int) -> list[Image.Image]:
+    if target_count <= 0 or not frames:
+        return []
+    if target_count == 1:
+        return [frames[0]]
     if len(frames) <= target_count:
         return frames
     return [frames[round(i * (len(frames) - 1) / (target_count - 1))] for i in range(target_count)]
@@ -480,6 +498,8 @@ def assemble_v2_pack(
 ) -> list[Path]:
     """Assemble a v2 pet pack (1536x2288 WebP + variants + pet.json) from Flow strips."""
     method = _validate_webp_method(webp_method)
+    if not ref_dir.is_dir():
+        raise ValueError(f"Reference strip directory not found or not a directory: {ref_dir}")
     grouped: dict[PetState, dict[str, Path]] = {}
     for file in sorted(ref_dir.iterdir()):
         if not file.is_file() or file.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -506,6 +526,11 @@ def assemble_v2_pack(
             extracted[(state, ver)] = picked
             if ver == "v1":
                 all_heights.extend(f.height for f in picked)
+
+    if not extracted:
+        raise ValueError(f"No valid animation strip frames found in {ref_dir}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
 
     base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
 

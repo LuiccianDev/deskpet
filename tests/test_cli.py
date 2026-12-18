@@ -321,3 +321,100 @@ def test_cli_convert_rejects_invalid_webp_method(tmp_path: Path, bad_value: str)
         main(["convert", str(src), "--webp-method", bad_value])
     assert exc.value.code != 0
 
+
+
+@pytest.mark.parametrize("tolerance", ["0", "255"])
+def test_cli_convert_succeeds_with_valid_sheet_and_boundary_tolerance(
+    tmp_path: Path, capsys, tolerance: str
+):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / f"out_{tolerance}"
+    code = main(
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(out_dir),
+            "--bg",
+            "white",
+            "--tolerance",
+            tolerance,
+            "--no-upscale",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert "Generated:" in captured.out
+    assert (out_dir / "spritesheet.webp").is_file()
+
+
+def test_cli_convert_missing_input_exits_1_with_concise_stderr(tmp_path: Path, capsys):
+    out_dir = tmp_path / "out"
+    code = main(["convert", str(tmp_path / "missing.png"), "-o", str(out_dir)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.startswith("Error: ")
+    assert "Traceback" not in captured.err
+    assert not out_dir.exists()
+
+
+def test_cli_convert_corrupt_and_tiny_inputs_exit_1_with_concise_stderr(tmp_path: Path, capsys):
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not an image")
+    out_corrupt = tmp_path / "out_corrupt"
+    code = main(["convert", str(corrupt), "-o", str(out_corrupt)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not out_corrupt.exists()
+
+    tiny = tmp_path / "tiny.png"
+    Image.new("RGB", (4, 4), (255, 255, 255)).save(tiny, format="PNG")
+    out_tiny = tmp_path / "out_tiny"
+    code = main(["convert", str(tiny), "-o", str(out_tiny)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "8x11" in err
+    assert "Traceback" not in err
+    assert not out_tiny.exists()
+
+
+def test_cli_convert_out_dir_file_collision_exits_1(tmp_path: Path, capsys):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_file = tmp_path / "file_collision"
+    out_file.write_text("existing", encoding="utf-8")
+    code = main(["convert", str(src), "-o", str(out_file)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+
+
+def test_cli_convert_decompression_bomb_exits_1(tmp_path: Path, monkeypatch, capsys):
+    from deskpet import spritesheet
+
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_PIXELS", 1000)
+
+    code = main(["convert", str(src), "-o", str(out_dir)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("bad_tolerance", ["-1", "256", "abc"])
+def test_cli_convert_rejects_invalid_tolerance_flag(tmp_path: Path, capsys, bad_tolerance: str):
+    src = tmp_path / "sheet.png"
+    with pytest.raises(SystemExit) as exc:
+        main(["convert", str(src), "--tolerance", bad_tolerance])
+    assert exc.value.code == 2
+    assert "tolerance" in capsys.readouterr().err.lower()
