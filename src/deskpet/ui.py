@@ -31,6 +31,7 @@ from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetStat
 from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
 
 DEFAULT_ROW_CACHE_SIZE = 2
+UI_STATE_LOCK_TIMEOUT_S = 0.05
 
 
 def _row_clip_rect(state: PetState) -> QRect:
@@ -69,7 +70,7 @@ class PetWindow(QWidget):
         self._controller = PetController(auto_life=auto_life)
         self._signals = _BridgeSignals(self)
         self._signals.event_received.connect(self._handle_bridge_event)
-        self._signals.character_requested.connect(self.select_pet)
+        self._signals.character_requested.connect(self._handle_bridge_character)
         self._signals.quit_requested.connect(self.close)
 
         self.setWindowFlags(
@@ -171,6 +172,9 @@ class PetWindow(QWidget):
             state, message, agent_busy=agent_busy, trigger=trigger
         )
         self._sync_after_transition()
+
+    def _handle_bridge_character(self, pet_id: str) -> None:
+        self.select_pet(pet_id, persist=False)
 
     def stop_bridge(self) -> None:
         if self._bridge is not None:
@@ -274,6 +278,7 @@ class PetWindow(QWidget):
                     default_state_file(),
                     pet_id=pet_id,
                     source="desktop",
+                    lock_timeout_s=UI_STATE_LOCK_TIMEOUT_S,
                 )
         self.update()
 

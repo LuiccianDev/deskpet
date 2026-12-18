@@ -40,6 +40,7 @@ from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
+SIDECAR_STATE_LOCK_TIMEOUT_S = 0.5
 
 
 class _AssetTooLargeError(ValueError):
@@ -332,7 +333,16 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(404, {"error": f"Unknown petId: {pet_id}"})
                 return
             try:
-                update_state_snapshot(self.ctx.state_file, pet_id=pet_id, source="sidecar")
+                update_state_snapshot(
+                    self.ctx.state_file,
+                    pet_id=pet_id,
+                    source="sidecar",
+                    lock_timeout_s=SIDECAR_STATE_LOCK_TIMEOUT_S,
+                )
+            except TimeoutError as exc:
+                print(f"deskpet sidecar: state lock busy: {exc}", file=sys.stderr)
+                self._send_json(503, {"error": "State is temporarily busy; please retry"})
+                return
             except OSError as exc:
                 print(f"deskpet sidecar: failed to persist state: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to persist state"})
@@ -363,7 +373,12 @@ class SidecarHandler(JsonHTTPHandler):
                     message=message,
                     agent_busy=False,
                     source="sidecar",
+                    lock_timeout_s=SIDECAR_STATE_LOCK_TIMEOUT_S,
                 )
+            except TimeoutError as exc:
+                print(f"deskpet sidecar: state lock busy: {exc}", file=sys.stderr)
+                self._send_json(503, {"error": "State is temporarily busy; please retry"})
+                return
             except OSError as exc:
                 print(f"deskpet sidecar: failed to persist state: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to persist state"})

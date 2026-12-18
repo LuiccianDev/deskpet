@@ -25,6 +25,14 @@ def _sidecar_token(srv) -> str:
     return srv.RequestHandlerClass.ctx.session_token
 
 
+def _hold_sidecar_lock_worker(lock_path_str: str, ready_event, release_event) -> None:
+    from deskpet.fs_safety import advisory_file_lock
+
+    with advisory_file_lock(Path(lock_path_str), timeout_s=2.0):
+        ready_event.set()
+        release_event.wait(timeout=5.0)
+
+
 def test_sidecar_status_config_and_mutations(tmp_path: Path):
     mod = _load_sidecar_module()
     state_file = tmp_path / "state.json"
@@ -1745,3 +1753,68 @@ def test_sidecar_recall_returns_502_when_bridge_reachable_but_shutdown_rejected(
         srv.server_close()
         thread.join(timeout=2)
         bridge.stop()
+
+
+def test_sidecar_post_returns_503_within_budget_under_held_state_lock(tmp_path: Path, capsys):
+    import multiprocessing
+    import time
+
+    from deskpet.hooks import STATE_LOCK_FILENAME
+
+    mod = _load_sidecar_module()
+    state_file = tmp_path / "secret_dir" / "state.json"
+    lock_path = state_file.parent / STATE_LOCK_FILENAME
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    release = ctx.Event()
+    holder = ctx.Process(target=_hold_sidecar_lock_worker, args=(str(lock_path), ready, release))
+    holder.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        for endpoint, payload in (
+            ("/api/character", {"petId": "kitsune"}),
+            ("/api/state", {"state": "coding", "message": "Working..."}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=auth_headers,
+                method="POST",
+            )
+            start = time.monotonic()
+            try:
+                urllib.request.urlopen(req, timeout=2)
+                raise AssertionError(f"expected 503 on {endpoint}")
+            except urllib.error.HTTPError as exc:
+                elapsed = time.monotonic() - start
+                assert exc.code == 503
+                assert elapsed < 0.6
+                body = exc.read().decode("utf-8")
+                assert "secret_dir" not in body
+                parsed = json.loads(body)
+                assert "busy" in parsed["error"].lower()
+                assert "retry" in parsed["error"].lower()
+
+        stderr = capsys.readouterr().err
+        assert "state lock busy" in stderr
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        assert holder.exitcode == 0
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

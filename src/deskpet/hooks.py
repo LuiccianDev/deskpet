@@ -8,16 +8,23 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from deskpet.fs_safety import advisory_file_lock, atomic_write_text, read_regular_file_text
+from deskpet.fs_safety import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    advisory_file_lock,
+    atomic_write_text,
+    read_regular_file_text,
+)
 from deskpet.models import PetState
 
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
+MAX_HOOK_LOCK_TIMEOUT_S = 0.05
 DEFAULT_PET_ID = "ryu-chan"
 LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_STATE_FILE_BYTES = 64 * 1024
@@ -281,10 +288,16 @@ def update_state_snapshot(
     pet_id: str | None = None,
     source: str,
     trigger: str | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> StateSnapshot:
     """Read-modify-write state.json under a cross-process lock, preserving unspecified fields."""
     lock_path = path.parent / STATE_LOCK_FILENAME
-    with advisory_file_lock(lock_path, dir_mode=0o700, file_mode=0o600):
+    with advisory_file_lock(
+        lock_path,
+        timeout_s=lock_timeout_s,
+        dir_mode=0o700,
+        file_mode=0o600,
+    ):
         prev = load_state_snapshot(path)
         raw_message = message if message is not None else (prev.message if prev else "")
         raw_trigger = trigger if trigger is not None else (prev.trigger if prev else "")
@@ -327,6 +340,10 @@ def dispatch_hook_stdin(
     if hook_event is None:
         return False
 
+    budget = max(0.0, timeout_s)
+    deadline = time.monotonic() + budget
+    lock_timeout_s = min(MAX_HOOK_LOCK_TIMEOUT_S, budget * 0.5)
+
     target_file = state_file or default_state_file()
     with contextlib.suppress(OSError):
         update_state_snapshot(
@@ -336,6 +353,7 @@ def dispatch_hook_stdin(
             agent_busy=hook_event.agent_busy,
             source=hook_event.source,
             trigger=hook_event.trigger,
+            lock_timeout_s=lock_timeout_s,
         )
 
     safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
@@ -357,9 +375,11 @@ def dispatch_hook_stdin(
         headers=headers,
         method="POST",
     )
-    try:
-        with LOOPBACK_OPENER.open(req, timeout=timeout_s):
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        try:
+            with LOOPBACK_OPENER.open(req, timeout=remaining):
+                pass
+        except (OSError, http.client.HTTPException, ValueError, OverflowError):
             pass
-    except (OSError, http.client.HTTPException, ValueError, OverflowError):
-        pass
     return True
