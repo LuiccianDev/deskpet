@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -44,7 +45,78 @@ SIDECAR_STATE_LOCK_TIMEOUT_S = 0.5
 LAUNCH_WINDOW_S = 15.0
 RECALL_WAIT_TIMEOUT_S = 2.0
 RECALL_POLL_INTERVAL_S = 0.05
+DEFAULT_BRIDGE_PROBE_TTL_S = 1.5
 _SPRITE_CACHE_CONTROL = "private, max-age=300"
+
+
+def _serialize_pets_catalog(packs: dict) -> list[dict]:
+    return [
+        {
+            "id": pid,
+            "displayName": pack.manifest.display_name,
+            "description": pack.manifest.description,
+            "author": pack.manifest.author or "",
+            "variants": {
+                s_key: [
+                    {
+                        "id": var.id,
+                        "frames": var.frames,
+                        "triggers": list(var.triggers),
+                    }
+                    for var in v_list
+                ]
+                for s_key, v_list in pack.manifest.variants.items()
+            },
+        }
+        for pid, pack in packs.items()
+    ]
+
+
+def _pets_dir_fingerprint(pets_dir: Path) -> tuple | None:
+    try:
+        dir_st = pets_dir.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return (dir_st.st_mode, dir_st.st_mtime_ns, dir_st.st_size)
+
+    entries: list[tuple] = []
+    try:
+        with os.scandir(pets_dir) as it:
+            for entry in it:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    manifest_path = Path(entry.path) / "pet.json"
+                    try:
+                        jst = manifest_path.lstat()
+                        manifest_fp: tuple | None = (
+                            jst.st_mode,
+                            jst.st_mtime_ns,
+                            jst.st_size,
+                        )
+                    except OSError:
+                        manifest_fp = None
+                    entries.append(
+                        (entry.name, est.st_mode, est.st_mtime_ns, est.st_size, manifest_fp)
+                    )
+                else:
+                    entries.append((entry.name, est.st_mode, est.st_mtime_ns, est.st_size, None))
+    except OSError:
+        return None
+
+    entries.sort(key=lambda item: item[0].lower())
+    return (dir_st.st_mode, dir_st.st_mtime_ns, dir_st.st_size, tuple(entries))
+
+
+@dataclass(frozen=True)
+class _PackCacheEntry:
+    fingerprint: tuple | None
+    packs: dict
+    catalog: list[dict]
+    error: str | None
 
 
 def _wait_for_bridge_stop(
@@ -144,6 +216,13 @@ class _SidecarContext:
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
     launch_deadline_mono: float | None = None
+    bridge_probe_ttl_s: float = DEFAULT_BRIDGE_PROBE_TTL_S
+    _pack_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    _pack_cache: _PackCacheEntry | None = None
+    _bridge_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    _bridge_cache_mono: float | None = None
+    _bridge_cache_value: dict | None = None
+    _bridge_cache_gen: int = 0
 
     def is_launching(self, now: float | None = None) -> bool:
         current = time.monotonic() if now is None else now
@@ -159,18 +238,74 @@ class _SidecarContext:
         with self.launch_lock:
             self.launch_deadline_mono = None
 
+    def _get_pack_cache(self) -> _PackCacheEntry:
+        fingerprint = _pets_dir_fingerprint(self.pets_dir)
+        with self._pack_cache_lock:
+            cached = self._pack_cache
+            if fingerprint is not None and cached is not None and cached.fingerprint == fingerprint:
+                return cached
+            packs, errors = discover_pets_with_errors(self.pets_dir)
+            for err in errors:
+                print(f"deskpet sidecar: failed to discover pets: {err}", file=sys.stderr)
+            valid_packs = {
+                pid: pack
+                for pid, pack in packs.items()
+                if not validate_pack(pack, check_dimensions=False)
+            }
+            post_fp = _pets_dir_fingerprint(self.pets_dir)
+            cached_fp = post_fp if post_fp is not None else fingerprint
+            if not valid_packs and errors:
+                entry = _PackCacheEntry(
+                    fingerprint=cached_fp,
+                    packs={},
+                    catalog=[],
+                    error="Failed to load pet packs",
+                )
+            else:
+                entry = _PackCacheEntry(
+                    fingerprint=cached_fp,
+                    packs=valid_packs,
+                    catalog=_serialize_pets_catalog(valid_packs),
+                    error=None,
+                )
+            self._pack_cache = entry
+            return entry
+
     def safe_discover_pets(self) -> tuple[dict, str | None]:
-        packs, errors = discover_pets_with_errors(self.pets_dir)
-        for err in errors:
-            print(f"deskpet sidecar: failed to discover pets: {err}", file=sys.stderr)
-        valid_packs = {
-            pid: pack
-            for pid, pack in packs.items()
-            if not validate_pack(pack, check_dimensions=False)
-        }
-        if not valid_packs and errors:
-            return {}, "Failed to load pet packs"
-        return valid_packs, None
+        entry = self._get_pack_cache()
+        return entry.packs, entry.error
+
+    def get_pet_catalog(self) -> tuple[dict, list[dict], str | None]:
+        entry = self._get_pack_cache()
+        return entry.packs, entry.catalog, entry.error
+
+    def probe_bridge_cached(self) -> dict | None:
+        bypass = self.is_launching()
+        now = time.monotonic()
+        with self._bridge_cache_lock:
+            if (
+                not bypass
+                and self._bridge_cache_mono is not None
+                and now - self._bridge_cache_mono < self.bridge_probe_ttl_s
+            ):
+                return (
+                    dict(self._bridge_cache_value) if self._bridge_cache_value is not None else None
+                )
+            gen = self._bridge_cache_gen
+
+        result = probe_bridge(self.bridge_port)
+        fetched_at = time.monotonic()
+        with self._bridge_cache_lock:
+            if self._bridge_cache_gen == gen:
+                self._bridge_cache_mono = fetched_at
+                self._bridge_cache_value = dict(result) if result is not None else None
+        return result
+
+    def invalidate_bridge_probe(self) -> None:
+        with self._bridge_cache_lock:
+            self._bridge_cache_gen += 1
+            self._bridge_cache_mono = None
+            self._bridge_cache_value = None
 
     def build_config_payload(self) -> dict:
         return {
@@ -237,9 +372,9 @@ class SidecarHandler(JsonHTTPHandler):
             return
 
         if path == "/api/status":
-            packs, error = self.ctx.safe_discover_pets()
+            _packs, catalog, error = self.ctx.get_pet_catalog()
             snap = load_state_snapshot(self.ctx.state_file)
-            health = probe_bridge(self.ctx.bridge_port)
+            health = self.ctx.probe_bridge_cached()
             desktop_running = health is not None
             if desktop_running:
                 self.ctx.clear_launching()
@@ -271,26 +406,7 @@ class SidecarHandler(JsonHTTPHandler):
                 "desktopLaunching": desktop_launching,
                 "snapshot": snap_dict,
                 "theme": load_ide_theme(self.ctx.theme_file).to_dict(),
-                "pets": [
-                    {
-                        "id": pid,
-                        "displayName": pack.manifest.display_name,
-                        "description": pack.manifest.description,
-                        "author": pack.manifest.author or "",
-                        "variants": {
-                            s_key: [
-                                {
-                                    "id": var.id,
-                                    "frames": var.frames,
-                                    "triggers": list(var.triggers),
-                                }
-                                for var in v_list
-                            ]
-                            for s_key, v_list in pack.manifest.variants.items()
-                        },
-                    }
-                    for pid, pack in packs.items()
-                ],
+                "pets": catalog,
             }
             if error:
                 payload["error"] = error
@@ -454,6 +570,7 @@ class SidecarHandler(JsonHTTPHandler):
                 {"petId": pet_id},
                 token_file=default_bridge_token_file(self.ctx.state_file),
             )
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "petId": pet_id})
             return
 
@@ -490,6 +607,7 @@ class SidecarHandler(JsonHTTPHandler):
                 {"state": state.value, "message": message, "agentBusy": False},
                 token_file=default_bridge_token_file(self.ctx.state_file),
             )
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "state": state.value})
             return
 
@@ -508,6 +626,7 @@ class SidecarHandler(JsonHTTPHandler):
                 token_file=default_bridge_token_file(self.ctx.state_file),
             )
             self.ctx.clear_launching()
+            self.ctx.invalidate_bridge_probe()
             if not recalled and probe_bridge(self.ctx.bridge_port) is not None:
                 self._send_json(
                     502,
@@ -531,6 +650,7 @@ class SidecarHandler(JsonHTTPHandler):
         data = self._read_json_object(bearer_token=self.ctx.session_token)
         if data is None:
             return
+        self.ctx.invalidate_bridge_probe()
         if probe_bridge(self.ctx.bridge_port) is not None:
             self.ctx.clear_launching()
             self._send_json(200, {"ok": True, "alreadyRunning": True})

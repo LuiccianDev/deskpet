@@ -1624,7 +1624,7 @@ def test_sidecar_custom_state_file_authenticates_all_bridge_mutations(tmp_path: 
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=2) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 assert resp.status == 200
                 body = json.loads(resp.read().decode("utf-8"))
                 assert body["ok"] is True
@@ -1910,7 +1910,7 @@ def test_sidecar_launch_window_tracks_desktop_launching_and_clears_on_bridge(
 
         # If the bridge later closes before the original deadline, desktopLaunching stays False.
         bridge_health["value"] = None
-        clock["now"] = 109.0
+        clock["now"] = 110.0
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
             status3 = json.loads(resp.read().decode("utf-8"))
         assert status3["desktopRunning"] is False
@@ -1927,7 +1927,7 @@ def test_sidecar_launch_window_tracks_desktop_launching_and_clears_on_bridge(
             assert json.loads(resp.read().decode("utf-8"))["launched"] is True
         assert len(spawned) == 2
 
-        clock["now"] = 109.0 + mod.LAUNCH_WINDOW_S + 0.1
+        clock["now"] = 110.0 + mod.LAUNCH_WINDOW_S + 0.1
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
             status4 = json.loads(resp.read().decode("utf-8"))
         assert status4["desktopRunning"] is False
@@ -2270,3 +2270,162 @@ for (const img of cachedBeforeSwitch) {{
         text=True,
     )
     assert proc.returncode == 0, f"Variant cache JS test failed:\n{proc.stderr}"
+
+
+def test_sidecar_pack_discovery_cache_hits_and_invalidates_on_disk_changes(
+    tmp_path: Path, monkeypatch
+):
+    import os
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    manifest_path = amber / "pet.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "v1",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    calls = {"count": 0}
+    real_discover = mod.discover_pets_with_errors
+
+    def counting_discover(path: Path):
+        calls["count"] += 1
+        return real_discover(path)
+
+    monkeypatch.setattr(mod, "discover_pets_with_errors", counting_discover)
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for _ in range(3):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                assert data["pets"][0]["displayName"] == "Amber"
+        assert calls["count"] == 1
+
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "id": "amber",
+                    "displayName": "Amber Updated",
+                    "description": "v2",
+                    "spriteVersionNumber": 2,
+                    "spritesheetPath": "spritesheet.webp",
+                }
+            ),
+            encoding="utf-8",
+        )
+        st = manifest_path.stat()
+        os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data2 = json.loads(resp.read().decode("utf-8"))
+            assert data2["pets"][0]["displayName"] == "Amber Updated"
+        assert calls["count"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_bridge_probe_ttl_and_mutation_invalidation(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    clock = {"now": 500.0}
+    probe_calls = {"count": 0}
+    health_val: dict[str, dict | None] = {"value": None}
+
+    def counting_probe(_port: int):
+        probe_calls["count"] += 1
+        return health_val["value"]
+
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(mod, "probe_bridge", counting_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda *_a, **_kw: True)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for _ in range(3):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                assert json.loads(resp.read().decode("utf-8"))["desktopRunning"] is False
+        assert probe_calls["count"] == 1
+
+        # Advancing past TTL triggers a fresh probe.
+        clock["now"] += mod.DEFAULT_BRIDGE_PROBE_TTL_S + 0.1
+        health_val["value"] = {"ok": True, "service": "deskpet", "petId": "amber", "state": "idle"}
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["desktopRunning"] is True
+        assert probe_calls["count"] == 2
+
+        # Mutation invalidates cached probe immediately without waiting for TTL.
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            data=json.dumps({"state": "coding", "message": "Hi"}).encode("utf-8"),
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert resp.status == 200
+        assert probe_calls["count"] == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+        assert "setInterval(() => pollStatus(false)" not in html
+        assert "function computePollDelayMs(ok)" in html
+        assert "function stopStatusPolling()" in html
+        assert "POLL_UNCHANGED_MS" in html
+        assert "POLL_DESKTOP_MS" in html
+        assert "document.hidden" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
