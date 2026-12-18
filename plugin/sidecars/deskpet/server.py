@@ -43,6 +43,7 @@ SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
 DEFAULT_BRIDGE_PROBE_TTL_S = 1.5
 _ASSET_CACHE_CONTROL = "private, no-cache"
+_monotonic = time.monotonic
 
 
 def _format_etag(st: os.stat_result) -> str:
@@ -233,7 +234,7 @@ class _SidecarContext:
         return entry.packs, entry.catalog, entry.error
 
     def probe_bridge_cached(self) -> dict | None:
-        now = time.monotonic()
+        now = _monotonic()
         with self._bridge_cache_lock:
             if (
                 self._bridge_cache_mono is not None
@@ -245,7 +246,7 @@ class _SidecarContext:
             gen = self._bridge_cache_gen
 
         result = probe_bridge(self.bridge_port)
-        fetched_at = time.monotonic()
+        fetched_at = _monotonic()
         with self._bridge_cache_lock:
             if self._bridge_cache_gen == gen:
                 self._bridge_cache_mono = fetched_at
@@ -571,7 +572,7 @@ class SidecarHandler(JsonHTTPHandler):
                 return
             if (
                 self.ctx.last_launch_mono is not None
-                and time.monotonic() - self.ctx.last_launch_mono < 3.0
+                and _monotonic() - self.ctx.last_launch_mono < 3.0
             ):
                 self._send_json(200, {"ok": True, "launching": True})
                 return
@@ -604,7 +605,7 @@ class SidecarHandler(JsonHTTPHandler):
             try:
                 # cmd uses resolved Python executable and validated --pet=/--pets-dir= args
                 subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
-                self.ctx.last_launch_mono = time.monotonic()
+                self.ctx.last_launch_mono = _monotonic()
             except OSError as exc:
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to launch deskpet"})

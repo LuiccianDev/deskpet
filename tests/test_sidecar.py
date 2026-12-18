@@ -1352,7 +1352,7 @@ def test_sidecar_bridge_probe_ttl_and_mutation_invalidation(tmp_path: Path, monk
         probe_calls += 1
         return bridge_state[0]
 
-    monkeypatch.setattr(mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(mod, "_monotonic", lambda: now[0])
     monkeypatch.setattr(mod, "probe_bridge", fake_probe)
     monkeypatch.setattr(mod, "post_bridge", lambda *_a, **_kw: True)
     monkeypatch.setattr(mod.subprocess, "Popen", lambda *_a, **_kw: object())
@@ -1458,6 +1458,7 @@ def test_sidecar_sprite_and_variant_etag_304_and_cache_control(tmp_path: Path, m
         return real_read(path, max_bytes=max_bytes)
 
     monkeypatch.setattr(mod, "_read_bounded_regular_file", counting_read)
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
 
     srv = mod.create_server(
         host="127.0.0.1",
@@ -1500,10 +1501,13 @@ def test_sidecar_sprite_and_variant_etag_304_and_cache_control(tmp_path: Path, m
                     urllib.request.urlopen(cond_req, timeout=2)
                     raise AssertionError(f"expected 304 for {url_path} with If-None-Match={inm}")
                 except urllib.error.HTTPError as exc:
-                    assert exc.code == 304
-                    assert exc.headers["ETag"] == etag
-                    assert exc.headers["Cache-Control"] == "private, no-cache"
-                    assert exc.read() == b""
+                    try:
+                        assert exc.code == 304
+                        assert exc.headers["ETag"] == etag
+                        assert exc.headers["Cache-Control"] == "private, no-cache"
+                        assert exc.read() == b""
+                    finally:
+                        exc.close()
             assert read_calls == reads_before + 1
 
             # Updating the file on disk invalidates the ETag and returns 200 with new bytes.
