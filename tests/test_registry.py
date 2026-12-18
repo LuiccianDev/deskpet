@@ -218,6 +218,91 @@ def test_validate_pack_rejects_non_webp_variant_renamed_to_webp(tmp_path: Path):
     assert any("unreadable variant coding/v2" in err for err in errors)
 
 
+def _corrupt_webp_payload(path: Path) -> None:
+    raw = bytearray(path.read_bytes())
+    # Preserve the RIFF/WEBP header so lazy Image.open() reads size/mode,
+    # while corrupting the compressed pixel payload so img.load() fails.
+    assert len(raw) > 48
+    raw[40:] = b"\xff" * (len(raw) - 40)
+    path.write_bytes(bytes(raw))
+
+
+def test_validate_pack_rejects_opaque_rgb_atlas_and_continues_variant_checks(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "opaque")
+    Image.new("RGB", (1536, 2288), (255, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["opaque"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any(
+        "opaque" in err and "spritesheet" in err and "RGBA" in err and "RGB" in err
+        for err in errors
+    )
+    assert any("variant coding/v2" in err and "1152x208" in err for err in errors)
+
+
+def test_validate_pack_rejects_opaque_rgb_variant(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "amber")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGB", (1152, 208), (0, 255, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["amber"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any(
+        "amber" in err and "variant coding/v2" in err and "RGBA" in err and "RGB" in err
+        for err in errors
+    )
+
+
+def test_validate_pack_rejects_corrupt_payload_webp_atlas(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "corrupt-atlas")
+    sprite_path = pet_dir / "spritesheet.webp"
+    img = Image.effect_noise((1536, 2288), 100).convert("RGBA")
+    img.putalpha(128)
+    img.save(sprite_path, format="WEBP", lossless=True)
+    _corrupt_webp_payload(sprite_path)
+
+    with Image.open(sprite_path, formats=["WEBP"]) as lazy_img:
+        assert lazy_img.size == (1536, 2288)
+        assert lazy_img.mode == "RGBA"
+
+    pack = discover_pets(tmp_path)["corrupt-atlas"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable spritesheet" in err for err in errors)
+
+
+def test_validate_pack_rejects_corrupt_payload_webp_variant(tmp_path: Path):
+    pet_dir = _write_pack(tmp_path, "corrupt-var")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    variant_path = vdir / "coding_v2.webp"
+    img = Image.effect_noise((1152, 208), 100).convert("RGBA")
+    img.putalpha(128)
+    img.save(variant_path, format="WEBP", lossless=True)
+    _corrupt_webp_payload(variant_path)
+
+    with Image.open(variant_path, formats=["WEBP"]) as lazy_img:
+        assert lazy_img.size == (1152, 208)
+        assert lazy_img.mode == "RGBA"
+
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    pack = discover_pets(tmp_path)["corrupt-var"]
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("unreadable variant coding/v2" in err for err in errors)
+
+
 def test_validate_pack_rejects_oversized_spritesheet_and_variant(tmp_path: Path, monkeypatch):
     pet_dir = _write_pack(tmp_path, "large")
     sprite_size = (pet_dir / "spritesheet.webp").stat().st_size

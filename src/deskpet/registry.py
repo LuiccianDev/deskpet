@@ -36,6 +36,16 @@ def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
         image_module.MAX_IMAGE_PIXELS = previous
 
 
+def _decode_pack_image(image_module: Any, path: Path) -> tuple[tuple[int, int], str]:
+    """Open, fully decode, and return (size, mode) for a WebP pack image."""
+    with (
+        _bounded_image_pixels(image_module, MAX_PACK_IMAGE_PIXELS),
+        image_module.open(path, formats=list(ALLOWED_PACK_FORMATS)) as img,
+    ):
+        img.load()
+        return img.size, img.mode
+
+
 def _has_symlink_component(root: Path, rel_path: Path) -> bool:
     current = root
     for part in rel_path.parts:
@@ -167,6 +177,7 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         )
         return errors
 
+    image_module: Any = None
     if check_dimensions:
         try:
             from PIL import Image
@@ -176,16 +187,16 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                 "(install with `deskpet[tools]`)"
             )
             return errors
+        image_module = Image
 
         try:
-            with (
-                _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
-                Image.open(sprite, formats=list(ALLOWED_PACK_FORMATS)) as img,
-            ):
-                size = img.size
-        except (OSError, Image.DecompressionBombError) as exc:
+            size, mode = _decode_pack_image(image_module, sprite)
+        except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
             errors.append(f"{pack.manifest.id}: unreadable spritesheet ({exc})")
             return errors
+
+        if mode != "RGBA":
+            errors.append(f"{pack.manifest.id}: spritesheet must be RGBA, got {mode}")
 
         if size != (ATLAS_WIDTH, ATLAS_HEIGHT):
             errors.append(
@@ -206,20 +217,19 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                     var_err or f"{pack.manifest.id}: invalid variant {state_key}/{var.id}"
                 )
                 continue
-            if check_dimensions:
+            if image_module is not None:
                 try:
-                    from PIL import Image
-
-                    with (
-                        _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
-                        Image.open(vfile, formats=list(ALLOWED_PACK_FORMATS)) as vimg,
-                    ):
-                        vsize = vimg.size
-                except (OSError, Image.DecompressionBombError) as exc:
+                    vsize, vmode = _decode_pack_image(image_module, vfile)
+                except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
                     errors.append(
                         f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
                     )
                     continue
+                if vmode != "RGBA":
+                    errors.append(
+                        f"{pack.manifest.id}: variant {state_key}/{var.id} "
+                        f"must be RGBA, got {vmode}"
+                    )
                 expected_size = (var.frames * CELL_WIDTH, CELL_HEIGHT)
                 if vsize != expected_size:
                     errors.append(
