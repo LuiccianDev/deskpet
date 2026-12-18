@@ -19,10 +19,12 @@
 
 ```text
 Antigravity Hook (stdin JSON)
-  -> plugin/scripts/run_hook.py -> deskpet.hooks.dispatch_hook_stdin()
+  -> python -S plugin/scripts/run_hook.py   (standalone, stdlib only; no deskpet import)
      |-- 1. Atomic write: ~/.deskpet/state.json  (read by optional Sidecar)
      '-- 2. Best-effort POST 127.0.0.1:47890/event (read by PetWindow if running)
 ```
+
+`deskpet hook` in `cli.py` uses the same payload mapping and `deskpet.hooks.dispatch_hook_stdin()` path; the standalone runner mirrors it without importing `deskpet` so Antigravity hook startup stays minimal.
 
 ## Key Design Boundaries
 

@@ -322,7 +322,6 @@ def test_cli_convert_rejects_invalid_webp_method(tmp_path: Path, bad_value: str)
     assert exc.value.code != 0
 
 
-
 @pytest.mark.parametrize("tolerance", ["0", "255"])
 def test_cli_convert_succeeds_with_valid_sheet_and_boundary_tolerance(
     tmp_path: Path, capsys, tolerance: str

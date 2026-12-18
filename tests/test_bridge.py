@@ -1398,6 +1398,31 @@ def test_rejections_send_connection_close_and_drain_bounded_body(tmp_path: Path)
         server.stop()
 
 
+def test_unknown_post_route_drains_body_and_closes_connection(tmp_path: Path):
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        body = b'{"state":"coding"}'
+        req_404 = (
+            f"POST /unknown HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + body
+        status, headers, response_body = _raw_http_request(server.port, req_404)
+        assert status == 404
+        assert headers.get("connection") == "close"
+        assert json.loads(response_body.decode("utf-8")) == {"error": "Not found"}
+    finally:
+        server.stop()
+
+
 def test_is_deskpet_bridge_health_distinguishes_deskpet_from_other_services():
     from deskpet.bridge import is_deskpet_bridge_health
 

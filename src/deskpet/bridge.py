@@ -678,7 +678,7 @@ def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTT
 
             if not self._verify_loopback_request():
                 return
-            self._send_json(404, {"error": "Not found"})
+            self._reject_json(404, {"error": "Not found"})
 
     return BridgeHandler
 

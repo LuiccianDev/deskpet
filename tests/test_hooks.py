@@ -790,5 +790,3 @@ def test_large_post_tool_use_error_payload_over_64kib_updates_state(tmp_path: Pa
     assert snap.message == "ERR!"
     assert snap.agent_busy is True
     assert snap.trigger == "PostToolUse:error"
-
-
