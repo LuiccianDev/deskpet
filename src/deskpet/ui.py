@@ -158,6 +158,7 @@ class PetWindow(QWidget):
     def _bridge_status(self) -> dict:
         return {
             "ok": True,
+            "service": "deskpet",
             "petId": self._pet_id,
             "state": self._controller.state.value,
             "agentBusy": self._controller.agent_busy,

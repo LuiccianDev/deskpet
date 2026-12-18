@@ -74,6 +74,10 @@ def _launch_executable() -> str:
 
 def _resolve_sidecar_port(explicit_port: int | None) -> int:
     if explicit_port is not None:
+        if isinstance(explicit_port, bool) or not isinstance(explicit_port, int):
+            raise ValueError(f"Invalid sidecar port: {explicit_port!r}")
+        if not (0 <= explicit_port <= 65535):
+            raise ValueError(f"Sidecar port out of range (0..65535): {explicit_port}")
         return explicit_port
     for env_name in ("ANTIGRAVITY_SIDECAR_WEB_PORT", "PORT"):
         raw = os.environ.get(env_name, "").strip()
@@ -456,7 +460,15 @@ def create_server(
     resolved_state = state_file or default_state_file()
     resolved_bridge = bridge_port if bridge_port is not None else resolve_bridge_port(None)
     resolved_pets_dir = pets_dir or default_pets_dir()
-    index_html = (SIDECAR_DIR / "index.html").read_bytes()
+    index_path = SIDECAR_DIR / "index.html"
+    try:
+        index_html = index_path.read_bytes()
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        msg = f"Failed to read sidecar asset {index_path}: {detail}"
+        if exc.errno is not None:
+            raise OSError(exc.errno, msg) from exc
+        raise OSError(msg) from exc
 
     ctx = _SidecarContext(
         state_file=resolved_state,
@@ -466,7 +478,14 @@ def create_server(
         theme_file=theme_file,
     )
     handler_cls = type("BoundSidecarHandler", (SidecarHandler,), {"ctx": ctx})
-    return LoopbackHTTPServer((host, resolved_port), handler_cls)
+    try:
+        return LoopbackHTTPServer((host, resolved_port), handler_cls)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        msg = f"Failed to bind sidecar server on {host}:{resolved_port}: {detail}"
+        if exc.errno is not None:
+            raise OSError(exc.errno, msg) from exc
+        raise OSError(msg) from exc
 
 
 def start_in_thread(server: LoopbackHTTPServer) -> threading.Thread:
@@ -476,7 +495,11 @@ def start_in_thread(server: LoopbackHTTPServer) -> threading.Thread:
 
 
 def main() -> None:
-    server = create_server()
+    try:
+        server = create_server()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"deskpet sidecar: failed to start: {exc}", file=sys.stderr)
+        sys.exit(1)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

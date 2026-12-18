@@ -83,7 +83,9 @@ def test_bridge_event_character_and_health_endpoints(tmp_path: Path):
 
         with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/health", timeout=2) as hresp:
             assert hresp.status == 200
-            assert json.loads(hresp.read().decode("utf-8"))["petId"] == "ryu-chan"
+            health = json.loads(hresp.read().decode("utf-8"))
+            assert health["petId"] == "ryu-chan"
+            assert health["service"] == "deskpet"
             assert hresp.headers["X-Content-Type-Options"] == "nosniff"
             assert hresp.headers["Referrer-Policy"] == "no-referrer"
             assert hresp.headers["X-Frame-Options"] == "DENY"
@@ -328,7 +330,7 @@ def test_stalled_content_length_request_times_out_cleanly(monkeypatch, tmp_path:
         assert time.monotonic() - t1 < 1.5
 
         # Accept loop remains healthy after timed-out requests
-        assert probe_bridge(server.port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(server.port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
     finally:
         server.stop()
 
@@ -348,7 +350,7 @@ def test_loopback_server_enforces_worker_limit_and_releases_slots():
                     if active_count == 2:
                         both_active.set()
                 release_workers.wait(timeout=3.0)
-            self._send_json(200, {"ok": True})
+            self._send_json(200, {"ok": True, "service": "deskpet"})
 
     server = LoopbackHTTPServer(("127.0.0.1", 0), BlockingHandler, max_workers=2)
     port = server.server_address[1]
@@ -376,7 +378,7 @@ def test_loopback_server_enforces_worker_limit_and_releases_slots():
         assert results == [200, 200]
 
         # Worker slots are released and subsequent requests succeed
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
     finally:
         release_workers.set()
         server.shutdown()
@@ -405,35 +407,63 @@ def test_loopback_server_releases_slot_when_thread_start_fails(monkeypatch):
         server.server_close()
 
 
-def test_probe_bridge_rejects_oversized_and_non_dict_health_payloads():
-    mode = {"value": "oversized"}
+def test_probe_bridge_rejects_oversized_non_dict_and_foreign_health_payloads():
+    payload_bytes = {"body": b""}
 
     class CustomHealthHandler(JsonHTTPHandler):
         def do_GET(self) -> None:
-            if mode["value"] == "oversized":
-                body = json.dumps({"pad": "a" * (MAX_HEALTH_RESPONSE_BYTES + 1024)}).encode("utf-8")
-            elif mode["value"] == "list":
-                body = b'["not", "a", "dict"]'
-            else:
-                body = b'{"ok": true}'
-            self._send_bytes(200, "application/json", body)
+            self._send_bytes(200, "application/json", payload_bytes["body"])
 
     server = LoopbackHTTPServer(("127.0.0.1", 0), CustomHealthHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        assert probe_bridge(port, timeout_s=1.0) is None
+        rejected_payloads = (
+            json.dumps({"pad": "a" * (MAX_HEALTH_RESPONSE_BYTES + 1024)}).encode("utf-8"),
+            b'["not", "a", "dict"]',
+            b"{}",
+            b'{"status": "healthy"}',
+            b'{"ok": true}',
+            b'{"ok": false, "service": "deskpet"}',
+            b'{"ok": 1, "service": "deskpet"}',
+            b'{"ok": true, "service": "other"}',
+        )
+        for body in rejected_payloads:
+            payload_bytes["body"] = body
+            assert probe_bridge(port, timeout_s=1.0) is None
 
-        mode["value"] = "list"
-        assert probe_bridge(port, timeout_s=1.0) is None
+        payload_bytes["body"] = b'{"ok": true, "service": "deskpet"}'
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
 
-        mode["value"] = "ok"
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(0, timeout_s=0.1) is None
+        assert probe_bridge(65536, timeout_s=0.1) is None
+        assert probe_bridge(True, timeout_s=0.1) is None
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_bridge_health_sets_default_service_without_mutating_callback_dict(tmp_path: Path):
+    source_status = {"ok": True, "petId": "amber", "state": "idle"}
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: source_status,
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert probe_bridge(server.port, timeout_s=1.0) == {
+            "ok": True,
+            "petId": "amber",
+            "state": "idle",
+            "service": "deskpet",
+        }
+        assert "service" not in source_status
+    finally:
+        server.stop()
 
 
 def test_bridge_clients_bypass_environment_proxies(monkeypatch, tmp_path: Path):
@@ -473,7 +503,11 @@ def test_bridge_clients_bypass_environment_proxies(monkeypatch, tmp_path: Path):
         for var in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
             monkeypatch.setenv(var, proxy_url)
 
-        assert probe_bridge(server.port, timeout_s=1.0) == {"ok": True, "state": "idle"}
+        assert probe_bridge(server.port, timeout_s=1.0) == {
+            "ok": True,
+            "state": "idle",
+            "service": "deskpet",
+        }
         assert post_bridge(
             server.port,
             "/event",
@@ -1090,7 +1124,7 @@ def test_keep_alive_reuses_connection_and_worker_thread_with_tcp_nodelay():
             seen_server_nodelay.append(
                 self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
             )
-            self._send_json(200, {"ok": True})
+            self._send_json(200, {"ok": True, "service": "deskpet"})
 
         def do_POST(self) -> None:
             data = self._read_json_object()
@@ -1111,7 +1145,7 @@ def test_keep_alive_reuses_connection_and_worker_thread_with_tcp_nodelay():
         from deskpet.bridge import _PORT_CLIENTS
 
         for _ in range(10):
-            assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+            assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
             assert post_bridge(port, "/event", {"state": "coding"}, timeout_s=1.0, token="")
 
         assert len(seen_clients) == 20
@@ -1153,14 +1187,22 @@ def test_persistent_client_reconnects_after_server_restart_and_idle_close(
     assert server1.start() is True
     port = server1.port
     try:
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        assert probe_bridge(port, timeout_s=1.0) == {
+            "ok": True,
+            "service": "deskpet",
+            "generation": 1,
+        }
         first_conn = _PORT_CLIENTS[port].conn
         assert first_conn is not None
 
         # Wait for server idle timeout to close the keep-alive socket
         time.sleep(0.2)
 
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        assert probe_bridge(port, timeout_s=1.0) == {
+            "ok": True,
+            "service": "deskpet",
+            "generation": 1,
+        }
         assert post_bridge(
             port,
             "/event",
@@ -1199,7 +1241,11 @@ def test_persistent_client_reconnects_after_server_restart_and_idle_close(
     restart_t1 = threading.Thread(target=restart_s1.serve_forever, daemon=True)
     restart_t1.start()
     try:
-        assert probe_bridge(restart_port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        assert probe_bridge(restart_port, timeout_s=1.0) == {
+            "ok": True,
+            "service": "deskpet",
+            "generation": 1,
+        }
         assert post_bridge(
             restart_port,
             "/event",
@@ -1220,7 +1266,11 @@ def test_persistent_client_reconnects_after_server_restart_and_idle_close(
     restart_t2 = threading.Thread(target=restart_s2.serve_forever, daemon=True)
     restart_t2.start()
     try:
-        assert probe_bridge(restart_port, timeout_s=1.0) == {"ok": True, "generation": 2}
+        assert probe_bridge(restart_port, timeout_s=1.0) == {
+            "ok": True,
+            "service": "deskpet",
+            "generation": 2,
+        }
         assert _PORT_CLIENTS[restart_port].conn is not stale_conn
         assert post_bridge(
             restart_port,
@@ -1248,7 +1298,7 @@ def test_persistent_client_evicts_connection_on_shutdown_and_connection_close():
             seen_clients.append(self.client_address)
             if close_next["value"]:
                 self.close_connection = True
-            self._send_json(200, {"ok": True})
+            self._send_json(200, {"ok": True, "service": "deskpet"})
 
         def do_POST(self) -> None:
             data = self._read_json_object()
@@ -1265,17 +1315,17 @@ def test_persistent_client_evicts_connection_on_shutdown_and_connection_close():
     thread.start()
     try:
         # Normal keep-alive caches connection
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
         assert _PORT_CLIENTS[port].conn is not None
 
         # Server returning Connection: close evicts cached connection
         close_next["value"] = True
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
         assert _PORT_CLIENTS[port].conn is None
 
         # Next request opens a fresh connection and caches it
         close_next["value"] = False
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
         assert _PORT_CLIENTS[port].conn is not None
         assert seen_clients[2] != seen_clients[0]
 
@@ -1284,7 +1334,7 @@ def test_persistent_client_evicts_connection_on_shutdown_and_connection_close():
         assert _PORT_CLIENTS[port].conn is None
 
         # Subsequent request opens a new connection
-        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "service": "deskpet"}
         assert seen_clients[4] != seen_clients[2]
     finally:
         server.shutdown()
