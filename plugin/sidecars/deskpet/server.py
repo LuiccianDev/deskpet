@@ -644,7 +644,7 @@ class SidecarHandler(JsonHTTPHandler):
 
         if not self._verify_loopback_request():
             return
-        self._send_json(404, {"error": "Not found"})
+        self._reject_json(404, {"error": "Not found"})
 
     def _handle_launch(self) -> None:
         data = self._read_json_object(bearer_token=self.ctx.session_token)

@@ -114,12 +114,38 @@ def _install_qt_stubs(monkeypatch):
         def close(self) -> None:
             pass
 
+    class _FakeQImage:
+        def isNull(self) -> bool:
+            return False
+
+    class _FakeQImageReader:
+        def __init__(self, _path: str) -> None:
+            self._path = _path
+
+        def setClipRect(self, _rect: object) -> None:
+            pass
+
+        def read(self) -> _FakeQImage:
+            return _FakeQImage()
+
+        def errorString(self) -> str:
+            return ""
+
     class _FakeQPixmap:
         def __init__(self, *_args) -> None:
             pass
 
+        @classmethod
+        def fromImage(cls, _img: object) -> "_FakeQPixmap":
+            return cls()
+
         def isNull(self) -> bool:
             return False
+
+    class _FakeQPixmapCache:
+        @staticmethod
+        def clear() -> None:
+            pass
 
     class _FakeQApplication:
         instances: list["_FakeQApplication"] = []
@@ -156,7 +182,7 @@ def _install_qt_stubs(monkeypatch):
     qtcore = types.ModuleType("PySide6.QtCore")
     qtcore.QObject = _FakeQObject
     qtcore.QPoint = object
-    qtcore.QRect = object
+    qtcore.QRect = lambda *_args, **_kwargs: object()
     qtcore.Qt = _FakeQt
     qtcore.QTimer = _FakeQTimer
     qtcore.Signal = _FakeSignal
@@ -165,8 +191,10 @@ def _install_qt_stubs(monkeypatch):
     qtgui.QAction = object
     qtgui.QActionGroup = object
     qtgui.QColor = object
+    qtgui.QImageReader = _FakeQImageReader
     qtgui.QPainter = object
     qtgui.QPixmap = _FakeQPixmap
+    qtgui.QPixmapCache = _FakeQPixmapCache
 
     qtwidgets = types.ModuleType("PySide6.QtWidgets")
     qtwidgets.QApplication = _FakeQApplication

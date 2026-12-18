@@ -83,7 +83,8 @@ def test_pet_window_character_requested_updates_sprite_without_persisting(
         window._signals.character_requested.emit("kitsune")
         qapp.processEvents()
         assert window._pet_id == "kitsune"
-        assert not window._sheet.isNull()
+        row_pix = window._get_row_pixmap(window._controller.state)
+        assert row_pix is not None and not row_pix.isNull()
         assert persist_calls == []
     finally:
         window.close()
@@ -118,7 +119,8 @@ def test_pet_window_select_pet_under_held_lock_returns_within_100ms(
         elapsed = time.monotonic() - start
         assert elapsed < 0.1
         assert window._pet_id == "kitsune"
-        assert not window._sheet.isNull()
+        row_pix = window._get_row_pixmap(window._controller.state)
+        assert row_pix is not None and not row_pix.isNull()
     finally:
         window.close()
         release.set()

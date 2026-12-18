@@ -527,7 +527,38 @@ def test_assemble_v2_pack_forwards_webp_method_and_preserves_order(
     ref_dir = tmp_path / "ref"
     ref_dir.mkdir()
     out_dir = tmp_path / f"out_{webp_method}"
+    strip = Image.new("RGB", (200, 100), (0, 255, 0))
+    for y in range(20, 85):
+        for x in range(30, 90):
+            strip.putpixel((x, y), (220, 120, 90))
+    strip.save(ref_dir / "01_idle_abcdef.png", format="PNG")
+    strip.save(ref_dir / "07_coding_v2_abcdef.png", format="PNG")
 
+    recorded_methods: list[tuple[Path, int | None]] = []
+    orig_save = Image.Image.save
+
+    def spy_save(self, fp, format=None, **params):
+        recorded_methods.append((Path(fp), params.get("method")))
+        return orig_save(self, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", spy_save)
+
+    written = assemble_v2_pack(
+        ref_dir,
+        out_dir,
+        pet_id="test",
+        display_name="Test",
+        description="Test pet",
+        webp_method=webp_method,
+    )
+
+    assert written == [
+        out_dir / "variants" / "coding_v2.webp",
+        out_dir / "spritesheet.webp",
+        out_dir / "pet.json",
+    ]
+    assert len(recorded_methods) == 2
+    assert all(method == webp_method for _, method in recorded_methods)
 
 
 def test_convert_sheet_rejects_missing_and_directory_input(tmp_path: Path):
@@ -645,34 +676,19 @@ def test_assemble_v2_pack_rejects_missing_ref_dir_empty_extraction_and_out_colli
     for y in range(20, 85):
         for x in range(30, 90):
             strip.putpixel((x, y), (220, 120, 90))
-    strip.save(ref_dir / "01_idle_abcdef.png", format="PNG")
-    strip.save(ref_dir / "07_coding_v2_abcdef.png", format="PNG")
+    strip.save(valid_ref / "01_idle_abcdef.png", format="PNG")
 
-    recorded_methods: list[tuple[Path, int | None]] = []
-    orig_save = Image.Image.save
-
-    def spy_save(self, fp, format=None, **params):
-        recorded_methods.append((Path(fp), params.get("method")))
-        return orig_save(self, fp, format=format, **params)
-
-    monkeypatch.setattr(Image.Image, "save", spy_save)
-
-    written = assemble_v2_pack(
-        ref_dir,
-        out_dir,
-        pet_id="test",
-        display_name="Test",
-        description="Test pet",
-        webp_method=webp_method,
-    )
-
-    assert written == [
-        out_dir / "variants" / "coding_v2.webp",
-        out_dir / "spritesheet.webp",
-        out_dir / "pet.json",
-    ]
-    assert len(recorded_methods) == 2
-    assert all(method == webp_method for _, method in recorded_methods)
+    out_file = tmp_path / "existing_out_file"
+    out_file.write_text("occupied", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        assemble_v2_pack(
+            valid_ref,
+            out_file,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert out_file.read_text(encoding="utf-8") == "occupied"
 
 
 def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
@@ -691,19 +707,3 @@ def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
 
     with pytest.raises(OSError, match="disk full"):
         convert_sheet(src, out, bg_mode="white", no_upscale=True)
-
-
-
-    strip.save(valid_ref / "01_idle_abcdef.png", format="PNG")
-
-    out_file = tmp_path / "existing_out_file"
-    out_file.write_text("occupied", encoding="utf-8")
-    with pytest.raises(ValueError, match="not a directory"):
-        assemble_v2_pack(
-            valid_ref,
-            out_file,
-            pet_id="test",
-            display_name="Test",
-            description="Test pet",
-        )
-    assert out_file.read_text(encoding="utf-8") == "occupied"

@@ -28,7 +28,6 @@ from deskpet.hooks import (
     read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
-
 from deskpet.uninstall import (
     _clear_readonly,
     _unlink_nested_symlinks,
