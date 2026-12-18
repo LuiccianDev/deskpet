@@ -184,3 +184,118 @@ def test_assemble_v2_pack_rejects_unsupported_oversized_and_bomb(tmp_path: Path,
             display_name="Test",
             description="Test pet",
         )
+
+
+@pytest.mark.parametrize("webp_method", [0, 4])
+def test_convert_sheet_webp_method_and_deterministic_order(
+    tmp_path: Path, monkeypatch, webp_method: int
+):
+    from deskpet.models import ANIMATIONS
+    from deskpet.spritesheet import ANIMATION_FILENAMES
+
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
+    out = tmp_path / f"out_{webp_method}"
+
+    recorded_methods: list[tuple[Path, int | None]] = []
+    orig_save = Image.Image.save
+
+    def spy_save(self, fp, format=None, **params):
+        recorded_methods.append((Path(fp), params.get("method")))
+        return orig_save(self, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", spy_save)
+
+    outputs = convert_sheet(src, out, bg_mode="white", no_upscale=True, webp_method=webp_method)
+
+    expected = [out / "spritesheet.webp"] + [
+        out / f"{ANIMATION_FILENAMES[state]}.webp" for state in ANIMATIONS
+    ]
+    assert outputs == expected
+    assert len(recorded_methods) == 10
+    assert all(method == webp_method for _, method in recorded_methods)
+    for path in outputs:
+        assert path.is_file()
+
+
+@pytest.mark.parametrize("bad_method", [-1, 7, True])
+def test_convert_sheet_rejects_invalid_webp_method(tmp_path: Path, bad_method):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
+    with pytest.raises(ValueError, match="Unsupported webp_method"):
+        convert_sheet(src, tmp_path / "out", webp_method=bad_method)
+
+
+@pytest.mark.parametrize("bad_method", [-1, 7, True])
+def test_assemble_v2_pack_rejects_invalid_webp_method(tmp_path: Path, bad_method):
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    with pytest.raises(ValueError, match="Unsupported webp_method"):
+        assemble_v2_pack(
+            ref_dir,
+            tmp_path / "out",
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+            webp_method=bad_method,
+        )
+
+
+@pytest.mark.parametrize("webp_method", [0, 4])
+def test_assemble_v2_pack_forwards_webp_method_and_preserves_order(
+    tmp_path: Path, monkeypatch, webp_method: int
+):
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    out_dir = tmp_path / f"out_{webp_method}"
+
+    strip = Image.new("RGB", (200, 100), (0, 255, 0))
+    for y in range(20, 85):
+        for x in range(30, 90):
+            strip.putpixel((x, y), (220, 120, 90))
+    strip.save(ref_dir / "01_idle_abcdef.png", format="PNG")
+    strip.save(ref_dir / "07_coding_v2_abcdef.png", format="PNG")
+
+    recorded_methods: list[tuple[Path, int | None]] = []
+    orig_save = Image.Image.save
+
+    def spy_save(self, fp, format=None, **params):
+        recorded_methods.append((Path(fp), params.get("method")))
+        return orig_save(self, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", spy_save)
+
+    written = assemble_v2_pack(
+        ref_dir,
+        out_dir,
+        pet_id="test",
+        display_name="Test",
+        description="Test pet",
+        webp_method=webp_method,
+    )
+
+    assert written == [
+        out_dir / "variants" / "coding_v2.webp",
+        out_dir / "spritesheet.webp",
+        out_dir / "pet.json",
+    ]
+    assert len(recorded_methods) == 2
+    assert all(method == webp_method for _, method in recorded_methods)
+
+
+def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
+    out = tmp_path / "out"
+
+    orig_save = Image.Image.save
+
+    def failing_save(self, fp, format=None, **params):
+        if Path(fp).name == "idle.webp":
+            raise OSError("disk full")
+        return orig_save(self, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", failing_save)
+
+    with pytest.raises(OSError, match="disk full"):
+        convert_sheet(src, out, bg_mode="white", no_upscale=True)

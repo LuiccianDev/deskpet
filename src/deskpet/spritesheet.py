@@ -6,7 +6,9 @@ import contextlib
 import json
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -123,6 +125,52 @@ def detect_bg_color(img: Image.Image, mode: str) -> np.ndarray | None:
     raise ValueError(f"Unsupported bg_mode: {mode!r}")
 
 
+def _validate_webp_method(webp_method: int) -> int:
+    """Validate Pillow WebP compression method (integer 0..6)."""
+    if (
+        isinstance(webp_method, bool)
+        or not isinstance(webp_method, int)
+        or not 0 <= webp_method <= 6
+    ):
+        raise ValueError(f"Unsupported webp_method: {webp_method!r} (expected integer 0..6)")
+    return webp_method
+
+
+def _save_webp_image(img: Image.Image, path: Path, *, method: int) -> Path:
+    img.save(path, format="WEBP", lossless=True, method=method)
+    return path
+
+
+def _save_animated_webp(
+    frames: list[Image.Image],
+    path: Path,
+    *,
+    duration: list[int],
+    method: int,
+) -> Path:
+    frames[0].save(
+        path,
+        format="WEBP",
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration,
+        loop=0,
+        disposal=2,
+        lossless=True,
+        method=method,
+    )
+    return path
+
+
+def _run_save_jobs(jobs: list[Callable[[], Path]]) -> list[Path]:
+    """Execute WebP save jobs concurrently and return paths in submission order."""
+    if not jobs:
+        return []
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as executor:
+        futures = [executor.submit(job) for job in jobs]
+        return [future.result() for future in futures]
+
+
 def convert_sheet(
     input_path: Path,
     out_dir: Path,
@@ -130,8 +178,10 @@ def convert_sheet(
     bg_mode: str = "auto",
     tolerance: int = 28,
     no_upscale: bool = False,
+    webp_method: int = 0,
 ) -> list[Path]:
     """Slice an 8x11 spritesheet into a 1536x2288 RGBA atlas and 9 animated WebP files."""
+    method = _validate_webp_method(webp_method)
     with _open_source_image(input_path) as source:
         img = source.convert("RGBA")
 
@@ -165,10 +215,10 @@ def convert_sheet(
                 resized = ImageEnhance.Sharpness(resized).enhance(1.25)
             atlas.paste(resized, (col * CELL_WIDTH, row * CELL_HEIGHT))
 
-    written: list[Path] = []
     atlas_path = out_dir / "spritesheet.webp"
-    atlas.save(atlas_path, format="WEBP", lossless=True)
-    written.append(atlas_path)
+    save_jobs: list[Callable[[], Path]] = [
+        partial(_save_webp_image, atlas, atlas_path, method=method)
+    ]
 
     for state, spec in ANIMATIONS.items():
         if no_upscale:
@@ -186,19 +236,17 @@ def convert_sheet(
                 for col in range(len(spec.frame_times_ms))
             ]
         anim_path = out_dir / f"{ANIMATION_FILENAMES[state]}.webp"
-        frames[0].save(
-            anim_path,
-            format="WEBP",
-            save_all=True,
-            append_images=frames[1:],
-            duration=list(spec.frame_times_ms),
-            loop=0,
-            disposal=2,
-            lossless=True,
+        save_jobs.append(
+            partial(
+                _save_animated_webp,
+                frames,
+                anim_path,
+                duration=list(spec.frame_times_ms),
+                method=method,
+            )
         )
-        written.append(anim_path)
 
-    return written
+    return _run_save_jobs(save_jobs)
 
 
 def despill_green(rgba: np.ndarray) -> np.ndarray:
@@ -414,8 +462,10 @@ def assemble_v2_pack(
     display_name: str,
     description: str,
     author: str = "",
+    webp_method: int = 0,
 ) -> list[Path]:
     """Assemble a v2 pet pack (1536x2288 WebP + variants + pet.json) from Flow strips."""
+    method = _validate_webp_method(webp_method)
     grouped: dict[PetState, dict[str, Path]] = {}
     for file in sorted(ref_dir.iterdir()):
         if not file.is_file() or file.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -448,7 +498,7 @@ def assemble_v2_pack(
     variants_dir.mkdir(exist_ok=True)
 
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
-    written: list[Path] = []
+    save_jobs: list[Callable[[], Path]] = []
     variants_meta: dict[str, list[dict]] = {}
 
     for state, spec in ANIMATIONS.items():
@@ -488,8 +538,7 @@ def assemble_v2_pack(
                 strip_img.paste(cell, (col * CELL_WIDTH, 0))
             rel_path = f"variants/{state.value}_{ver}.webp"
             out_variant = out_dir / rel_path
-            strip_img.save(out_variant, format="WEBP", lossless=True)
-            written.append(out_variant)
+            save_jobs.append(partial(_save_webp_image, strip_img, out_variant, method=method))
             triggers = list(_VARIANT_TRIGGERS.get((state, ver), ()))
             variants_meta.setdefault(state.value, []).append(
                 {
@@ -501,8 +550,8 @@ def assemble_v2_pack(
             )
 
     atlas_path = out_dir / "spritesheet.webp"
-    atlas.save(atlas_path, format="WEBP", lossless=True)
-    written.append(atlas_path)
+    save_jobs.append(partial(_save_webp_image, atlas, atlas_path, method=method))
+    written = _run_save_jobs(save_jobs)
 
     manifest_payload: dict = {
         "id": pet_id,

@@ -172,3 +172,43 @@ def test_cli_uninstall_plugin_absent_target_exits_0(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "already removed" in out.lower()
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_method"),
+    [
+        ([], 0),
+        (["--webp-method", "4"], 4),
+    ],
+)
+def test_cli_convert_forwards_webp_method(
+    tmp_path: Path, monkeypatch, capsys, extra_args: list[str], expected_method: int
+):
+    import deskpet.spritesheet as spritesheet_mod
+
+    src = tmp_path / "sheet.png"
+    out_dir = tmp_path / "out"
+    captured: dict = {}
+
+    def fake_convert_sheet(input_path, target_dir, **kwargs):
+        captured["input_path"] = input_path
+        captured["out_dir"] = target_dir
+        captured.update(kwargs)
+        return [target_dir / "spritesheet.webp"]
+
+    monkeypatch.setattr(spritesheet_mod, "convert_sheet", fake_convert_sheet)
+
+    code = main(["convert", str(src), "-o", str(out_dir), *extra_args])
+    assert code == 0
+    assert captured["input_path"] == src
+    assert captured["out_dir"] == out_dir
+    assert captured["webp_method"] == expected_method
+    assert "spritesheet.webp" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_value", ["-1", "7"])
+def test_cli_convert_rejects_invalid_webp_method(tmp_path: Path, bad_value: str):
+    src = tmp_path / "sheet.png"
+    with pytest.raises(SystemExit) as exc:
+        main(["convert", str(src), "--webp-method", bad_value])
+    assert exc.value.code != 0
