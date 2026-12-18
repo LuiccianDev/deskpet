@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import contextlib
 import sys
+from collections import OrderedDict
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QImageReader,
+    QPainter,
+    QPixmap,
+    QPixmapCache,
+)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from deskpet.behavior import PetController
@@ -19,6 +29,19 @@ from deskpet.hooks import (
 )
 from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
 from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
+
+DEFAULT_ROW_CACHE_SIZE = 2
+
+
+def _row_clip_rect(state: PetState) -> QRect:
+    """Compute the atlas clip rectangle for a single animation state's active frames."""
+    spec = ANIMATIONS[state]
+    return QRect(
+        0,
+        spec.row * CELL_HEIGHT,
+        len(spec.frame_times_ms) * CELL_WIDTH,
+        CELL_HEIGHT,
+    )
 
 
 class _BridgeSignals(QObject):
@@ -38,6 +61,7 @@ class PetWindow(QWidget):
         auto_life: bool = True,
         hook_port: int = DEFAULT_BRIDGE_PORT,
         enable_bridge: bool = True,
+        row_cache_size: int = DEFAULT_ROW_CACHE_SIZE,
     ) -> None:
         super().__init__()
         self._packs = packs
@@ -59,8 +83,13 @@ class PetWindow(QWidget):
         screen_geo = QApplication.primaryScreen().availableGeometry()
         self.move(screen_geo.right() - 264, screen_geo.bottom() - 294)
 
-        self._sheet = QPixmap()
-        self._variant_sheets: dict[tuple[str, str], QPixmap] = {}
+        self._spritesheet_path: Path | None = None
+        self._row_cache_max_size = max(1, row_cache_size)
+        self._row_cache: OrderedDict[PetState, QPixmap] = OrderedDict()
+        self._failed_rows: set[PetState] = set()
+        self._variant_paths: dict[tuple[str, str], Path] = {}
+        self._variant_sheets: OrderedDict[tuple[str, str], QPixmap] = OrderedDict()
+        self._failed_variants: set[tuple[str, str]] = set()
         self.select_pet(initial_pet_id, persist=False)
 
         self._drag_offset: QPoint | None = None
@@ -149,28 +178,95 @@ class PetWindow(QWidget):
 
     def closeEvent(self, event) -> None:
         self.stop_bridge()
+        self._clear_sprite_caches()
         super().closeEvent(event)
+
+    def _clear_sprite_caches(self) -> None:
+        self._row_cache.clear()
+        self._variant_sheets.clear()
+        self._variant_paths.clear()
+        self._failed_rows.clear()
+        self._failed_variants.clear()
+        self._spritesheet_path = None
+        QPixmapCache.clear()
+
+    def _decode_row_pixmap(self, state: PetState) -> QPixmap | None:
+        if self._spritesheet_path is None:
+            return None
+        reader = QImageReader(str(self._spritesheet_path))
+        reader.setClipRect(_row_clip_rect(state))
+        image = reader.read()
+        if image.isNull():
+            print(
+                f"Warning: failed to load spritesheet row '{state.value}' for pet "
+                f"'{self._pet_id}' at {self._spritesheet_path}: {reader.errorString()}",
+                file=sys.stderr,
+            )
+            return None
+        pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            print(
+                f"Warning: failed to convert spritesheet row '{state.value}' for pet "
+                f"'{self._pet_id}' at {self._spritesheet_path}",
+                file=sys.stderr,
+            )
+            return None
+        return pixmap
+
+    def _get_row_pixmap(self, state: PetState) -> QPixmap | None:
+        cached = self._row_cache.get(state)
+        if cached is not None:
+            self._row_cache.move_to_end(state)
+            return cached
+        if state in self._failed_rows:
+            return None
+        pixmap = self._decode_row_pixmap(state)
+        if pixmap is None:
+            self._failed_rows.add(state)
+            return None
+        while len(self._row_cache) >= self._row_cache_max_size:
+            self._row_cache.popitem(last=False)
+        self._row_cache[state] = pixmap
+        return pixmap
+
+    def _get_variant_pixmap(self, state_key: str, variant_id: str) -> QPixmap | None:
+        key = (state_key, variant_id)
+        cached = self._variant_sheets.get(key)
+        if cached is not None:
+            self._variant_sheets.move_to_end(key)
+            return cached
+        if key in self._failed_variants:
+            return None
+        vpath = self._variant_paths.get(key)
+        if vpath is None:
+            return None
+        reader = QImageReader(str(vpath))
+        image = reader.read()
+        if image.isNull():
+            self._failed_variants.add(key)
+            return None
+        pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            self._failed_variants.add(key)
+            return None
+        while len(self._variant_sheets) >= self._row_cache_max_size:
+            self._variant_sheets.popitem(last=False)
+        self._variant_sheets[key] = pixmap
+        return pixmap
 
     def select_pet(self, pet_id: str, *, persist: bool = True) -> None:
         pack = self._packs[pet_id]
+        self._clear_sprite_caches()
         self._pet_id = pet_id
+        self._spritesheet_path = pack.spritesheet_file
         self._controller.set_variants(pack.manifest.variants)
-        self._variant_sheets = {}
         root_resolved = pack.root_dir.resolve()
         for state_key, variants in pack.manifest.variants.items():
             for var in variants:
                 vpath = (root_resolved / var.path).resolve()
                 if vpath.is_relative_to(root_resolved) and vpath.is_file():
-                    pix = QPixmap(str(vpath))
-                    if not pix.isNull():
-                        self._variant_sheets[(state_key, var.id)] = pix
-        self._sheet = QPixmap(str(pack.spritesheet_file))
-        if self._sheet.isNull():
-            print(
-                f"Warning: failed to load spritesheet for pet '{pet_id}' "
-                f"at {pack.spritesheet_file}",
-                file=sys.stderr,
-            )
+                    self._variant_paths[(state_key, var.id)] = vpath
+        self._get_row_pixmap(self._controller.state)
         if persist and self._bridge is not None:
             with contextlib.suppress(OSError):
                 update_state_snapshot(
@@ -237,28 +333,21 @@ class PetWindow(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, bubble)
 
         active_var = self._controller.active_variant
-        variant_pix = (
-            self._variant_sheets.get((self._controller.state.value, active_var))
+        source_pix = (
+            self._get_variant_pixmap(self._controller.state.value, active_var)
             if active_var is not None
             else None
         )
-        if variant_pix is not None:
-            src = QRect(
-                self._controller.frame_index * CELL_WIDTH,
-                0,
-                CELL_WIDTH,
-                CELL_HEIGHT,
-            )
-            source_pix = variant_pix
-        else:
-            row = ANIMATIONS[self._controller.state].row
-            src = QRect(
-                self._controller.frame_index * CELL_WIDTH,
-                row * CELL_HEIGHT,
-                CELL_WIDTH,
-                CELL_HEIGHT,
-            )
-            source_pix = self._sheet
+        if source_pix is None:
+            source_pix = self._get_row_pixmap(self._controller.state)
+        if source_pix is None or source_pix.isNull():
+            return
+        src = QRect(
+            self._controller.frame_index * CELL_WIDTH,
+            0,
+            CELL_WIDTH,
+            CELL_HEIGHT,
+        )
         dst = QRect(
             (self.width() - CELL_WIDTH) // 2,
             self.height() - CELL_HEIGHT - 6,
