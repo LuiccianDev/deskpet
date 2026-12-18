@@ -249,6 +249,38 @@ def test_read_bounded_utf8_stdin_enforces_byte_cap():
     assert read_bounded_utf8_stdin(io.StringIO("\u3042" * (MAX_HOOK_STDIN_BYTES // 2))) == ""
 
 
+def test_large_post_tool_use_error_payload_over_64kib_updates_state(tmp_path: Path):
+    assert MAX_HOOK_STDIN_BYTES == 2 * 1024 * 1024
+
+    class _StdinWrapper:
+        def __init__(self, payload: bytes) -> None:
+            self.buffer = io.BytesIO(payload)
+
+    raw_payload = json.dumps(
+        {
+            "hookEventName": "PostToolUse",
+            "toolResponse": {
+                "isError": True,
+                "output": "e" * (128 * 1024),
+            },
+        }
+    ).encode("utf-8")
+    assert len(raw_payload) > 65536
+
+    decoded = read_bounded_utf8_stdin(_StdinWrapper(raw_payload))
+    assert decoded != ""
+
+    state_file = tmp_path / "state.json"
+    ok = dispatch_hook_stdin(decoded, port=1, state_file=state_file, timeout_s=0.05)
+    assert ok is True
+    snap = load_state_snapshot(state_file)
+    assert snap is not None
+    assert snap.state == PetState.FAILED
+    assert snap.message == "ERR!"
+    assert snap.agent_busy is True
+    assert snap.trigger == "PostToolUse:error"
+
+
 def test_sanitize_text_strips_ansi_control_chars_and_truncates():
     dirty = " \x1b[31mrun\x00\r\n\t\x1b]0;title\x07_cmd\x7f \x1b[0m"
     assert sanitize_text(dirty, max_len=64) == "run_cmd"
