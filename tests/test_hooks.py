@@ -11,12 +11,14 @@ from pathlib import Path
 import pytest
 
 from deskpet.bridge import BridgeCallbacks, BridgeServer
+from deskpet.fs_safety import advisory_file_lock
 from deskpet.hooks import (
     MAX_HOOK_STDIN_BYTES,
     MAX_MESSAGE_LEN,
     MAX_STATE_FILE_BYTES,
     MAX_TOOL_NAME_LEN,
     MAX_TRIGGER_LEN,
+    STATE_LOCK_FILENAME,
     StateSnapshot,
     dispatch_hook_stdin,
     load_state_snapshot,
@@ -111,6 +113,12 @@ def test_map_hook_payload_captures_trigger_hint():
 
 def _concurrent_update_worker(state_file_str: str, kwargs: dict) -> None:
     update_state_snapshot(Path(state_file_str), **kwargs)
+
+
+def _hold_state_lock_worker(lock_path_str: str, ready_event, release_event) -> None:
+    with advisory_file_lock(Path(lock_path_str), timeout_s=2.0):
+        ready_event.set()
+        release_event.wait(timeout=5.0)
 
 
 def test_save_state_snapshot_enforces_permissions_and_rejects_symlinks(tmp_path: Path):
@@ -496,3 +504,107 @@ def test_read_bridge_token_rejects_symlink_fifo_and_oversized(tmp_path: Path):
         start = time.monotonic()
         assert read_bridge_token(fifo) is None
         assert time.monotonic() - start < 1.0
+
+
+def test_update_state_snapshot_honors_lock_timeout_s(tmp_path: Path):
+    state_file = tmp_path / ".deskpet" / "state.json"
+    lock_path = state_file.parent / STATE_LOCK_FILENAME
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    release = ctx.Event()
+    holder = ctx.Process(target=_hold_state_lock_worker, args=(str(lock_path), ready, release))
+    holder.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            update_state_snapshot(
+                state_file,
+                state=PetState.CODING,
+                source="test",
+                lock_timeout_s=0.04,
+            )
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        assert holder.exitcode == 0
+
+
+def test_dispatch_hook_stdin_stays_under_budget_and_notifies_bridge_under_lock_contention(
+    tmp_path: Path,
+):
+    from deskpet.hooks import default_bridge_token_file
+
+    state_file = tmp_path / ".deskpet" / "state.json"
+    lock_path = state_file.parent / STATE_LOCK_FILENAME
+    received: list[tuple[PetState, str, bool, str]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy, "")),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
+    )
+    server = BridgeServer(cb, port=0, token_file=default_bridge_token_file(state_file))
+    assert server.start() is True
+
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    release = ctx.Event()
+    holder = ctx.Process(target=_hold_state_lock_worker, args=(str(lock_path), ready, release))
+    holder.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        start = time.monotonic()
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "PreToolUse", "toolName": "edit_file"}',
+            port=server.port,
+            state_file=state_file,
+        )
+        elapsed = time.monotonic() - start
+        assert ok is True
+        assert elapsed < 0.2
+        assert received == [(PetState.CODING, "Coding...", True, "PreToolUse:edit_file")]
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+        assert holder.exitcode == 0
+        server.stop()
+
+
+def test_dispatch_hook_stdin_passes_remaining_budget_to_http_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import hooks
+
+    state_file = tmp_path / "state.json"
+    seen_timeouts: list[float] = []
+
+    def fake_update(*_args, **kwargs):
+        assert kwargs["lock_timeout_s"] == pytest.approx(0.05)
+        time.sleep(0.04)
+
+    class _DummyResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def fake_open(_req, *, timeout: float):
+        seen_timeouts.append(timeout)
+        return _DummyResp()
+
+    monkeypatch.setattr(hooks, "update_state_snapshot", fake_update)
+    monkeypatch.setattr(hooks.LOOPBACK_OPENER, "open", fake_open)
+
+    ok = dispatch_hook_stdin(
+        '{"hookEventName": "Stop"}',
+        port=47890,
+        state_file=state_file,
+        timeout_s=0.2,
+    )
+    assert ok is True
+    assert len(seen_timeouts) == 1
+    assert 0.0 < seen_timeouts[0] < 0.19

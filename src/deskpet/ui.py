@@ -20,6 +20,8 @@ from deskpet.hooks import (
 from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
 from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
 
+UI_STATE_LOCK_TIMEOUT_S = 0.05
+
 
 class _BridgeSignals(QObject):
     event_received = Signal(object, str, bool, str)
@@ -45,7 +47,7 @@ class PetWindow(QWidget):
         self._controller = PetController(auto_life=auto_life)
         self._signals = _BridgeSignals(self)
         self._signals.event_received.connect(self._handle_bridge_event)
-        self._signals.character_requested.connect(self.select_pet)
+        self._signals.character_requested.connect(self._handle_bridge_character)
         self._signals.quit_requested.connect(self.close)
 
         self.setWindowFlags(
@@ -142,6 +144,9 @@ class PetWindow(QWidget):
         )
         self._sync_after_transition()
 
+    def _handle_bridge_character(self, pet_id: str) -> None:
+        self.select_pet(pet_id, persist=False)
+
     def stop_bridge(self) -> None:
         if self._bridge is not None:
             self._bridge.stop()
@@ -177,6 +182,7 @@ class PetWindow(QWidget):
                     default_state_file(),
                     pet_id=pet_id,
                     source="desktop",
+                    lock_timeout_s=UI_STATE_LOCK_TIMEOUT_S,
                 )
         self.update()
 
