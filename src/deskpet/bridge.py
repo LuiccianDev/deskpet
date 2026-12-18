@@ -2,21 +2,81 @@
 
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
+import os
+import secrets
 import sys
+import tempfile
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from deskpet.hooks import DEFAULT_BRIDGE_PORT
+from deskpet.hooks import (
+    DEFAULT_BRIDGE_PORT,
+    default_bridge_token_file,
+    read_bridge_token,
+)
 from deskpet.models import PetState
 
 MAX_REQUEST_BYTES = 16384
 MAX_DRAIN_BYTES = 65536
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_HTML_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*"
+)
+_API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
+def _write_bridge_token(path: Path, token: str) -> None:
+    """Atomically write the bridge bearer token with user-only permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".bridge-token-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                if os.name != "nt":
+                    os.chmod(path, 0o600)
+                return
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _remove_bridge_token(path: Path, expected_token: str) -> None:
+    """Remove the bridge token file if it is not a symlink and still matches this session."""
+    try:
+        if path.is_symlink() or not path.exists():
+            return
+        current = path.read_text(encoding="utf-8").strip()
+        if hmac.compare_digest(current, expected_token):
+            path.unlink(missing_ok=True)
+    except (OSError, UnicodeDecodeError):
+        return
 
 
 class LoopbackHTTPServer(ThreadingHTTPServer):
@@ -33,10 +93,16 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         return
 
     def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        is_html = media_type == "text/html"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN" if is_html else "DENY")
+        self.send_header("Content-Security-Policy", _HTML_CSP if is_html else _API_CSP)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
@@ -59,20 +125,53 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._send_json(status, payload)
 
+    def _is_bound_loopback_host(self, raw_host: str) -> bool:
+        parsed = urlsplit(f"//{raw_host}")
+        if (
+            parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in _LOOPBACK_HOSTS:
+            return False
+        try:
+            port = parsed.port if parsed.port is not None else 80
+        except ValueError:
+            return False
+        return port == self.server.server_port
+
     def _is_loopback_origin(self, origin: str) -> bool:
         parsed = urlsplit(origin)
-        return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost")
+        if (
+            parsed.scheme != "http"
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in _LOOPBACK_HOSTS:
+            return False
+        try:
+            port = parsed.port if parsed.port is not None else 80
+        except ValueError:
+            return False
+        return port == self.server.server_port
 
     def _verify_loopback_request(self, *, require_json_ct: bool = False) -> bool:
         raw_host = (self.headers.get("Host") or "").strip()
-        if raw_host:
-            hostname = (urlsplit(f"//{raw_host}").hostname or "").lower()
-            if hostname not in ("127.0.0.1", "localhost", "::1"):
-                self._reject_json(403, {"error": "Forbidden host"})
-                return False
+        if not raw_host or not self._is_bound_loopback_host(raw_host):
+            self._reject_json(403, {"error": "Forbidden host"})
+            return False
 
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if fetch_site == "cross-site":
+        if fetch_site and fetch_site not in ("same-origin", "none"):
             self._reject_json(403, {"error": "Cross-site request rejected"})
             return False
 
@@ -89,9 +188,29 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 
         return True
 
-    def _read_json_object(self) -> dict | None:
+    def _verify_bearer_token(self, expected_token: str) -> bool:
+        auth = (self.headers.get("Authorization") or "").strip()
+        scheme, sep, raw_token = auth.partition(" ")
+        provided = raw_token.strip()
+        if (
+            not sep
+            or scheme.lower() != "bearer"
+            or not provided
+            or not hmac.compare_digest(provided, expected_token)
+        ):
+            self._reject_json(401, {"error": "Unauthorized"})
+            return False
+        return True
+
+    def _read_json_object(self, *, bearer_token: str | None = None) -> dict | None:
         """Read and validate a JSON object body; always sends error response on failure."""
-        if not self._verify_loopback_request(require_json_ct=True):
+        if not self._verify_loopback_request(require_json_ct=False):
+            return None
+        if bearer_token is not None and not self._verify_bearer_token(bearer_token):
+            return None
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._reject_json(415, {"error": "Content-Type must be application/json"})
             return None
 
         raw_len = self.headers.get("Content-Length")
@@ -137,14 +256,26 @@ def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
     return None
 
 
-def post_bridge(port: int, path: str, payload: dict, *, timeout_s: float = 0.3) -> bool:
+def post_bridge(
+    port: int,
+    path: str,
+    payload: dict,
+    *,
+    timeout_s: float = 0.3,
+    token: str | None = None,
+    token_file: Path | None = None,
+) -> bool:
     """Best-effort JSON POST to the loopback desktop bridge."""
     if not (1 <= port <= 65535):
         return False
+    resolved_token = token if token is not None else read_bridge_token(token_file)
+    headers = {"Content-Type": "application/json"}
+    if resolved_token:
+        headers["Authorization"] = f"Bearer {resolved_token}"
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -165,7 +296,7 @@ class BridgeCallbacks:
     on_trigger_event: Callable[[PetState, str, bool, str], None] | None = None
 
 
-def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
+def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTTPHandler]:
     class BridgeHandler(JsonHTTPHandler):
         def do_GET(self) -> None:
             if not self._verify_loopback_request():
@@ -179,7 +310,7 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
             if path == "/event":
-                data = self._read_json_object()
+                data = self._read_json_object(bearer_token=bearer_token)
                 if data is None:
                     return
                 try:
@@ -200,7 +331,7 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                 return
 
             if path == "/character":
-                data = self._read_json_object()
+                data = self._read_json_object(bearer_token=bearer_token)
                 if data is None:
                     return
                 pet_id = data.get("petId")
@@ -214,7 +345,7 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                 return
 
             if path == "/shutdown":
-                data = self._read_json_object()
+                data = self._read_json_object(bearer_token=bearer_token)
                 if data is None:
                     return
                 if callbacks.on_quit is not None:
@@ -222,6 +353,8 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                 self._send_json(200, {"ok": True})
                 return
 
+            if not self._verify_loopback_request():
+                return
             self._send_json(404, {"error": "Not found"})
 
     return BridgeHandler
@@ -230,9 +363,18 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
 class BridgeServer:
     """Manages a background LoopbackHTTPServer bound strictly to 127.0.0.1."""
 
-    def __init__(self, callbacks: BridgeCallbacks, port: int = DEFAULT_BRIDGE_PORT) -> None:
+    def __init__(
+        self,
+        callbacks: BridgeCallbacks,
+        port: int = DEFAULT_BRIDGE_PORT,
+        *,
+        token_file: Path | None = None,
+    ) -> None:
         self._callbacks = callbacks
         self._requested_port = port
+        self._token_file = token_file
+        self._active_token_file: Path | None = None
+        self._token: str | None = None
         self._server: LoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -241,6 +383,16 @@ class BridgeServer:
         if self._server is not None:
             return int(self._server.server_address[1])
         return self._requested_port
+
+    @property
+    def token(self) -> str | None:
+        return self._token
+
+    @property
+    def token_file(self) -> Path:
+        if self._active_token_file is not None:
+            return self._active_token_file
+        return self._token_file or default_bridge_token_file()
 
     def start(self) -> bool:
         if self._server is not None:
@@ -251,7 +403,8 @@ class BridgeServer:
                 file=sys.stderr,
             )
             return False
-        handler = _make_handler(self._callbacks)
+        token = secrets.token_urlsafe(32)
+        handler = _make_handler(self._callbacks, token)
         try:
             server = LoopbackHTTPServer(("127.0.0.1", self._requested_port), handler)
         except (OSError, OverflowError) as exc:
@@ -261,19 +414,37 @@ class BridgeServer:
                 file=sys.stderr,
             )
             return False
+        token_path = self._token_file or default_bridge_token_file()
+        try:
+            _write_bridge_token(token_path, token)
+        except OSError as exc:
+            server.server_close()
+            print(
+                f"Warning: deskpet HTTP bridge disabled (failed to write token file: {exc})",
+                file=sys.stderr,
+            )
+            return False
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self._server = server
         self._thread = thread
+        self._token = token
+        self._active_token_file = token_path
         return True
 
     def stop(self) -> None:
         server = self._server
         thread = self._thread
+        token = self._token
+        token_path = self._active_token_file
         self._server = None
         self._thread = None
+        self._token = None
+        self._active_token_file = None
         if server is not None:
             server.shutdown()
             server.server_close()
         if thread is not None:
             thread.join(timeout=2.0)
+        if token_path is not None and token is not None:
+            _remove_bridge_token(token_path, token)

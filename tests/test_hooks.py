@@ -88,3 +88,41 @@ def test_map_hook_payload_captures_trigger_hint():
     ev_err = map_hook_payload({"hookEventName": "PostToolUse", "isError": True})
     assert ev_err is not None
     assert ev_err.trigger == "PostToolUse:error"
+
+
+def test_dispatch_hook_stdin_authenticates_with_bridge_token_and_fails_open(tmp_path: Path):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+    from deskpet.hooks import default_bridge_token_file
+
+    state_file = tmp_path / "state.json"
+    token_file = default_bridge_token_file(state_file)
+    received = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy)),
+        on_character=lambda _pid: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=token_file)
+    assert server.start() is True
+    try:
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "PreToolUse", "toolName": "run_command"}',
+            port=server.port,
+            state_file=state_file,
+            timeout_s=1.0,
+        )
+        assert ok is True
+        assert received == [(PetState.CODING, "Running...", True)]
+
+        # Missing token file beside a different state_file still fails open and returns True.
+        isolated_state = tmp_path / "other" / "state.json"
+        ok_missing = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=server.port,
+            state_file=isolated_state,
+            timeout_s=1.0,
+        )
+        assert ok_missing is True
+        assert len(received) == 1
+    finally:
+        server.stop()

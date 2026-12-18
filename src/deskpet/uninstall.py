@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from deskpet.bridge import post_bridge
+from deskpet.hooks import default_bridge_token_file
 
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY_S = 0.1
@@ -148,6 +149,7 @@ def _purge_state_dir(
     skipped: list[tuple[Path, str]],
 ) -> None:
     _remove_file_with_retry(state_file, None, removed, skipped)
+    _remove_file_with_retry(default_bridge_token_file(state_file), None, removed, skipped)
     parent = state_file.parent
     if not parent.is_dir() or parent.is_symlink():
         return

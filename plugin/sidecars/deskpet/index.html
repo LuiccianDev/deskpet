@@ -855,6 +855,7 @@ let ideTheme = Object.assign({
   accent: '#4da8da',
   preset: 'Default',
 }, /*__BOOT_THEME__*/ null);
+const SIDECAR_TOKEN = /*__BOOT_TOKEN__*/ '';
 let lastThemeKey = '';
 
 const sheet = new Image();
@@ -1340,9 +1341,13 @@ async function loadConfig() {
 async function postMutation(url, payload) {
   mutating = true;
   try {
+    const headers = {'Content-Type': 'application/json'};
+    if (SIDECAR_TOKEN) {
+      headers['Authorization'] = `Bearer ${SIDECAR_TOKEN}`;
+    }
     const res = await fetch(url, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers,
       body: JSON.stringify(payload),
     });
     if (res.ok) {

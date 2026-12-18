@@ -13,7 +13,7 @@ Security fixes are applied to the active development branch (`master`) and the l
 
 `deskpet` is designed to run locally with minimal attack surface:
 
-- **Loopback-only HTTP bridge:** `BridgeServer` binds exclusively to `127.0.0.1` with `allow_reuse_address = False`, validates `Host`, `Origin`, `Sec-Fetch-Site`, and `Content-Type: application/json`, and rejects oversized payloads (`> 64 KiB`) to prevent CSRF and DNS-rebinding attacks.
+- **Loopback-only HTTP bridge:** `BridgeServer` and the optional sidecar bind exclusively to `127.0.0.1` with `allow_reuse_address = False`, require per-session bearer tokens on mutating endpoints, enforce exact bound-port `Host`/`Origin` and `Sec-Fetch-Site` checks, emit browser security headers, and reject oversized payloads (`> 16 KiB` body / `> 64 KiB` drain) to prevent unauthorized local control, CSRF, and DNS-rebinding attacks.
 - **Fail-open hook execution:** `deskpet hook` and `plugin/scripts/run_hook.py` decode `stdin` as UTF-8 with replacement, bound payload reads, and exit `0` on transport or state errors so agent turns are never blocked.
 - **Pack containment:** `deskpet.registry` resolves `pets/<id>/` assets within each pack root and rejects path traversal, invalid dimensions, or malformed `pet.json` manifests.
 
