@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import errno
 import json
 import os
-import shlex
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -33,7 +28,7 @@ from deskpet.hooks import (
     read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
-from deskpet.registry import default_pets_dir, discover_pets_with_errors, validate_pack
+
 from deskpet.uninstall import (
     _clear_readonly,
     _unlink_nested_symlinks,
@@ -90,11 +85,15 @@ def _validate_windows_command_arg(value: str, label: str) -> None:
 
 
 def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> str:
-    args = [python_exe, str(script_path), "--port", str(hook_port)]
+    args = [python_exe, "-S", str(script_path), "--port", str(hook_port)]
     if _is_windows():
+        import subprocess
+
         _validate_windows_command_arg(python_exe, "Python executable path")
         _validate_windows_command_arg(str(script_path), "plugin script path")
         return subprocess.list2cmdline(args)
+    import shlex
+
     return shlex.join(args)
 
 
@@ -283,6 +282,8 @@ def _remove_sidecar_dir(target_dir: Path, sidecar_dst: Path) -> None:
     elif hasattr(sidecar_dst, "is_junction") and sidecar_dst.is_junction():
         sidecar_dst.rmdir()
     elif sidecar_dst.is_dir():
+        import shutil
+
         resolved_root = target_dir.resolve()
         if not sidecar_dst.resolve().is_relative_to(resolved_root):
             raise OSError(
@@ -352,11 +353,18 @@ def _install_plugin(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    import shutil
+
     staged_entries: list[tuple[Path, str | bytes]] = []
     managed_subdirs: list[Path] = [Path("scripts")]
 
     try:
-        resolved_pets_dir = (pets_dir if pets_dir is not None else default_pets_dir()).resolve()
+        if pets_dir is not None:
+            resolved_pets_dir = pets_dir.resolve()
+        else:
+            from deskpet.registry import default_pets_dir
+
+            resolved_pets_dir = default_pets_dir().resolve()
         plugin_json_src = src_dir / "plugin.json"
         if is_symlink_or_junction(plugin_json_src):
             raise OSError(errno.ELOOP, "Refusing symlinked source file", str(plugin_json_src))
@@ -432,6 +440,8 @@ def _install_plugin(
 
     stage_dir: Path | None = None
     try:
+        import tempfile
+
         ensure_private_dir(target_dir.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
         stage_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=".deskpet-stage-"))
         if os.name == "posix":
@@ -483,6 +493,8 @@ def _install_plugin(
 
 
 def _parse_tolerance(value: str) -> int:
+    import argparse
+
     try:
         parsed = int(value)
     except ValueError as exc:
@@ -496,7 +508,9 @@ def _parse_tolerance(value: str) -> int:
     return parsed
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="deskpet",
         description="Lightweight PySide6 desktop pet companion.",
@@ -587,6 +601,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _load_packs_or_error(
     pets_dir: Path, *, emit_warnings: bool = True
 ) -> tuple[dict, list[str]] | None:
+    from deskpet.registry import discover_pets_with_errors
+
     packs, discovery_errors = discover_pets_with_errors(pets_dir)
     if emit_warnings:
         for err in discovery_errors:
@@ -597,9 +613,37 @@ def _load_packs_or_error(
     return packs, discovery_errors
 
 
+def _try_fast_hook_port(argv: list[str]) -> tuple[bool, int | None]:
+    """Match simple `deskpet [--hook-port N] hook` invocations without importing argparse."""
+    if not argv or argv[-1] != "hook":
+        return False, None
+    prefix = argv[:-1]
+    if not prefix:
+        return True, None
+    if len(prefix) == 1 and prefix[0].startswith("--hook-port="):
+        try:
+            return True, int(prefix[0][12:])
+        except ValueError:
+            return False, None
+    if len(prefix) == 2 and prefix[0] == "--hook-port":
+        try:
+            return True, int(prefix[1])
+        except ValueError:
+            return False, None
+    return False, None
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    is_fast_hook, fast_port = _try_fast_hook_port(raw_argv)
+    if is_fast_hook:
+        hook_port = resolve_bridge_port(fast_port)
+        with contextlib.suppress(Exception):
+            dispatch_hook_stdin(_read_utf8_stdin(), port=hook_port)
+        return 0
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     hook_port = resolve_bridge_port(args.hook_port)
 
     if args.command == "hook":
@@ -646,6 +690,8 @@ def main(argv: list[str] | None = None) -> int:
             "to remove the Python package if installed globally."
         )
         return 0
+
+    from deskpet.registry import default_pets_dir, validate_pack
 
     pets_dir = args.pets_dir or default_pets_dir()
 

@@ -12,6 +12,7 @@ import secrets
 import socket
 import sys
 import threading
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,8 @@ from deskpet.hooks import (
     sanitize_text,
 )
 from deskpet.models import PetState
+
+LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 MAX_REQUEST_BYTES = 16384
 MAX_DRAIN_BYTES = 65536
