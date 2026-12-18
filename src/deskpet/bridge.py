@@ -223,7 +223,10 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
 
     def _parse_loopback_host_port(self, raw_host: str) -> int | None:
-        parsed = urlsplit(f"//{raw_host}")
+        try:
+            parsed = urlsplit(f"//{raw_host}")
+        except ValueError:
+            return None
         if (
             parsed.path
             or parsed.query
@@ -241,7 +244,10 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             return None
 
     def _is_loopback_origin(self, origin: str, *, expected_port: int) -> bool:
-        parsed = urlsplit(origin)
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
         allowed_schemes = ("http",) if self.strict_loopback_port else ("http", "https")
         if (
             parsed.scheme not in allowed_schemes

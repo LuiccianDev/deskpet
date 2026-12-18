@@ -629,6 +629,77 @@ def test_bridge_enforces_host_origin_port_and_fetch_metadata(tmp_path: Path):
         )
         assert status == 403
 
+        # Malformed IPv6 / port in Host header -> 403 JSON (never drops connection)
+        for malformed_host in ("[invalid", "[::1", "127.0.0.1:notaport"):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"GET /health HTTP/1.1\r\nHost: {malformed_host}\r\nConnection: close\r\n\r\n"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: {malformed_host}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+        # Malformed IPv6 / port in Origin header -> 403 JSON (drains body cleanly)
+        for malformed_origin in (
+            "http://[invalid",
+            "http://[::1",
+            "http://127.0.0.1:notaport",
+        ):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{server.port}\r\n"
+                    f"Origin: {malformed_origin}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden origin"}
+
+        # Valid IPv6 loopback Host and Origin -> 200
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"GET /health HTTP/1.1\r\nHost: [::1]:{server.port}\r\nConnection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8"))["ok"] is True
+
+        status, _, _ = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: [::1]:{server.port}\r\n"
+                f"Origin: http://[::1]:{server.port}\r\n"
+                f"Sec-Fetch-Site: same-origin\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            ).encode(),
+        )
+        assert status == 200
+
         # Exact bound-port Origin + Sec-Fetch-Site: same-origin + valid token -> 200
         status, headers, _ = _raw_http_request(
             server.port,
@@ -650,6 +721,77 @@ def test_bridge_enforces_host_origin_port_and_fetch_metadata(tmp_path: Path):
         assert "default-src 'none'" in headers["content-security-policy"]
     finally:
         server.stop()
+
+    # Non-strict loopback port mode (used by SidecarHandler behind an IDE proxy)
+    class _RelaxedHandler(JsonHTTPHandler):
+        strict_loopback_port = False
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+        def do_POST(self) -> None:
+            if self._read_json_object() is None:
+                return
+            self._send_json(200, {"ok": True})
+
+    relaxed_server = LoopbackHTTPServer(("127.0.0.1", 0), _RelaxedHandler)
+    relaxed_port = int(relaxed_server.server_address[1])
+    relaxed_thread = threading.Thread(target=relaxed_server.serve_forever, daemon=True)
+    relaxed_thread.start()
+    try:
+        proxy_port = relaxed_port + 1 if relaxed_port < 65535 else relaxed_port - 1
+
+        for malformed_host in ("[invalid", "[::1", "127.0.0.1:notaport"):
+            status, _, body = _raw_http_request(
+                relaxed_port,
+                (
+                    f"GET /api/status HTTP/1.1\r\n"
+                    f"Host: {malformed_host}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+        for malformed_origin in (
+            "http://[invalid",
+            "https://[::1",
+            "http://127.0.0.1:notaport",
+        ):
+            status, _, body = _raw_http_request(
+                relaxed_port,
+                (
+                    f"POST /api/event HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy_port}\r\n"
+                    f"Origin: {malformed_origin}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden origin"}
+
+        # Valid IPv6 loopback Host and Origin on proxied port -> 200
+        status, _, body = _raw_http_request(
+            relaxed_port,
+            (
+                f"POST /api/event HTTP/1.1\r\n"
+                f"Host: [::1]:{proxy_port}\r\n"
+                f"Origin: http://[::1]:{proxy_port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            ).encode(),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+    finally:
+        relaxed_server.shutdown()
+        relaxed_server.server_close()
+        relaxed_thread.join(timeout=2.0)
 
 
 def test_bridge_token_write_rejects_symlink_target_and_parent_with_eloop(tmp_path: Path):
