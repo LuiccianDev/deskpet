@@ -428,7 +428,8 @@ class SidecarHandler(JsonHTTPHandler):
             else:
                 popen_kwargs["start_new_session"] = True
             try:
-                subprocess.Popen(cmd, **popen_kwargs)
+                # cmd uses resolved Python executable and validated --pet=/--pets-dir= args
+                subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
                 self.ctx.last_launch_mono = time.monotonic()
             except OSError as exc:
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)

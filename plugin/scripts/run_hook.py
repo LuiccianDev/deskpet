@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         args, _ = parser.parse_known_args(argv)
         port = resolve_bridge_port(args.port)
         dispatch_hook_stdin(_read_utf8_stdin(), port=port)
-    except Exception:
+    except Exception:  # noqa: S110 - hook runner must always exit 0
         pass
     return 0
 

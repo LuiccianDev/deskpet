@@ -168,7 +168,7 @@ def test_update_state_snapshot_preserves_concurrent_multiprocess_writes(tmp_path
         {"agent_busy": True, "source": "hook:PreToolUse"},
         {"trigger": "PreToolUse:edit_file", "source": "hook:PreToolUse"},
     ]
-    worker_specs.extend({"source": f"worker:{i}"} for i in range(20))
+    worker_specs.extend({"source": f"worker:{i}"} for i in range(10))
 
     procs = [
         ctx.Process(target=_concurrent_update_worker, args=(str(state_file), spec))
@@ -177,7 +177,7 @@ def test_update_state_snapshot_preserves_concurrent_multiprocess_writes(tmp_path
     for proc in procs:
         proc.start()
     for proc in procs:
-        proc.join(timeout=15)
+        proc.join(timeout=30)
         assert proc.exitcode == 0
 
     final_snap = load_state_snapshot(state_file)

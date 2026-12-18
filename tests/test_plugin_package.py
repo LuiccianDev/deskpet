@@ -132,7 +132,7 @@ def _all_hook_commands(hooks: dict) -> list[str]:
 def test_format_hook_command_posix_escapes_special_characters(monkeypatch):
     monkeypatch.setattr(cli, "_is_windows", lambda: False)
     python_exe = '/opt/my "py" $HOME/bin/python3'
-    script_path = Path('/tmp/my "quoted" $USER_DIR/plugin/scripts/run_hook.py')
+    script_path = Path('/tmp/my "quoted" $USER_DIR/plugin/scripts/run_hook.py')  # noqa: S108
 
     cmd = cli._format_hook_command(python_exe, script_path, 49123)
     assert shlex.split(cmd) == [python_exe, str(script_path), "--port", "49123"]

@@ -116,7 +116,7 @@ def test_bridge_event_character_and_health_endpoints(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(bad_char, timeout=2)
+            urllib.request.urlopen(bad_char, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 404")
         except urllib.error.HTTPError as exc:
             assert exc.code == 404
@@ -144,7 +144,7 @@ def test_bridge_rejects_oversized_invalid_and_csrf_requests(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(big_req, timeout=2)
+            urllib.request.urlopen(big_req, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 413")
         except urllib.error.HTTPError as exc:
             assert exc.code == 413
@@ -156,7 +156,7 @@ def test_bridge_rejects_oversized_invalid_and_csrf_requests(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(csrf_req, timeout=2)
+            urllib.request.urlopen(csrf_req, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 403")
         except urllib.error.HTTPError as exc:
             assert exc.code == 403
@@ -171,7 +171,7 @@ def test_bridge_rejects_oversized_invalid_and_csrf_requests(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(ct_req, timeout=2)
+            urllib.request.urlopen(ct_req, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 415")
         except urllib.error.HTTPError as exc:
             assert exc.code == 415
@@ -232,7 +232,7 @@ def test_bridge_shutdown_endpoint_invokes_on_quit_and_enforces_json(tmp_path: Pa
             method="POST",
         )
         try:
-            urllib.request.urlopen(bad_ct, timeout=2)
+            urllib.request.urlopen(bad_ct, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 415")
         except urllib.error.HTTPError as exc:
             assert exc.code == 415

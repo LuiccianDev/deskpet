@@ -48,7 +48,7 @@ class PetController:
         busy_timeout_s: float = DEFAULT_BUSY_TIMEOUT_S,
     ) -> None:
         self.auto_life = auto_life
-        self._rng = rng or random.Random()
+        self._rng = rng or random.Random()  # noqa: S311 - non-crypto RNG for mood selection
         self._clock = clock or time.monotonic
         self._busy_timeout_s = busy_timeout_s
         self._state = PetState.IDLE

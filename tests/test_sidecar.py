@@ -98,7 +98,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(bad_json, timeout=2)
+            urllib.request.urlopen(bad_json, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 400")
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
@@ -112,7 +112,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(launch_no_ct, timeout=2)
+            urllib.request.urlopen(launch_no_ct, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 415")
         except urllib.error.HTTPError as exc:
             assert exc.code == 415
@@ -593,7 +593,9 @@ def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
             assert script_match is not None
             js_file = tmp_path / "boot_check.js"
             js_file.write_text(script_match.group(1), encoding="utf-8")
-            proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            proc = subprocess.run(  # noqa: S603 - fixed node syntax check on temp file
+                [node, "--check", str(js_file)], capture_output=True, text=True
+            )
             assert proc.returncode == 0, f"Sidecar JS syntax error: {proc.stderr}"
     finally:
         srv.shutdown()
