@@ -1,3 +1,4 @@
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -5,10 +6,22 @@ import pytest
 from PIL import Image, UnidentifiedImageError
 
 from deskpet import spritesheet
+from deskpet.models import (
+    ANIMATIONS,
+    ATLAS_HEIGHT,
+    ATLAS_WIDTH,
+    CELL_HEIGHT,
+    CELL_WIDTH,
+    GRID_COLS,
+    GRID_ROWS,
+)
 from deskpet.spritesheet import (
+    _flood_fill_exterior,
+    _remove_chroma_green_bg,
     assemble_v2_pack,
     convert_sheet,
     despill_green,
+    detect_bg_color,
     fit_cell_bottom_center,
     remove_outer_bg,
     segment_strip_frames,
@@ -184,3 +197,270 @@ def test_assemble_v2_pack_rejects_unsupported_oversized_and_bomb(tmp_path: Path,
             display_name="Test",
             description="Test pet",
         )
+
+
+def test_convert_sheet_leaves_unused_cells_transparent_even_with_source_pixels(tmp_path: Path):
+    # Create a source sheet where every cell (including unused cells) has an opaque red center
+    # against a white background.
+    src_img = Image.new("RGB", (80, 110), (255, 255, 255))
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            cx = col * 10 + 5
+            cy = row * 10 + 5
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    src_img.putpixel((cx + dx, cy + dy), (220, 40, 40))
+
+    src = tmp_path / "sheet.png"
+    src_img.save(src)
+    out = tmp_path / "out"
+    outputs = convert_sheet(src, out, bg_mode="auto", no_upscale=True)
+    assert len(outputs) == 10
+
+    active_cells = {
+        (spec.row, col) for spec in ANIMATIONS.values() for col in range(len(spec.frame_times_ms))
+    }
+
+    with Image.open(out / "spritesheet.webp") as atlas:
+        assert atlas.size == (ATLAS_WIDTH, ATLAS_HEIGHT)
+        assert atlas.mode == "RGBA"
+        atlas_arr = np.array(atlas)
+
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            y0, y1 = row * CELL_HEIGHT, (row + 1) * CELL_HEIGHT
+            x0, x1 = col * CELL_WIDTH, (col + 1) * CELL_WIDTH
+            cell_alpha = atlas_arr[y0:y1, x0:x1, 3]
+            if (row, col) in active_cells:
+                assert np.any(cell_alpha > 0), f"Active cell ({row}, {col}) should be populated"
+            else:
+                assert np.all(cell_alpha == 0), f"Unused cell ({row}, {col}) must be transparent"
+
+
+def test_convert_sheet_skips_noop_resize_for_native_atlas_size(tmp_path: Path, monkeypatch):
+    src = tmp_path / "native.png"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (255, 255, 255, 255)).save(src)
+    out = tmp_path / "out"
+
+    resize_calls = 0
+    original_resize = Image.Image.resize
+
+    def counting_resize(self, *args, **kwargs):
+        nonlocal resize_calls
+        resize_calls += 1
+        return original_resize(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", counting_resize)
+    convert_sheet(src, out, bg_mode="none", no_upscale=True)
+    assert resize_calls == 0
+
+
+def test_detect_bg_color_auto_samples_top_left_across_modes():
+    rgba_img = Image.new("RGBA", (8, 8), (12, 34, 56, 128))
+    rgba_img.putpixel((7, 7), (200, 200, 200, 255))
+    rgba_bg = detect_bg_color(rgba_img, "auto")
+    assert rgba_bg is not None
+    assert rgba_bg.dtype == np.uint8
+    assert rgba_bg.shape == (3,)
+    assert tuple(rgba_bg) == (12, 34, 56)
+
+    rgb_img = Image.new("RGB", (8, 8), (78, 90, 123))
+    rgb_img.putpixel((4, 4), (1, 2, 3))
+    rgb_bg = detect_bg_color(rgb_img, "auto")
+    assert rgb_bg is not None
+    assert rgb_bg.dtype == np.uint8
+    assert rgb_bg.shape == (3,)
+    assert tuple(rgb_bg) == (78, 90, 123)
+
+    palette_img = Image.new("P", (8, 8), 1)
+    palette = [0] * (256 * 3)
+    palette[3:6] = [17, 142, 233]
+    palette_img.putpalette(palette)
+    p_bg = detect_bg_color(palette_img, "auto")
+    assert p_bg is not None
+    assert p_bg.dtype == np.uint8
+    assert p_bg.shape == (3,)
+    assert tuple(p_bg) == (17, 142, 233)
+
+    gray_img = Image.new("L", (8, 8), 164)
+    gray_img.putpixel((3, 3), 20)
+    l_bg = detect_bg_color(gray_img, "auto")
+    assert l_bg is not None
+    assert l_bg.dtype == np.uint8
+    assert l_bg.shape == (3,)
+    assert tuple(l_bg) == (164, 164, 164)
+
+
+def _reference_bfs_exterior(is_bg: np.ndarray) -> np.ndarray:
+    """Reference 4-connected exterior flood fill using collections.deque."""
+    mask = np.asarray(is_bg, dtype=bool)
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=bool)
+    if h == 0 or w == 0:
+        return visited
+
+    queue: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if mask[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                queue.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if mask[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                queue.append((y, x))
+
+    while queue:
+        cy, cx = queue.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and mask[ny, nx]:
+                visited[ny, nx] = True
+                queue.append((ny, nx))
+    return visited
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        np.zeros((0, 0), dtype=bool),
+        np.zeros((0, 5), dtype=bool),
+        np.zeros((5, 0), dtype=bool),
+        np.array([[True]], dtype=bool),
+        np.array([[False]], dtype=bool),
+        np.array([[True, False, True, True, False]], dtype=bool),
+        np.array([[True], [False], [True], [False]], dtype=bool),
+        np.array([[True, False, True], [False, True, False]], dtype=bool),
+        np.ones((12, 15), dtype=bool),
+        np.zeros((12, 15), dtype=bool),
+    ],
+)
+def test_flood_fill_exterior_fast_paths_and_edge_shapes(mask: np.ndarray):
+    got = _flood_fill_exterior(mask)
+    expected = _reference_bfs_exterior(mask)
+    assert got.dtype == bool
+    assert got.shape == mask.shape
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_flood_fill_exterior_no_border_seeds_interior_only():
+    mask = np.zeros((9, 9), dtype=bool)
+    mask[3:6, 3:6] = True
+    got = _flood_fill_exterior(mask)
+    np.testing.assert_array_equal(got, _reference_bfs_exterior(mask))
+    assert not got.any()
+
+
+def test_flood_fill_exterior_strict_4_connectivity_diagonal_gaps():
+    # Diagonal chain from top-left border into an enclosed interior pocket must NOT leak.
+    mask = np.zeros((7, 7), dtype=bool)
+    mask[0, 0] = True
+    mask[1, 1] = True
+    mask[2, 2] = True
+    mask[3:5, 3:5] = True
+
+    got = _flood_fill_exterior(mask)
+    expected = _reference_bfs_exterior(mask)
+    np.testing.assert_array_equal(got, expected)
+    assert got[0, 0]
+    assert not got[1, 1]
+    assert not got[3, 3]
+
+    # Checkerboard pattern: only border True cells are reachable via 4-connectivity.
+    checker = (np.indices((8, 9)).sum(axis=0) % 2) == 0
+    np.testing.assert_array_equal(_flood_fill_exterior(checker), _reference_bfs_exterior(checker))
+
+
+def test_flood_fill_exterior_interior_hole_and_spiral_corridor():
+    # 1px-wide spiral corridor winding inward from the border, plus a sealed interior hole.
+    mask = np.zeros((13, 13), dtype=bool)
+    mask[0:9, 1] = True
+    mask[8, 1:9] = True
+    mask[2:9, 8] = True
+    mask[2, 3:9] = True
+    mask[2:7, 3] = True
+    mask[6, 3:7] = True
+    mask[4:7, 6] = True
+    # Sealed interior pocket separated from both the spiral and outer borders by foreground walls
+    mask[10, 5:8] = True
+
+    got = _flood_fill_exterior(mask)
+    expected = _reference_bfs_exterior(mask)
+    np.testing.assert_array_equal(got, expected)
+    assert got[4, 6]
+    assert not got[10, 5:8].any()
+
+
+def test_flood_fill_exterior_matches_reference_bfs_on_random_grids():
+    rng = np.random.default_rng(42)
+    for shape in ((5, 5), (17, 23), (32, 16), (64, 48)):
+        for density in (0.15, 0.4, 0.6, 0.85):
+            mask = rng.random(shape) < density
+            got = _flood_fill_exterior(mask)
+            expected = _reference_bfs_exterior(mask)
+            np.testing.assert_array_equal(got, expected)
+
+
+def test_remove_outer_bg_edge_cases_and_diagonal_isolation():
+    bg = np.array([0, 0, 0], dtype=np.uint8)
+
+    # 1x1 background cell -> fully transparent
+    one_bg = Image.new("RGBA", (1, 1), (0, 0, 0, 255))
+    assert remove_outer_bg(one_bg, bg, tolerance=10).getpixel((0, 0))[3] == 0
+
+    # 1x1 foreground cell -> preserved opaque
+    one_fg = Image.new("RGBA", (1, 1), (200, 100, 50, 255))
+    assert remove_outer_bg(one_fg, bg, tolerance=10).getpixel((0, 0))[3] == 255
+
+    # All-background cell -> all transparent
+    all_bg = Image.new("RGBA", (16, 12), (5, 5, 5, 255))
+    arr_all_bg = np.array(remove_outer_bg(all_bg, bg, tolerance=10))
+    assert np.all(arr_all_bg[:, :, 3] == 0)
+
+    # Interior hole touching exterior only diagonally stays opaque, while exterior halo softens
+    arr = np.full((11, 11, 4), (255, 255, 255, 255), dtype=np.uint8)
+    arr[0, :] = (0, 0, 0, 255)
+    arr[-1, :] = (0, 0, 0, 255)
+    arr[:, 0] = (0, 0, 0, 255)
+    arr[:, -1] = (0, 0, 0, 255)
+    # Create a 1px diagonal-only bridge at (1, 1) -> (2, 2) -> (3, 3) into interior hole
+    arr[1, 1] = (255, 255, 255, 255)
+    arr[2, 2] = (0, 0, 0, 255)
+    arr[3:8, 3:8] = (255, 255, 255, 255)
+    arr[5, 5] = (0, 0, 0, 255)
+    # Halo pixel adjacent to exterior border within tolerance + 20 (tolerance=10, dist=20)
+    arr[1, 5] = (20, 20, 20, 255)
+
+    cleaned = np.array(remove_outer_bg(Image.fromarray(arr, mode="RGBA"), bg, tolerance=10))
+    assert cleaned[0, 0, 3] == 0
+    assert cleaned[2, 2, 3] == 255
+    assert cleaned[5, 5, 3] == 255
+    assert 0 < cleaned[1, 5, 3] < 255
+
+
+def test_remove_chroma_green_bg_matches_reference_bfs_on_strip():
+    bg = np.array([2, 250, 4], dtype=np.uint8)
+    arr = np.full((24, 60, 4), (2, 250, 4, 255), dtype=np.uint8)
+    # Two character blocks with a dark-green floor shadow connecting them externally
+    arr[18:22, 6:54] = (18, 60, 0, 255)
+    arr[4:20, 8:24] = (210, 120, 95, 255)
+    arr[4:20, 36:52] = (190, 130, 110, 255)
+    # Enclosed dark-green shadow pixel inside character 1 (not bright green, must stay opaque)
+    arr[10:13, 14:17] = (18, 60, 0, 255)
+    # Enclosed bright chroma-green pixel inside character 2 (cleared by global is_green_bg)
+    arr[10:12, 42:44] = (5, 245, 5, 255)
+
+    img = Image.fromarray(arr, mode="RGBA")
+    cleaned = np.array(_remove_chroma_green_bg(img, bg, tolerance=55))
+
+    # Exterior green & exterior floor shadow cleared
+    assert cleaned[0, 0, 3] == 0
+    assert cleaned[20, 30, 3] == 0
+    # Enclosed dark-green interior pixel preserved (4-connected exterior only)
+    assert cleaned[11, 15, 3] == 255
+    # Enclosed bright chroma-green pixel cleared by is_green_bg step
+    assert cleaned[10, 42, 3] == 0
+    # Character body preserved
+    assert cleaned[8, 12, 3] == 255
+    assert cleaned[8, 40, 3] == 255
+
