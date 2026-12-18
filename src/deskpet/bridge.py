@@ -6,6 +6,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -35,6 +36,22 @@ MAX_HEALTH_RESPONSE_BYTES = 16384
 DEFAULT_REQUEST_TIMEOUT_S = 5.0
 MAX_CONCURRENT_REQUESTS = 32
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_FRAME_ANCESTORS = (
+    "'self'",
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "http://[::1]:*",
+    "https://127.0.0.1:*",
+    "https://localhost:*",
+    "https://[::1]:*",
+    "vscode-webview:",
+    "vscode-file:",
+    "antigravity:",
+)
+_FRAME_ANCESTOR_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:$")
+_FRAME_ANCESTOR_ORIGIN_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::(?P<port>\d{1,5}|\*))?$"
+)
 _HTML_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
@@ -46,6 +63,25 @@ _HTML_CSP = (
     "form-action 'self'"
 )
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
+def _is_valid_frame_ancestor_token(entry: str) -> bool:
+    """Return True if entry is a safe CSP frame-ancestors scheme or origin source."""
+    if not entry or entry == "*" or ";" in entry or "," in entry:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in entry):
+        return False
+    if _FRAME_ANCESTOR_SCHEME_RE.match(entry):
+        return entry.lower() not in ("http:", "https:")
+    match = _FRAME_ANCESTOR_ORIGIN_RE.match(entry)
+    if not match:
+        return False
+    port = match.group("port")
+    if port is not None and port != "*":
+        port_num = int(port)
+        if not 1 <= port_num <= 65535:
+            return False
+    return True
 
 
 def _write_bridge_token(path: Path, token: str) -> None:
@@ -143,6 +179,23 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             file=sys.stderr,
         )
 
+    def _html_csp(self) -> str:
+        ancestors = list(_DEFAULT_FRAME_ANCESTORS)
+        raw_extra = os.environ.get("DESKPET_FRAME_ANCESTORS", "")
+        if raw_extra:
+            for token in raw_extra.split(" "):
+                if not token:
+                    continue
+                if not _is_valid_frame_ancestor_token(token):
+                    print(
+                        f"deskpet http: ignoring invalid DESKPET_FRAME_ANCESTORS token: {token!r}",
+                        file=sys.stderr,
+                    )
+                    continue
+                if token not in ancestors:
+                    ancestors.append(token)
+        return f"{_HTML_CSP}; frame-ancestors {' '.join(ancestors)}"
+
     def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
         media_type = content_type.split(";", 1)[0].strip().lower()
         is_html = media_type == "text/html"
@@ -154,7 +207,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if not is_html:
             self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", _HTML_CSP if is_html else _API_CSP)
+        self.send_header("Content-Security-Policy", self._html_csp() if is_html else _API_CSP)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
@@ -216,8 +269,9 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         hostname = (parsed.hostname or "").lower()
         if hostname not in _LOOPBACK_HOSTS:
             return False
+        default_port = 443 if parsed.scheme == "https" else 80
         try:
-            port = parsed.port if parsed.port is not None else 80
+            port = parsed.port if parsed.port is not None else default_port
         except ValueError:
             return False
         return port == expected_port
