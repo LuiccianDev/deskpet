@@ -275,24 +275,7 @@
     color: var(--muted);
   }
 
-  .select-wrap {
-    position: relative;
-  }
-
-  .select-wrap::after {
-    content: "";
-    position: absolute;
-    right: 10px;
-    top: 50%;
-    width: 6px;
-    height: 6px;
-    border-right: 1.5px solid var(--muted);
-    border-bottom: 1.5px solid var(--muted);
-    transform: translateY(-65%) rotate(45deg);
-    pointer-events: none;
-  }
-
-  select, input[type="text"], button {
+  input[type="text"], button {
     font: inherit;
     color: var(--ink);
     background: var(--surface);
@@ -302,28 +285,344 @@
     transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
   }
 
-  select {
-    width: 100%;
-    appearance: none;
-    -webkit-appearance: none;
-    padding: 6px 28px 6px 10px;
-    cursor: pointer;
-  }
-
-  select:hover, input[type="text"]:hover {
+  input[type="text"]:hover {
     border-color: var(--border-strong);
   }
 
-  select:focus, input[type="text"]:focus {
+  input[type="text"]:focus {
     border-color: var(--ide-accent);
   }
 
-  .pet-meta {
-    font-size: 11px;
-    color: var(--dim);
+  .pet-strip {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 2px 1px 5px;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--border-strong) 70%, transparent) transparent;
+  }
+
+  .pet-strip::-webkit-scrollbar {
+    height: 3px;
+  }
+
+  .pet-strip::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--border-strong) 75%, transparent);
+    border-radius: 999px;
+  }
+
+  .pet-card {
+    flex: 0 0 68px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 4px 5px;
+    border-radius: 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+
+  .pet-card:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .pet-card.active {
+    background: color-mix(in srgb, var(--ide-accent) 14%, var(--surface));
+    border-color: var(--ide-accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--ide-accent) 32%, transparent);
+  }
+
+  .pet-thumb {
+    width: 44px;
+    height: 44px;
+    display: block;
+    image-rendering: auto;
+    pointer-events: none;
+  }
+
+  .pet-name {
+    width: 100%;
+    font-size: 10px;
+    color: var(--muted);
+    text-align: center;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .pet-card.active .pet-name {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pet-active-pill {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 120px;
+  }
+
+  .widget-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .panel-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    display: grid;
+    gap: 8px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ghost-link,
+  .widget-swap {
+    background: transparent;
+    border: none;
+    padding: 1px 5px;
+    font-size: 10px;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: var(--radius);
+  }
+
+  .widget-swap {
+    font-size: 11px;
+    line-height: 1;
+    color: var(--dim);
+  }
+
+  .ghost-link:hover,
+  .widget-swap:hover {
+    color: var(--ink);
+    background: var(--surface-hover);
+  }
+
+  .ghost-link[hidden] {
+    display: none;
+  }
+
+  .focus-main {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .focus-time {
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+
+  .focus-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .focus-start {
+    padding: 4px 11px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--ide-accent);
+    color: var(--accent-ink);
+    border-color: var(--ide-accent);
+    cursor: pointer;
+  }
+
+  .focus-start:hover {
+    filter: brightness(1.08);
+  }
+
+  .focus-start.running {
+    background: var(--surface-hover);
+    color: var(--ink);
+    border-color: var(--border-strong);
+  }
+
+  .focus-start.running:hover {
+    filter: none;
+  }
+
+  .focus-reset {
+    padding: 4px 7px;
+    font-size: 11px;
+    color: var(--muted);
+    background: transparent;
+    border-color: transparent;
+    cursor: pointer;
+  }
+
+  .focus-reset:hover {
+    color: var(--ink);
+    background: var(--surface-hover);
+    border-color: var(--border);
+  }
+
+  .focus-presets {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .focus-presets button {
+    padding: 3px 8px;
+    font-size: 10px;
+    border-radius: 999px;
+    color: var(--muted);
+    background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+    cursor: pointer;
+  }
+
+  .focus-presets button:hover {
+    color: var(--ink);
+    border-color: var(--border-strong);
+  }
+
+  .focus-presets button.active {
+    background: color-mix(in srgb, var(--ide-accent) 18%, var(--surface));
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--ide-accent) 60%, var(--border));
+    font-weight: 500;
+  }
+
+  .focus-track {
+    height: 3px;
+    width: 100%;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg) 70%, var(--border));
+    overflow: hidden;
+  }
+
+  .focus-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--ide-accent);
+    transition: width 220ms linear;
+  }
+
+  .task-list {
+    display: grid;
+    gap: 4px;
+    max-height: 116px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  .task-empty {
+    font-size: 11px;
+    color: var(--dim);
+    padding: 2px 0;
+  }
+
+  .task-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 4px;
+    border-radius: var(--radius);
+  }
+
+  .task-item:hover {
+    background: var(--surface-hover);
+  }
+
+  .task-item input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--ide-accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .task-text {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .task-item.done .task-text {
+    color: var(--dim);
+    text-decoration: line-through;
+  }
+
+  .task-del {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--dim);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    flex-shrink: 0;
+  }
+
+  .task-item:hover .task-del,
+  .task-del:focus-visible {
+    opacity: 1;
+  }
+
+  .task-del:hover {
+    color: var(--ink);
+  }
+
+  .task-form input {
+    width: 100%;
+    padding: 5px 8px;
+    font-size: 11px;
+    background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+    border-style: dashed;
+  }
+
+  .task-form input::placeholder {
+    color: var(--dim);
   }
 
   .grid-3 {
@@ -360,43 +659,11 @@
     font-weight: 500;
   }
 
-  details.more {
+  .stage-divider {
     border-top: 1px solid var(--border);
-    padding-top: 8px;
-  }
-
-  details.more summary {
-    list-style: none;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  details.more summary::-webkit-details-marker {
-    display: none;
-  }
-
-  details.more summary:hover {
-    color: var(--ink);
-  }
-
-  details.more summary::after {
-    content: "+";
-    font-size: 13px;
-    line-height: 1;
-    color: var(--dim);
-  }
-
-  details.more[open] summary::after {
-    content: "\2212";
-  }
-
-  details.more .grid-3 {
-    margin-top: 8px;
+    padding-top: 10px;
+    display: grid;
+    gap: 12px;
   }
 
   .msg-form {
@@ -434,6 +701,128 @@
   .msg-form button:hover {
     color: var(--ink);
     background: var(--surface-hover);
+  }
+
+  .cmd-wrap {
+    position: relative;
+    display: grid;
+    gap: 6px;
+  }
+
+  .reminder-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+    font-size: 10.5px;
+    line-height: 1.25;
+  }
+
+  .reminder-bar[hidden] {
+    display: none;
+  }
+
+  .reminder-time {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .reminder-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+  }
+
+  .reminder-count {
+    font-size: 9.5px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .reminder-cancel {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .reminder-cancel:hover {
+    color: var(--ink);
+    background: transparent;
+  }
+
+  .cmd-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 4px);
+    z-index: 20;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px;
+    display: grid;
+    gap: 2px;
+    max-height: 168px;
+    overflow-y: auto;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  }
+
+  .cmd-menu[hidden] {
+    display: none;
+  }
+
+  .cmd-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .cmd-item:hover,
+  .cmd-item.selected {
+    background: var(--surface-hover);
+  }
+
+  .cmd-name {
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+
+  .cmd-item.selected .cmd-name {
+    color: var(--accent);
+  }
+
+  .cmd-desc {
+    color: var(--muted);
+    font-size: 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .backdrop-row {
@@ -562,24 +951,30 @@
   }
 
   .depth-control {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    justify-content: flex-end;
+    display: grid;
+    gap: 5px;
+    padding-top: 2px;
   }
 
   .depth-control[hidden] {
     display: none;
   }
 
-  .depth-control span {
+  .depth-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     font-size: 10px;
     color: var(--muted);
   }
 
+  .depth-pct {
+    font-variant-numeric: tabular-nums;
+    color: var(--dim);
+  }
+
   .depth-control input[type="range"] {
-    width: 86px;
+    width: 100%;
     height: 4px;
     accent-color: var(--ide-accent);
     cursor: pointer;
@@ -649,80 +1044,136 @@
   <div class="body">
     <div id="panel-control" class="tab-panel" role="tabpanel">
       <div class="section">
-        <label class="label" for="pet-select">Companion</label>
-        <div class="select-wrap">
-          <select id="pet-select" aria-label="Select pet"></select>
+        <div class="section-head">
+          <span class="label">Companions</span>
+          <span id="pet-active-pill" class="pet-active-pill"></span>
         </div>
-        <div id="pet-meta" class="pet-meta"></div>
+        <div id="pet-strip" class="pet-strip" role="listbox" aria-label="Select pet"></div>
       </div>
 
+      <div id="widget-stack" class="widget-stack">
+        <div id="focus-card" class="panel-card" data-widget="focus">
+          <div class="card-head">
+            <span class="label">Focus timer</span>
+            <div class="card-actions">
+              <button id="focus-mute" class="ghost-link" type="button" title="Toggle completion chime">Sound on</button>
+              <button class="widget-swap" type="button" title="Swap widget order" aria-label="Swap widget order">⇅</button>
+            </div>
+          </div>
+          <div class="focus-main">
+            <span id="focus-time" class="focus-time">25:00</span>
+            <div class="focus-controls">
+              <button id="focus-toggle" class="focus-start" type="button">Start</button>
+              <button id="focus-reset" class="focus-reset" type="button" title="Reset timer">Reset</button>
+            </div>
+          </div>
+          <div id="focus-presets" class="focus-presets">
+            <button type="button" data-preset="focus25" class="active">25m</button>
+            <button type="button" data-preset="focus50">50m</button>
+            <button type="button" data-preset="break5">5m break</button>
+          </div>
+          <div class="focus-track" aria-hidden="true">
+            <div id="focus-fill" class="focus-fill"></div>
+          </div>
+        </div>
+
+        <div id="tasks-card" class="panel-card" data-widget="tasks">
+          <div class="card-head">
+            <span class="label">Quick tasks</span>
+            <div class="card-actions">
+              <button id="tasks-clear" class="ghost-link" type="button" hidden>Clear done</button>
+              <button class="widget-swap" type="button" title="Swap widget order" aria-label="Swap widget order">⇅</button>
+            </div>
+          </div>
+          <div id="task-list" class="task-list"></div>
+          <form id="task-form" class="task-form">
+            <input id="task-input" type="text" maxlength="64" placeholder="+ Add task..." autocomplete="off">
+          </form>
+        </div>
+      </div>
+
+      <div class="cmd-wrap">
+        <div id="reminder-bar" class="reminder-bar" hidden>
+          <span id="reminder-time" class="reminder-time">00:00</span>
+          <span id="reminder-text" class="reminder-text"></span>
+          <span id="reminder-count" class="reminder-count" hidden></span>
+          <button id="reminder-cancel" class="reminder-cancel" type="button" title="Cancel reminder" aria-label="Cancel reminder">×</button>
+        </div>
+        <div id="cmd-menu" class="cmd-menu" role="listbox" aria-label="Quick commands" hidden></div>
+        <form id="msg-form" class="msg-form">
+          <input id="msg-input" type="text" maxlength="80" placeholder="Type /cmd, 15m reminder, or bubble..." autocomplete="off">
+          <button type="submit" title="Run or send">↵</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="panel-appearance" class="tab-panel" role="tabpanel" hidden>
       <div class="section">
         <span class="label">Behavior</span>
         <div id="state-buttons" class="grid-3"></div>
       </div>
 
-      <form id="msg-form" class="msg-form">
-        <input id="msg-input" type="text" maxlength="48" placeholder="Send bubble message..." autocomplete="off">
-        <button type="submit" title="Send">↵</button>
-      </form>
-
-      <details class="more">
-        <summary>More actions</summary>
+      <div class="section">
+        <span class="label">More actions</span>
         <div id="action-buttons" class="grid-3"></div>
-      </details>
-    </div>
-
-    <div id="panel-appearance" class="tab-panel" role="tabpanel" hidden>
-      <div class="section">
-        <span class="label">Palette</span>
-        <div id="palette-modes" class="grid-3">
-          <button type="button" data-palette="character" title="Colors sampled from active companion">Character</button>
-          <button type="button" data-palette="ide" title="Harmonized with active Antigravity theme">IDE Theme</button>
-          <button type="button" data-palette="custom" title="Define your own 3-color palette">Custom</button>
-        </div>
       </div>
 
-      <div id="custom-palette" class="custom-palette" hidden>
-        <div class="custom-head">
-          <span>Custom colors</span>
-          <button id="copy-char-palette" type="button">Match Pet</button>
-        </div>
-        <div class="custom-swatches">
-          <label class="color-chip" title="Horizon glow">
-            <input id="custom-c1" type="color" value="#4da8da">
-            <span id="hex-c1">#4da8da</span>
-          </label>
-          <label class="color-chip" title="Mid dune">
-            <input id="custom-c2" type="color" value="#7aa2f7">
-            <span id="hex-c2">#7aa2f7</span>
-          </label>
-          <label class="color-chip" title="Foreground dune">
-            <input id="custom-c3" type="color" value="#2e3440">
-            <span id="hex-c3">#2e3440</span>
-          </label>
-        </div>
-      </div>
-
-      <div class="section">
-        <span class="label">Backdrop</span>
-        <div id="backdrop-modes" class="backdrop-row">
-          <button type="button" data-backdrop="aurora">Aurora</button>
-          <button type="button" data-backdrop="glow">Glow</button>
-          <button type="button" data-backdrop="solid">Solid</button>
-          <label class="color-chip" title="Stage base color">
-            <input id="bg-color" type="color" value="#18191c" aria-label="Background color">
-          </label>
-        </div>
-
-        <div class="bg-presets">
-          <div class="bg-dots" aria-label="Background presets">
-            <button type="button" class="bg-dot ide-dot" data-bg="auto" title="Sync with Antigravity theme">IDE</button>
-            <button type="button" class="bg-dot" data-bg="#090a0e" style="background:#090a0e" title="Void"></button>
-            <button type="button" class="bg-dot" data-bg="#14161d" style="background:#14161d" title="Slate"></button>
-            <button type="button" class="bg-dot" data-bg="#1b1826" style="background:#1b1826" title="Dusk"></button>
+      <div class="stage-divider">
+        <div class="section">
+          <span class="label">Palette</span>
+          <div id="palette-modes" class="grid-3">
+            <button type="button" data-palette="character" title="Colors sampled from active companion">Character</button>
+            <button type="button" data-palette="ide" title="Harmonized with active Antigravity theme">IDE Theme</button>
+            <button type="button" data-palette="custom" title="Define your own 3-color palette">Custom</button>
           </div>
+        </div>
+
+        <div id="custom-palette" class="custom-palette" hidden>
+          <div class="custom-head">
+            <span>Custom colors</span>
+            <button id="copy-char-palette" type="button">Match Pet</button>
+          </div>
+          <div class="custom-swatches">
+            <label class="color-chip" title="Horizon glow">
+              <input id="custom-c1" type="color" value="#4da8da">
+              <span id="hex-c1">#4da8da</span>
+            </label>
+            <label class="color-chip" title="Mid dune">
+              <input id="custom-c2" type="color" value="#7aa2f7">
+              <span id="hex-c2">#7aa2f7</span>
+            </label>
+            <label class="color-chip" title="Foreground dune">
+              <input id="custom-c3" type="color" value="#2e3440">
+              <span id="hex-c3">#2e3440</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="section">
+          <span class="label">Backdrop</span>
+          <div id="backdrop-modes" class="backdrop-row">
+            <button type="button" data-backdrop="aurora">Aurora</button>
+            <button type="button" data-backdrop="glow">Glow</button>
+            <button type="button" data-backdrop="solid">Solid</button>
+            <label class="color-chip" title="Stage base color">
+              <input id="bg-color" type="color" value="#18191c" aria-label="Background color">
+            </label>
+          </div>
+
+          <div class="bg-presets">
+            <div class="bg-dots" aria-label="Background presets">
+              <button type="button" class="bg-dot ide-dot" data-bg="auto" title="Sync with Antigravity theme">IDE</button>
+              <button type="button" class="bg-dot" data-bg="#090a0e" style="background:#090a0e" title="Void"></button>
+              <button type="button" class="bg-dot" data-bg="#14161d" style="background:#14161d" title="Slate"></button>
+              <button type="button" class="bg-dot" data-bg="#1b1826" style="background:#1b1826" title="Dusk"></button>
+            </div>
+          </div>
+
           <label id="depth-control" class="depth-control">
-            <span>Glow</span>
+            <div class="depth-head">
+              <span>Glow intensity</span>
+              <span id="depth-pct" class="depth-pct">70%</span>
+            </div>
             <input id="depth-range" type="range" min="30" max="150" value="105">
           </label>
         </div>
@@ -742,14 +1193,33 @@ const canvas = document.getElementById('pet');
 const ctx = canvas.getContext('2d');
 const bubble = document.getElementById('bubble');
 const badge = document.getElementById('desktop-badge');
-const petSelect = document.getElementById('pet-select');
-const petMeta = document.getElementById('pet-meta');
+const petStrip = document.getElementById('pet-strip');
+const petActivePill = document.getElementById('pet-active-pill');
+const widgetStack = document.getElementById('widget-stack');
+const focusCard = document.getElementById('focus-card');
+const tasksCard = document.getElementById('tasks-card');
 const stateButtons = document.getElementById('state-buttons');
 const actionButtons = document.getElementById('action-buttons');
 const launchBtn = document.getElementById('launch-btn');
 const roamingNote = document.getElementById('roaming-note');
 const msgForm = document.getElementById('msg-form');
 const msgInput = document.getElementById('msg-input');
+const cmdMenu = document.getElementById('cmd-menu');
+const reminderBar = document.getElementById('reminder-bar');
+const reminderTimeEl = document.getElementById('reminder-time');
+const reminderTextEl = document.getElementById('reminder-text');
+const reminderCountEl = document.getElementById('reminder-count');
+const reminderCancelBtn = document.getElementById('reminder-cancel');
+const focusTimeEl = document.getElementById('focus-time');
+const focusToggleBtn = document.getElementById('focus-toggle');
+const focusResetBtn = document.getElementById('focus-reset');
+const focusMuteBtn = document.getElementById('focus-mute');
+const focusFillEl = document.getElementById('focus-fill');
+const taskListEl = document.getElementById('task-list');
+const taskForm = document.getElementById('task-form');
+const taskInput = document.getElementById('task-input');
+const tasksClearBtn = document.getElementById('tasks-clear');
+const depthPct = document.getElementById('depth-pct');
 const dotC1 = document.getElementById('dot-c1');
 const dotC2 = document.getElementById('dot-c2');
 const dotC3 = document.getElementById('dot-c3');
@@ -861,11 +1331,13 @@ let lastThemeKey = '';
 const sheet = new Image();
 let config = {cellWidth: 192, cellHeight: 208, gridCols: 8, states: {}};
 let loadedPetId = '';
+let activePetId = '';
 let loaded = false;
 let currentState = 'idle';
 let desktopRunning = false;
 let agentBusy = false;
 let petsById = new Map();
+const thumbCache = new Map();
 let elapsed = 0;
 let prevTime = null;
 let prevCell = null;
@@ -1051,10 +1523,13 @@ function applyStageUI() {
 
   bgColorInput.value = stageBg;
   depthRange.value = String(prefs.depth);
+  if (depthPct) {
+    depthPct.textContent = `${Math.round((prefs.depth / 150) * 100)}%`;
+  }
   depthControl.hidden = prefs.backdropMode === 'solid';
 
   stage.dataset.backdrop = prefs.backdropMode;
-  stage.classList.toggle('static-glow', prefs.backdropMode === 'glow' || (prefs.backdropMode === 'aurora' && !renderAmbient));
+  stage.classList.toggle('static-glow', prefs.backdropMode !== 'solid' && !renderAmbient);
 }
 
 function initAmbientGL() {
@@ -1085,6 +1560,7 @@ function initAmbientGL() {
     uniform float u_intensity;
     uniform float u_spread;
     uniform float u_aspect;
+    uniform float u_mode;
     uniform vec3 u_base;
     uniform vec3 u_c1;
     uniform vec3 u_c2;
@@ -1093,7 +1569,7 @@ function initAmbientGL() {
     float plume(float sx, float y, float cx, float width, float reach) {
       float dx = sx - cx;
       float bell = exp(-(dx * dx) / max(0.018, width * width));
-      float h = max(0.06, reach * (0.40 + 0.60 * bell));
+      float h = max(0.06, reach * (0.42 + 0.58 * bell));
       float vert = exp(-max(0.0, y) / h);
       return bell * vert;
     }
@@ -1107,33 +1583,47 @@ function initAmbientGL() {
     void main() {
       vec2 uv = v_uv;
       float t = u_time;
-      float sway = u_drift * 0.16;
-
+      float sway = u_drift * 0.14;
       float aspectComp = mix(1.0, clamp(u_aspect / 1.55, 0.85, 2.35), 0.68);
       float sx = (uv.x - 0.5) * aspectComp;
+      vec3 radiance;
 
-      float cx1 = -0.26 + 0.12 * sin(t * 0.55 + sway);
-      float cx2 = 0.01 + 0.14 * cos(t * 0.42 - sway * 0.8);
-      float cx3 = 0.27 + 0.12 * sin(t * 0.66 + 1.5 + sway * 1.1);
+      if (u_mode > 0.5) {
+        float breathe = 0.93 + 0.07 * sin(t * 0.72);
+        vec2 p = vec2(sx, (uv.y - 0.44) * 1.15);
+        float rCore = exp(-dot(p, p) / (0.16 * u_spread));
+        vec2 pL = vec2(sx + 0.24 - 0.03 * sin(t * 0.45), (uv.y - 0.28) * 1.25);
+        vec2 pR = vec2(sx - 0.24 + 0.03 * cos(t * 0.52), (uv.y - 0.30) * 1.25);
+        float g1 = exp(-dot(pL, pL) / (0.18 * u_spread));
+        float g3 = exp(-dot(pR, pR) / (0.18 * u_spread));
+        float floorWash = exp(-uv.y * 5.2) * exp(-(sx * sx) / 0.36) * 0.34;
+        vec3 halo = u_c2 * rCore * 0.58 + u_c1 * g1 * 0.42 + u_c3 * g3 * 0.42;
+        vec3 wash = mix(u_c2, vec3(1.0), 0.10) * floorWash;
+        radiance = (halo + wash) * u_intensity * breathe * 0.84;
+      } else {
+        float cx1 = -0.25 + 0.11 * sin(t * 0.52 + sway);
+        float cx2 = 0.01 + 0.12 * cos(t * 0.40 - sway * 0.8);
+        float cx3 = 0.26 + 0.11 * sin(t * 0.62 + 1.5 + sway * 1.1);
 
-      float wave = 0.022 * sin(sx * 6.5 + t * 0.95 + u_drift)
-                 + 0.014 * cos(sx * 10.5 - t * 0.72);
-      float wy = max(0.0, uv.y - wave * (1.0 - uv.y));
+        float wave = 0.019 * sin(sx * 6.2 + t * 0.90 + u_drift)
+                   + 0.012 * cos(sx * 9.8 - t * 0.68);
+        float wy = max(0.0, uv.y - wave * (1.0 - uv.y));
 
-      float k1 = plume(sx, wy, cx1, 0.26, 0.25 * u_spread);
-      float k2 = plume(sx, wy, cx2, 0.30, 0.32 * u_spread);
-      float k3 = plume(sx, wy, cx3, 0.26, 0.25 * u_spread);
+        float k1 = plume(sx, wy, cx1, 0.27, 0.24 * u_spread);
+        float k2 = plume(sx, wy, cx2, 0.31, 0.30 * u_spread);
+        float k3 = plume(sx, wy, cx3, 0.27, 0.24 * u_spread);
 
-      float rim = exp(-wy * 9.5) * (0.68 + 0.32 * sin(sx * 5.0 + t * 0.8));
-      float sideMask = smoothstep(0.95, 0.18, abs(sx)) * smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
+        float rim = exp(-wy * 10.5) * (0.65 + 0.35 * sin(sx * 4.8 + t * 0.75));
+        float sideMask = smoothstep(0.95, 0.18, abs(sx)) * smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
 
-      vec3 aurora = u_c1 * k1 + u_c2 * k2 + u_c3 * k3;
-      float energy = k1 + k2 + k3;
-      vec3 normTint = aurora / max(0.28, energy);
-      vec3 coreMist = mix(normTint, vec3(1.0), 0.18) * rim * 0.38;
+        vec3 aurora = u_c1 * k1 + u_c2 * k2 + u_c3 * k3;
+        float energy = k1 + k2 + k3;
+        vec3 normTint = aurora / max(0.32, energy);
+        vec3 coreMist = mix(normTint, vec3(1.0), 0.12) * rim * 0.24;
+        radiance = (aurora * 0.74 + coreMist) * u_intensity * (0.44 + 0.56 * sideMask);
+      }
 
-      vec3 radiance = (aurora * 0.96 + coreMist) * u_intensity * (0.42 + 0.58 * sideMask);
-      vec3 color = 1.0 - (1.0 - u_base) * exp(-radiance * 1.38);
+      vec3 color = 1.0 - (1.0 - u_base) * exp(-radiance * 1.18);
       float dither = (hash12(gl_FragCoord.xy) - 0.5) / 255.0;
       gl_FragColor = vec4(clamp(color + dither, 0.0, 1.0), 1.0);
     }
@@ -1170,6 +1660,7 @@ function initAmbientGL() {
     intensity: gl.getUniformLocation(prog, 'u_intensity'),
     spread: gl.getUniformLocation(prog, 'u_spread'),
     aspect: gl.getUniformLocation(prog, 'u_aspect'),
+    mode: gl.getUniformLocation(prog, 'u_mode'),
     base: gl.getUniformLocation(prog, 'u_base'),
     c1: gl.getUniformLocation(prog, 'u_c1'),
     c2: gl.getUniformLocation(prog, 'u_c2'),
@@ -1190,13 +1681,14 @@ function initAmbientGL() {
   };
 
   function drawCurrent() {
-    if (contextLost || prefs.backdropMode !== 'aurora') return;
+    if (contextLost || prefs.backdropMode === 'solid') return;
     const aspect = glCanvas.width / Math.max(1, glCanvas.height);
     gl.uniform1f(loc.time, shaderTime);
     gl.uniform1f(loc.drift, driftPhase);
     gl.uniform1f(loc.intensity, cur.intensity);
     gl.uniform1f(loc.spread, cur.spread);
     gl.uniform1f(loc.aspect, aspect);
+    gl.uniform1f(loc.mode, prefs.backdropMode === 'glow' ? 1.0 : 0.0);
     gl.uniform3fv(loc.base, cur.base);
     gl.uniform3fv(loc.c1, cur.c1);
     gl.uniform3fv(loc.c2, cur.c2);
@@ -1230,7 +1722,7 @@ function initAmbientGL() {
   function lerp(a, b, t) { return a + (b - a) * t; }
 
   return function renderGL(dtSec) {
-    if (contextLost || prefs.backdropMode !== 'aurora') return;
+    if (contextLost || prefs.backdropMode === 'solid') return;
     syncCanvasSize();
     const dyn = STATE_DYNAMICS[currentState] || STATE_DYNAMICS.idle;
     const palette = activePaletteHexes().map(hexToRgb01);
@@ -1296,14 +1788,8 @@ function syncActiveButtons() {
 
 function updatePetMeta(petId) {
   const info = petsById.get(petId);
-  if (!info) {
-    petMeta.textContent = '';
-    return;
-  }
-  const parts = [];
-  if (info.description) parts.push(info.description);
-  if (info.author) parts.push(`by ${info.author}`);
-  petMeta.textContent = parts.join(' \u00b7 ');
+  petActivePill.textContent = info ? info.displayName : '';
+  petActivePill.hidden = !info;
 }
 
 async function loadConfig() {
@@ -1396,20 +1882,18 @@ async function pollStatus(force = false) {
       if (petKey !== lastPetKey) {
         lastPetKey = petKey;
         petsById = new Map(data.pets.map((p) => [p.id, p]));
-        petSelect.innerHTML = '';
-        for (const p of data.pets) {
-          petSelect.add(new Option(p.displayName, p.id));
-        }
+        renderPetStrip(data.pets);
       }
     }
 
     const snap = data.snapshot || {};
     agentBusy = Boolean(snap.agentBusy);
 
-    const validIds = Array.from(petSelect.options, (o) => o.value);
+    const validIds = Array.from(petsById.keys());
     const activePet = validIds.includes(snap.petId) ? snap.petId : (validIds[0] || '');
     if (activePet) {
-      petSelect.value = activePet;
+      activePetId = activePet;
+      syncActivePetCard();
       setSprite(activePet);
       updatePetMeta(activePet);
     }
@@ -1432,12 +1916,82 @@ async function pollStatus(force = false) {
   }
 }
 
-petSelect.addEventListener('change', () => {
-  const petId = petSelect.value;
+function drawPetThumb(thumbCanvas, img) {
+  const tctx = thumbCanvas.getContext('2d');
+  if (!tctx || !img.complete || img.naturalWidth <= 0) return;
+  const cw = Math.min(img.naturalWidth, config.cellWidth || 192);
+  const ch = Math.min(img.naturalHeight, config.cellHeight || 208);
+  const cropH = Math.min(ch, Math.round(cw * 0.92));
+  tctx.clearRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+  tctx.drawImage(img, 0, 0, cw, cropH, 0, 0, thumbCanvas.width, thumbCanvas.height);
+}
+
+function loadPetThumb(petId, thumbCanvas) {
+  let img = thumbCache.get(petId);
+  if (!img) {
+    img = new Image();
+    img.src = `/api/sprite/${encodeURIComponent(petId)}`;
+    thumbCache.set(petId, img);
+  }
+  if (img.complete && img.naturalWidth > 0) {
+    drawPetThumb(thumbCanvas, img);
+  } else {
+    img.addEventListener('load', () => drawPetThumb(thumbCanvas, img), {once: true});
+  }
+}
+
+function syncActivePetCard() {
+  for (const card of petStrip.querySelectorAll('.pet-card')) {
+    const isActive = card.dataset.petId === activePetId;
+    card.classList.toggle('active', isActive);
+    card.setAttribute('aria-selected', String(isActive));
+  }
+}
+
+function selectPet(petId) {
+  if (!petId || !petsById.has(petId)) return;
+  activePetId = petId;
+  syncActivePetCard();
   setSprite(petId);
   updatePetMeta(petId);
   postMutation('/api/character', {petId});
-});
+}
+
+function renderPetStrip(pets) {
+  petStrip.innerHTML = '';
+  for (const p of pets) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'pet-card';
+    card.dataset.petId = p.id;
+    card.setAttribute('role', 'option');
+    card.setAttribute('aria-selected', String(p.id === activePetId));
+    card.title = p.displayName;
+
+    const thumb = document.createElement('canvas');
+    thumb.className = 'pet-thumb';
+    thumb.width = 88;
+    thumb.height = 88;
+    thumb.setAttribute('aria-hidden', 'true');
+    loadPetThumb(p.id, thumb);
+
+    const name = document.createElement('span');
+    name.className = 'pet-name';
+    name.textContent = p.displayName;
+
+    card.append(thumb, name);
+    card.addEventListener('click', () => selectPet(p.id));
+    petStrip.appendChild(card);
+  }
+  syncActivePetCard();
+}
+
+petStrip.addEventListener('wheel', (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && petStrip.scrollWidth > petStrip.clientWidth) {
+    e.preventDefault();
+    petStrip.scrollLeft += e.deltaY;
+  }
+}, {passive: false});
 
 canvas.addEventListener('click', () => {
   if (clickTimer !== null) clearTimeout(clickTimer);
@@ -1459,8 +2013,9 @@ msgForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = msgInput.value.trim();
   if (!text) return;
+  closeCmdMenu();
   msgInput.value = '';
-  await postMutation('/api/state', {state: currentState, message: text});
+  await handleCommandInput(text);
 });
 
 launchBtn.addEventListener('click', () =>
@@ -1561,7 +2116,7 @@ function selectVariantForState(petId, stateKey, trigger) {
 function tick(now) {
   if (!document.hidden) {
     const dtMs = prevTime === null ? 16 : Math.min(80, Math.max(0, now - prevTime));
-    if (renderAmbient && prefs.backdropMode === 'aurora') {
+    if (renderAmbient && prefs.backdropMode !== 'solid') {
       renderAmbient(dtMs / 1000);
     }
 
@@ -1599,6 +2154,693 @@ function tick(now) {
   }
   requestAnimationFrame(tick);
 }
+
+const FOCUS_KEY = 'deskpet.focusTimer.v1';
+const FOCUS_PRESETS = {
+  focus25: {ms: 25 * 60 * 1000, label: '25m', isBreak: false},
+  focus50: {ms: 50 * 60 * 1000, label: '50m', isBreak: false},
+  break5:  {ms: 5 * 60 * 1000,  label: '5m break', isBreak: true},
+};
+
+function loadFocusState() {
+  const def = {
+    preset: 'focus25',
+    durationMs: FOCUS_PRESETS.focus25.ms,
+    remainingMs: FOCUS_PRESETS.focus25.ms,
+    running: false,
+    endTime: null,
+    muted: false,
+  };
+  try {
+    const raw = localStorage.getItem(FOCUS_KEY);
+    if (!raw) return def;
+    const parsed = JSON.parse(raw);
+    const key = parsed.preset in FOCUS_PRESETS ? parsed.preset : 'focus25';
+    const dur = FOCUS_PRESETS[key].ms;
+    const state = {
+      preset: key,
+      durationMs: dur,
+      remainingMs: typeof parsed.remainingMs === 'number' && parsed.remainingMs > 0 ? Math.min(dur, parsed.remainingMs) : dur,
+      running: Boolean(parsed.running),
+      endTime: typeof parsed.endTime === 'number' ? parsed.endTime : null,
+      muted: Boolean(parsed.muted),
+    };
+    if (state.running && state.endTime) {
+      const left = state.endTime - Date.now();
+      if (left > 0) {
+        state.remainingMs = Math.min(dur, left);
+      } else {
+        state.running = false;
+        state.endTime = null;
+        state.remainingMs = dur;
+      }
+    }
+    return state;
+  } catch {
+    return def;
+  }
+}
+
+const focusState = loadFocusState();
+
+function saveFocusState() {
+  try {
+    localStorage.setItem(FOCUS_KEY, JSON.stringify(focusState));
+  } catch {
+  }
+}
+
+function playFocusChime() {
+  if (focusState.muted) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ac = new AudioCtx();
+    const now = ac.currentTime;
+    [523.25, 659.25].forEach((freq, idx) => {
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.26);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.28);
+    });
+    setTimeout(() => ac.close().catch(() => {}), 700);
+  } catch {
+  }
+}
+
+function formatClock(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function renderFocusUI() {
+  const left = focusState.running && focusState.endTime
+    ? Math.max(0, focusState.endTime - Date.now())
+    : focusState.remainingMs;
+  focusTimeEl.textContent = formatClock(left);
+  focusToggleBtn.textContent = focusState.running ? 'Pause' : 'Start';
+  focusToggleBtn.classList.toggle('running', focusState.running);
+  focusMuteBtn.textContent = focusState.muted ? 'Muted' : 'Sound on';
+  const pct = focusState.durationMs > 0
+    ? Math.min(100, Math.max(0, ((focusState.durationMs - left) / focusState.durationMs) * 100))
+    : 0;
+  focusFillEl.style.width = `${pct.toFixed(1)}%`;
+  for (const btn of document.querySelectorAll('#focus-presets [data-preset]')) {
+    btn.classList.toggle('active', btn.dataset.preset === focusState.preset);
+  }
+}
+
+function completeFocusCycle() {
+  const finishedPreset = FOCUS_PRESETS[focusState.preset] || FOCUS_PRESETS.focus25;
+  focusState.running = false;
+  focusState.endTime = null;
+  playFocusChime();
+  if (finishedPreset.isBreak) {
+    focusState.preset = 'focus25';
+    focusState.durationMs = FOCUS_PRESETS.focus25.ms;
+    focusState.remainingMs = FOCUS_PRESETS.focus25.ms;
+    saveFocusState();
+    renderFocusUI();
+    postMutation('/api/state', {state: 'waving', message: 'Break over! Ready?'});
+  } else {
+    focusState.preset = 'break5';
+    focusState.durationMs = FOCUS_PRESETS.break5.ms;
+    focusState.remainingMs = FOCUS_PRESETS.break5.ms;
+    saveFocusState();
+    renderFocusUI();
+    postMutation('/api/state', {state: 'waiting', message: 'Time for a 5m break!'});
+  }
+}
+
+function tickFocus() {
+  if (!focusState.running || !focusState.endTime) return;
+  const left = focusState.endTime - Date.now();
+  if (left <= 0) {
+    completeFocusCycle();
+    return;
+  }
+  focusState.remainingMs = left;
+  renderFocusUI();
+}
+
+focusToggleBtn.addEventListener('click', () => {
+  if (focusState.running) {
+    focusState.remainingMs = focusState.endTime ? Math.max(0, focusState.endTime - Date.now()) : focusState.remainingMs;
+    focusState.running = false;
+    focusState.endTime = null;
+    saveFocusState();
+    renderFocusUI();
+    return;
+  }
+  if (focusState.remainingMs <= 0) {
+    focusState.remainingMs = focusState.durationMs;
+  }
+  focusState.running = true;
+  focusState.endTime = Date.now() + focusState.remainingMs;
+  saveFocusState();
+  renderFocusUI();
+  const meta = FOCUS_PRESETS[focusState.preset] || FOCUS_PRESETS.focus25;
+  if (meta.isBreak) {
+    postMutation('/api/state', {state: 'waiting', message: 'Taking a 5m break~'});
+  } else {
+    postMutation('/api/state', {state: 'coding', message: `Focus ${meta.label}!`});
+  }
+});
+
+focusResetBtn.addEventListener('click', () => {
+  focusState.running = false;
+  focusState.endTime = null;
+  focusState.remainingMs = focusState.durationMs;
+  saveFocusState();
+  renderFocusUI();
+});
+
+focusMuteBtn.addEventListener('click', () => {
+  focusState.muted = !focusState.muted;
+  saveFocusState();
+  renderFocusUI();
+});
+
+for (const btn of document.querySelectorAll('#focus-presets [data-preset]')) {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.preset;
+    if (!(key in FOCUS_PRESETS)) return;
+    focusState.preset = key;
+    focusState.durationMs = FOCUS_PRESETS[key].ms;
+    focusState.remainingMs = FOCUS_PRESETS[key].ms;
+    focusState.running = false;
+    focusState.endTime = null;
+    saveFocusState();
+    renderFocusUI();
+  });
+}
+
+const TASKS_KEY = 'deskpet.quickTasks.v1';
+
+function loadTasks() {
+  try {
+    const raw = localStorage.getItem(TASKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((t) => t && typeof t.text === 'string' && t.text.trim())
+      .slice(0, 30)
+      .map((t, i) => ({id: String(t.id || `t-${i}`), text: t.text.trim().slice(0, 64), done: Boolean(t.done)}));
+  } catch {
+    return [];
+  }
+}
+
+let quickTasks = loadTasks();
+
+function saveTasks() {
+  try {
+    localStorage.setItem(TASKS_KEY, JSON.stringify(quickTasks));
+  } catch {
+  }
+}
+
+function renderTasks() {
+  taskListEl.innerHTML = '';
+  const doneCount = quickTasks.filter((t) => t.done).length;
+  tasksClearBtn.hidden = doneCount === 0;
+  if (quickTasks.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'task-empty';
+    empty.textContent = 'No tasks yet';
+    taskListEl.appendChild(empty);
+    return;
+  }
+  for (const task of quickTasks) {
+    const row = document.createElement('div');
+    row.className = `task-item${task.done ? ' done' : ''}`;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = task.done;
+    cb.setAttribute('aria-label', task.text);
+    cb.addEventListener('change', () => {
+      const wasDone = task.done;
+      task.done = cb.checked;
+      saveTasks();
+      renderTasks();
+      if (!wasDone && task.done) {
+        postMutation('/api/state', {state: 'waving', message: 'Task done!'});
+      }
+    });
+
+    const label = document.createElement('span');
+    label.className = 'task-text';
+    label.textContent = task.text;
+    label.title = task.text;
+    label.addEventListener('click', () => cb.click());
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'task-del';
+    del.textContent = '×';
+    del.title = 'Remove task';
+    del.addEventListener('click', () => {
+      quickTasks = quickTasks.filter((t) => t.id !== task.id);
+      saveTasks();
+      renderTasks();
+    });
+
+    row.append(cb, label, del);
+    taskListEl.appendChild(row);
+  }
+}
+
+function addQuickTask(rawText) {
+  const text = String(rawText || '').trim().slice(0, 64);
+  if (!text) return false;
+  quickTasks.push({id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text, done: false});
+  if (quickTasks.length > 30) quickTasks = quickTasks.slice(-30);
+  saveTasks();
+  renderTasks();
+  taskListEl.scrollTop = taskListEl.scrollHeight;
+  return true;
+}
+
+taskForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!addQuickTask(taskInput.value)) return;
+  taskInput.value = '';
+});
+
+tasksClearBtn.addEventListener('click', () => {
+  quickTasks = quickTasks.filter((t) => !t.done);
+  saveTasks();
+  renderTasks();
+});
+
+const REMINDERS_KEY = 'deskpet.reminders.v1';
+
+function loadReminders() {
+  try {
+    const raw = localStorage.getItem(REMINDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((r) => r && typeof r.text === 'string' && r.text.trim() && Number.isFinite(r.dueAt))
+      .slice(0, 10)
+      .map((r, i) => ({
+        id: String(r.id || `r-${i}`),
+        text: r.text.trim().slice(0, 44),
+        dueAt: Number(r.dueAt),
+      }))
+      .sort((a, b) => a.dueAt - b.dueAt);
+  } catch {
+    return [];
+  }
+}
+
+let reminders = loadReminders();
+
+function saveReminders() {
+  try {
+    localStorage.setItem(REMINDERS_KEY, JSON.stringify(reminders));
+  } catch {
+  }
+}
+
+function parseDurationMs(token) {
+  const m = /^(\d+)([smh])$/i.exec(String(token || '').trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult = unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000;
+  return Math.min(86400000, Math.max(1000, n * mult));
+}
+
+function renderReminderBar() {
+  if (reminders.length === 0) {
+    reminderBar.hidden = true;
+    return;
+  }
+  const next = reminders[0];
+  const left = Math.max(0, next.dueAt - Date.now());
+  reminderTimeEl.textContent = formatClock(left);
+  reminderTextEl.textContent = next.text;
+  reminderTextEl.title = next.text;
+  if (reminders.length > 1) {
+    reminderCountEl.textContent = `+${reminders.length - 1}`;
+    reminderCountEl.hidden = false;
+  } else {
+    reminderCountEl.hidden = true;
+  }
+  reminderBar.hidden = false;
+}
+
+function scheduleReminder(delayMs, rawText) {
+  const text = String(rawText || '').trim().slice(0, 44) || 'Reminder!';
+  reminders.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text,
+    dueAt: Date.now() + delayMs,
+  });
+  reminders.sort((a, b) => a.dueAt - b.dueAt);
+  if (reminders.length > 10) reminders = reminders.slice(0, 10);
+  saveReminders();
+  renderReminderBar();
+  return text;
+}
+
+function tickReminders() {
+  if (reminders.length === 0) return;
+  const now = Date.now();
+  const due = [];
+  while (reminders.length > 0 && reminders[0].dueAt <= now) {
+    due.push(reminders.shift());
+  }
+  if (due.length > 0) {
+    saveReminders();
+    renderReminderBar();
+    playFocusChime();
+    const last = due[due.length - 1];
+    postMutation('/api/state', {state: 'waving', message: `⏰ ${last.text}`.slice(0, 48)});
+    return;
+  }
+  renderReminderBar();
+}
+
+reminderCancelBtn.addEventListener('click', () => {
+  if (reminders.length === 0) return;
+  reminders.shift();
+  saveReminders();
+  renderReminderBar();
+});
+
+const SLASH_COMMANDS = [
+  {name: '/25', desc: 'Start 25m focus', autoRun: true},
+  {name: '/50', desc: 'Start 50m focus', autoRun: true},
+  {name: '/break', desc: 'Start 5m break', autoRun: true},
+  {name: '/pause', desc: 'Pause timer', autoRun: true},
+  {name: '/reset', desc: 'Reset timer', autoRun: true},
+  {name: '/add', insert: '/add ', desc: 'Add quick task', autoRun: false},
+  {name: '/remind', insert: '/remind ', desc: 'Timer (e.g. 15m water)', autoRun: false},
+  {name: '/pet', insert: '/pet ', desc: 'Switch companion', autoRun: false},
+  {name: '/coding', desc: 'Coding state', autoRun: true},
+  {name: '/idle', desc: 'Idle state', autoRun: true},
+  {name: '/review', desc: 'Review state', autoRun: true},
+  {name: '/resting', desc: 'Resting state', autoRun: true},
+  {name: '/scared', desc: 'Scared state', autoRun: true},
+  {name: '/wave', desc: 'Wave hello', autoRun: true},
+  {name: '/happy', desc: 'Happy jump', autoRun: true},
+  {name: '/desktop', desc: 'Release to desktop', autoRun: true},
+  {name: '/dock', desc: 'Return to sidebar', autoRun: true},
+  {name: '/help', desc: 'Show shortcuts', autoRun: true},
+];
+
+const STATE_ALIASES = {
+  idle: 'idle',
+  coding: 'coding',
+  review: 'review',
+  resting: 'waiting',
+  waiting: 'waiting',
+  scared: 'failed',
+  failed: 'failed',
+  wave: 'waving',
+  waving: 'waving',
+  happy: 'jumping',
+  jump: 'jumping',
+  jumping: 'jumping',
+  left: 'running_left',
+  right: 'running_right',
+};
+
+let cmdMatches = [];
+let cmdSelectedIdx = 0;
+
+function closeCmdMenu() {
+  cmdMatches = [];
+  cmdSelectedIdx = 0;
+  cmdMenu.hidden = true;
+  cmdMenu.innerHTML = '';
+}
+
+function applyCmdSelection(item) {
+  if (!item) return;
+  closeCmdMenu();
+  if (item.autoRun) {
+    msgInput.value = '';
+    handleCommandInput(item.name);
+  } else {
+    msgInput.value = item.insert || `${item.name} `;
+    msgInput.focus();
+  }
+}
+
+function renderCmdMenu() {
+  const val = msgInput.value;
+  if (!val.startsWith('/') || val.includes(' ')) {
+    closeCmdMenu();
+    return;
+  }
+  const q = val.toLowerCase();
+  cmdMatches = SLASH_COMMANDS.filter((c) => c.name.startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)));
+  if (cmdMatches.length === 0) {
+    closeCmdMenu();
+    return;
+  }
+  cmdSelectedIdx = Math.min(cmdSelectedIdx, cmdMatches.length - 1);
+  cmdMenu.innerHTML = '';
+  cmdMatches.forEach((item, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cmd-item${idx === cmdSelectedIdx ? ' selected' : ''}`;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(idx === cmdSelectedIdx));
+    const nameEl = document.createElement('span');
+    nameEl.className = 'cmd-name';
+    nameEl.textContent = item.name;
+    const descEl = document.createElement('span');
+    descEl.className = 'cmd-desc';
+    descEl.textContent = item.desc;
+    btn.append(nameEl, descEl);
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      applyCmdSelection(item);
+    });
+    cmdMenu.appendChild(btn);
+  });
+  cmdMenu.hidden = false;
+}
+
+msgInput.addEventListener('input', () => {
+  cmdSelectedIdx = 0;
+  renderCmdMenu();
+});
+
+msgInput.addEventListener('keydown', (e) => {
+  if (cmdMenu.hidden || cmdMatches.length === 0) return;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdMatches.length;
+    renderCmdMenu();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    cmdSelectedIdx = (cmdSelectedIdx - 1 + cmdMatches.length) % cmdMatches.length;
+    renderCmdMenu();
+  } else if (e.key === 'Tab') {
+    e.preventDefault();
+    const item = cmdMatches[cmdSelectedIdx];
+    msgInput.value = item.insert || item.name;
+    if (!item.autoRun) closeCmdMenu();
+    else renderCmdMenu();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeCmdMenu();
+  } else if (e.key === 'Enter') {
+    const item = cmdMatches[cmdSelectedIdx];
+    if (item && !item.autoRun && msgInput.value.trim().toLowerCase() !== item.name) {
+      e.preventDefault();
+      applyCmdSelection(item);
+    } else if (item && item.autoRun && msgInput.value.trim().toLowerCase() !== item.name) {
+      e.preventDefault();
+      applyCmdSelection(item);
+    }
+  }
+});
+
+msgInput.addEventListener('blur', () => {
+  setTimeout(closeCmdMenu, 120);
+});
+
+function startFocusPreset(presetKey) {
+  if (!(presetKey in FOCUS_PRESETS)) return;
+  const meta = FOCUS_PRESETS[presetKey];
+  focusState.preset = presetKey;
+  focusState.durationMs = meta.ms;
+  focusState.remainingMs = meta.ms;
+  focusState.running = true;
+  focusState.endTime = Date.now() + meta.ms;
+  saveFocusState();
+  renderFocusUI();
+  if (meta.isBreak) {
+    postMutation('/api/state', {state: 'waiting', message: 'Taking a 5m break~'});
+  } else {
+    postMutation('/api/state', {state: 'coding', message: `Focus ${meta.label}!`});
+  }
+}
+
+async function handleCommandInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return;
+
+  const quickRem = /^(\d+[smh])(?:\s+(.*))?$/i.exec(trimmed);
+  if (quickRem) {
+    const ms = parseDurationMs(quickRem[1]);
+    if (ms) {
+      const label = scheduleReminder(ms, quickRem[2] || 'Reminder!');
+      await postMutation('/api/state', {state: currentState, message: `⏱ ${quickRem[1]}: ${label}`.slice(0, 48)});
+      return;
+    }
+  }
+
+  if (!trimmed.startsWith('/')) {
+    await postMutation('/api/state', {state: currentState, message: trimmed.slice(0, 48)});
+    return;
+  }
+
+  const parts = trimmed.slice(1).split(/\s+/);
+  const cmd = (parts[0] || '').toLowerCase();
+  const arg = trimmed.slice(1 + cmd.length).trim();
+
+  if (cmd === '25') { startFocusPreset('focus25'); return; }
+  if (cmd === '50') { startFocusPreset('focus50'); return; }
+  if (cmd === 'break') { startFocusPreset('break5'); return; }
+  if (cmd === 'pause' || cmd === 'stop') {
+    if (focusState.running) {
+      focusState.remainingMs = focusState.endTime ? Math.max(0, focusState.endTime - Date.now()) : focusState.remainingMs;
+      focusState.running = false;
+      focusState.endTime = null;
+      saveFocusState();
+      renderFocusUI();
+    }
+    return;
+  }
+  if (cmd === 'reset') {
+    focusState.running = false;
+    focusState.endTime = null;
+    focusState.remainingMs = focusState.durationMs;
+    saveFocusState();
+    renderFocusUI();
+    return;
+  }
+  if (cmd === 'add') {
+    if (addQuickTask(arg)) {
+      await postMutation('/api/state', {state: currentState, message: `Added: ${arg}`.slice(0, 48)});
+    }
+    return;
+  }
+  if (cmd === 'remind' || cmd === 'r') {
+    const remMatch = /^(\d+[smh])(?:\s+(.*))?$/i.exec(arg);
+    const ms = remMatch ? parseDurationMs(remMatch[1]) : null;
+    if (ms) {
+      const label = scheduleReminder(ms, remMatch[2] || 'Reminder!');
+      await postMutation('/api/state', {state: currentState, message: `⏱ ${remMatch[1]}: ${label}`.slice(0, 48)});
+    } else {
+      await postMutation('/api/state', {state: currentState, message: 'Usage: /remind 15m text'});
+    }
+    return;
+  }
+  if (cmd === 'pet') {
+    const q = arg.toLowerCase();
+    if (q) {
+      const match = [...petsById.values()].find(
+        (p) => p.id.toLowerCase() === q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)
+      );
+      if (match) {
+        selectPet(match.id);
+        return;
+      }
+    }
+    await postMutation('/api/state', {state: currentState, message: 'Pet not found'});
+    return;
+  }
+  if (cmd === 'desktop' || cmd === 'release') {
+    await postMutation('/api/launch', {});
+    return;
+  }
+  if (cmd === 'dock' || cmd === 'recall') {
+    await postMutation('/api/recall', {});
+    return;
+  }
+  if (cmd === 'help') {
+    await postMutation('/api/state', {state: currentState, message: '/25 /add /remind /pet /wave'});
+    return;
+  }
+  const mappedState = STATE_ALIASES[cmd] || (config?.states?.[cmd] ? cmd : null);
+  if (mappedState) {
+    await postMutation('/api/state', {state: mappedState, message: arg ? arg.slice(0, 48) : undefined});
+    return;
+  }
+  await postMutation('/api/state', {state: currentState, message: `Unknown: /${cmd}`.slice(0, 48)});
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    tickFocus();
+    tickReminders();
+  }
+});
+
+const WIDGET_ORDER_KEY = 'deskpet.widgetOrder.v1';
+
+function loadWidgetOrder() {
+  try {
+    const raw = localStorage.getItem(WIDGET_ORDER_KEY);
+    if (!raw) return ['focus', 'tasks'];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length === 2 && parsed.includes('focus') && parsed.includes('tasks')) {
+      return parsed;
+    }
+  } catch {
+  }
+  return ['focus', 'tasks'];
+}
+
+let widgetOrder = loadWidgetOrder();
+
+function applyWidgetOrder() {
+  const map = {focus: focusCard, tasks: tasksCard};
+  for (const key of widgetOrder) {
+    if (map[key]) widgetStack.appendChild(map[key]);
+  }
+}
+
+for (const btn of widgetStack.querySelectorAll('.widget-swap')) {
+  btn.addEventListener('click', () => {
+    widgetOrder = [widgetOrder[1], widgetOrder[0]];
+    applyWidgetOrder();
+    try {
+      localStorage.setItem(WIDGET_ORDER_KEY, JSON.stringify(widgetOrder));
+    } catch {
+    }
+  });
+}
+
+applyWidgetOrder();
+renderFocusUI();
+renderTasks();
+renderReminderBar();
+setInterval(() => {
+  tickFocus();
+  tickReminders();
+}, 250);
 
 loadConfig().then(() => pollStatus(true));
 setInterval(() => pollStatus(false), 800);
