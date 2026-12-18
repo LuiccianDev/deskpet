@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from deskpet.models import (
     ATLAS_HEIGHT,
@@ -14,6 +17,21 @@ from deskpet.models import (
     PetPack,
     load_manifest,
 )
+
+ALLOWED_PACK_FORMATS: tuple[str, ...] = ("WEBP",)
+MAX_PACK_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB
+MAX_PACK_IMAGE_PIXELS = 16_000_000
+
+
+@contextlib.contextmanager
+def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
+    """Clamp Pillow's MAX_IMAGE_PIXELS ceiling without raising a stricter caller limit."""
+    previous = image_module.MAX_IMAGE_PIXELS
+    image_module.MAX_IMAGE_PIXELS = max_pixels if previous is None else min(previous, max_pixels)
+    try:
+        yield
+    finally:
+        image_module.MAX_IMAGE_PIXELS = previous
 
 
 def default_pets_dir() -> Path:
@@ -75,8 +93,15 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         errors.append(f"{pack.manifest.id}: missing spritesheet file {sprite}")
         return errors
 
-    if sprite.stat().st_size == 0:
+    sprite_bytes = sprite.stat().st_size
+    if sprite_bytes == 0:
         errors.append(f"{pack.manifest.id}: empty spritesheet file {sprite}")
+        return errors
+    if sprite_bytes > MAX_PACK_IMAGE_BYTES:
+        errors.append(
+            f"{pack.manifest.id}: spritesheet file exceeds maximum size "
+            f"({sprite_bytes} > {MAX_PACK_IMAGE_BYTES} bytes)"
+        )
         return errors
 
     if check_dimensions:
@@ -90,9 +115,12 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
             return errors
 
         try:
-            with Image.open(sprite) as img:
+            with (
+                _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
+                Image.open(sprite, formats=list(ALLOWED_PACK_FORMATS)) as img,
+            ):
                 size = img.size
-        except OSError as exc:
+        except (OSError, Image.DecompressionBombError) as exc:
             errors.append(f"{pack.manifest.id}: unreadable spritesheet ({exc})")
             return errors
 
@@ -111,18 +139,33 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
                     f"escapes outside pet directory {root}"
                 )
                 continue
-            if not vfile.is_file() or vfile.stat().st_size == 0:
+            if not vfile.is_file():
                 errors.append(
                     f"{pack.manifest.id}: missing or empty variant {state_key}/{var.id} at {vfile}"
+                )
+                continue
+            vfile_bytes = vfile.stat().st_size
+            if vfile_bytes == 0:
+                errors.append(
+                    f"{pack.manifest.id}: missing or empty variant {state_key}/{var.id} at {vfile}"
+                )
+                continue
+            if vfile_bytes > MAX_PACK_IMAGE_BYTES:
+                errors.append(
+                    f"{pack.manifest.id}: variant {state_key}/{var.id} exceeds maximum file size "
+                    f"({vfile_bytes} > {MAX_PACK_IMAGE_BYTES} bytes)"
                 )
                 continue
             if check_dimensions:
                 try:
                     from PIL import Image
 
-                    with Image.open(vfile) as vimg:
+                    with (
+                        _bounded_image_pixels(Image, MAX_PACK_IMAGE_PIXELS),
+                        Image.open(vfile, formats=list(ALLOWED_PACK_FORMATS)) as vimg,
+                    ):
                         vsize = vimg.size
-                except OSError as exc:
+                except (OSError, Image.DecompressionBombError) as exc:
                     errors.append(
                         f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
                     )

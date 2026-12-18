@@ -32,9 +32,7 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install deskpet with dev dependencies
-        run: |
-          uv venv --python ${{ matrix.python-version }} .venv
-          uv pip install --python .venv -e ".[dev]"
+        run: uv sync --locked --python ${{ matrix.python-version }} --extra dev
 
       - name: Lint with ruff
         run: uv run --no-sync ruff check src tests plugin
