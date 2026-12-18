@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from deskpet.fs_safety import is_symlink_or_junction as _is_symlink_or_junction
 from deskpet.models import (
     ATLAS_HEIGHT,
     ATLAS_WIDTH,
@@ -33,10 +34,6 @@ def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
         yield
     finally:
         image_module.MAX_IMAGE_PIXELS = previous
-
-
-def _is_symlink_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def _has_symlink_component(root: Path, rel_path: Path) -> bool:

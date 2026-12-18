@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import secrets
-import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from deskpet.bridge import JsonHTTPHandler, LoopbackHTTPServer, post_bridge, probe_bridge
+from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_bytes
 from deskpet.hooks import (
     DEFAULT_PET_ID,
     MAX_MESSAGE_LEN,
@@ -46,18 +47,16 @@ class _AssetTooLargeError(ValueError):
 
 
 def _read_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> bytes:
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError("Asset must be a regular file")
-    if st.st_size > max_bytes:
-        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
-    with path.open("rb") as fh:
-        fst = os.fstat(fh.fileno())
-        if not stat.S_ISREG(fst.st_mode):
-            raise ValueError("Asset must be a regular file")
-        data = fh.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
+    try:
+        data, _st = read_regular_file_bytes(path, max_bytes=max_bytes)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit") from exc
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR) or (
+            os.name == "nt" and exc.errno == errno.EACCES and path.is_dir()
+        ):
+            raise ValueError("Asset must be a regular file") from exc
+        raise
     return data
 
 
@@ -281,7 +280,11 @@ class SidecarHandler(JsonHTTPHandler):
             root = pack.root_dir.resolve()
             raw_vfile = root / var.path
             vfile = raw_vfile.resolve()
-            if raw_vfile.is_symlink() or not vfile.is_relative_to(root) or not vfile.is_file():
+            if (
+                is_symlink_or_junction(raw_vfile)
+                or not vfile.is_relative_to(root)
+                or not vfile.is_file()
+            ):
                 self._send_json(404, {"error": "Variant file not found"})
                 return
             try:
