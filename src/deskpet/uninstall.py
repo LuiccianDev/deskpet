@@ -250,7 +250,12 @@ def uninstall_plugin(
     if refusal is not None:
         return UninstallReport(target=target_dir, refused_reason=refusal)
 
-    bridge_stopped = post_bridge(bridge_port, "/shutdown", {})
+    bridge_stopped = post_bridge(
+        bridge_port,
+        "/shutdown",
+        {},
+        token_file=default_bridge_token_file(state_file),
+    )
     resolved_root = target_dir.resolve()
 
     # Remove hooks.json first so Antigravity stops firing hooks even if sidecars stay locked.

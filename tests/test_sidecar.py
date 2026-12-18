@@ -342,14 +342,16 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
     )
     Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
 
-    posted: list[tuple[int, str, dict]] = []
+    posted: list[tuple[int, str, dict, Path | None]] = []
     launched: list[list[str]] = []
 
     monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
     monkeypatch.setattr(
         mod,
         "post_bridge",
-        lambda port, path, payload: posted.append((port, path, payload)) or True,
+        lambda port, path, payload, *, token_file=None: (
+            posted.append((port, path, payload, token_file)) or True
+        ),
     )
     monkeypatch.setattr(
         mod.subprocess,
@@ -389,7 +391,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
         with urllib.request.urlopen(recall_req, timeout=2) as resp:
             recall_payload = json.loads(resp.read().decode("utf-8"))
         assert recall_payload == {"ok": True, "recalled": True}
-        assert posted == [(47890, "/shutdown", {})]
+        assert posted == [(47890, "/shutdown", {}, tmp_path / "bridge.token")]
 
         r2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
@@ -606,11 +608,13 @@ def test_sidecar_state_sanitizes_and_caps_message(tmp_path: Path, monkeypatch):
     from deskpet.hooks import MAX_MESSAGE_LEN, load_state_snapshot
 
     mod = _load_sidecar_module()
-    posted: list[tuple[int, str, dict]] = []
+    posted: list[tuple[int, str, dict, Path | None]] = []
     monkeypatch.setattr(
         mod,
         "post_bridge",
-        lambda port, path, payload: posted.append((port, path, payload)) or True,
+        lambda port, path, payload, *, token_file=None: (
+            posted.append((port, path, payload, token_file)) or True
+        ),
     )
 
     state_file = tmp_path / "state.json"
@@ -647,9 +651,10 @@ def test_sidecar_state_sanitizes_and_caps_message(tmp_path: Path, monkeypatch):
         assert "\x1b" not in snap.message
 
         assert len(posted) == 1
-        _, bridge_path, bridge_payload = posted[0]
+        _, bridge_path, bridge_payload, bridge_token_file = posted[0]
         assert bridge_path == "/event"
         assert bridge_payload["message"] == snap.message
+        assert bridge_token_file == tmp_path / "bridge.token"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1559,3 +1564,184 @@ def test_sidecar_create_server_and_main_handle_busy_port_and_missing_index(
     err = capsys.readouterr().err
     assert "deskpet sidecar: failed to start:" in err
     assert "index.html" in err
+
+
+def test_sidecar_custom_state_file_authenticates_all_bridge_mutations(tmp_path: Path, monkeypatch):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+    from deskpet.hooks import default_bridge_token_file
+    from deskpet.models import PetState
+
+    # Point DESKPET_DATA_DIR elsewhere to prove sidecar uses state_file-adjacent bridge.token.
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(tmp_path / "unused_env_dir"))
+    custom_dir = tmp_path / "custom_data"
+    state_file = custom_dir / "state.json"
+    token_file = default_bridge_token_file(state_file)
+
+    events: list[tuple[PetState, str, bool]] = []
+    characters: list[str] = []
+    quits: list[bool] = []
+
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda pid: characters.append(pid) or True,
+        get_status=lambda: {"ok": True, "state": "idle", "petId": "amber", "agentBusy": False},
+        on_quit=lambda: quits.append(True),
+    )
+    bridge = BridgeServer(cb, port=0, token_file=token_file)
+    assert bridge.start() is True
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=bridge.port,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        for endpoint, payload in (
+            ("/api/character", {"petId": "kitsune"}),
+            ("/api/state", {"state": "review", "message": "Ship it"}),
+            ("/api/recall", {}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                body = json.loads(resp.read().decode("utf-8"))
+                assert body["ok"] is True
+                if endpoint == "/api/recall":
+                    assert body["recalled"] is True
+
+        assert characters == ["kitsune"]
+        assert events == [(PetState.REVIEW, "Ship it", False)]
+        assert quits == [True]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+        bridge.stop()
+
+
+def test_sidecar_launch_propagates_deskpet_data_dir_env(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    custom_dir = tmp_path / "custom_state_dir"
+    state_file = custom_dir / "state.json"
+
+    captured_kwargs: list[dict] = []
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "Popen",
+        lambda _cmd, **kwargs: captured_kwargs.append(kwargs) or object(),
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=47890,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+
+        assert len(captured_kwargs) == 1
+        child_env = captured_kwargs[0].get("env")
+        assert isinstance(child_env, dict)
+        assert child_env.get("DESKPET_DATA_DIR") == str(custom_dir)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_recall_returns_502_when_bridge_reachable_but_shutdown_rejected(tmp_path: Path):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+
+    bridge_token_file = tmp_path / "bridge_dir" / "bridge.token"
+    sidecar_state_file = tmp_path / "sidecar_dir" / "state.json"
+    sidecar_state_file.parent.mkdir(parents=True)
+    (sidecar_state_file.parent / "bridge.token").write_text("wrong-token", encoding="utf-8")
+
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "state": "idle", "petId": "amber", "agentBusy": False},
+        on_quit=lambda: None,
+    )
+    bridge = BridgeServer(cb, port=0, token_file=bridge_token_file)
+    assert bridge.start() is True
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=sidecar_state_file,
+        bridge_port=bridge.port,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        recall_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(recall_req, timeout=2)
+            raise AssertionError("expected 502 when bridge is reachable but rejects /shutdown")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 502
+            body = json.loads(exc.read().decode("utf-8"))
+            assert body == {
+                "ok": False,
+                "recalled": False,
+                "error": "Failed to recall desktop pet",
+            }
+
+        # Once the bridge is unreachable, /api/recall returns HTTP 200 with recalled: False.
+        bridge.stop()
+        recall_offline_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(recall_offline_req, timeout=2) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "recalled": False}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+        bridge.stop()

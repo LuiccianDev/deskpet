@@ -418,3 +418,22 @@ def test_cli_convert_rejects_invalid_tolerance_flag(tmp_path: Path, capsys, bad_
         main(["convert", str(src), "--tolerance", bad_tolerance])
     assert exc.value.code == 2
     assert "tolerance" in capsys.readouterr().err.lower()
+
+
+def test_install_plugin_persists_deskpet_data_dir_in_sidecar_env(tmp_path: Path, monkeypatch):
+    custom_data_dir = tmp_path / "custom_data"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(custom_data_dir))
+    target_with_env = tmp_path / "plugin_with_env"
+    assert main(["install-plugin", "--target", str(target_with_env)]) == 0
+    sidecar_with_env = json.loads(
+        (target_with_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert sidecar_with_env["env"]["DESKPET_DATA_DIR"] == str(custom_data_dir)
+
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+    target_without_env = tmp_path / "plugin_without_env"
+    assert main(["install-plugin", "--target", str(target_without_env)]) == 0
+    sidecar_without_env = json.loads(
+        (target_without_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert "DESKPET_DATA_DIR" not in sidecar_without_env["env"]
