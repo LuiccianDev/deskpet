@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import pytest
 from PIL import Image
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QApplication
 
-import deskpet.ui as ui_mod
 from deskpet.hooks import StateSnapshot
 from deskpet.models import (
     ATLAS_HEIGHT,
@@ -24,6 +20,15 @@ from deskpet.models import (
     PetPack,
     PetState,
 )
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    QPixmap = importlib.import_module("PySide6.QtGui").QPixmap
+    QApplication = importlib.import_module("PySide6.QtWidgets").QApplication
+    ui_mod = importlib.import_module("deskpet.ui")
+except (ImportError, OSError) as exc:
+    pytest.skip(f"PySide6 GUI runtime unavailable: {exc}", allow_module_level=True)
 
 
 @pytest.fixture(scope="module")
