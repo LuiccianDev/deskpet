@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -26,6 +27,7 @@ from deskpet.models import (
     CELL_HEIGHT,
     CELL_WIDTH,
     GRID_COLS,
+    MAX_SPRITE_BYTES,
     ManifestError,
     PetState,
 )
@@ -34,6 +36,26 @@ from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
+
+
+class _AssetTooLargeError(ValueError):
+    """Raised when a sprite or variant asset exceeds MAX_SPRITE_BYTES."""
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> bytes:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Asset must be a regular file")
+    if st.st_size > max_bytes:
+        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
+    with path.open("rb") as fh:
+        fst = os.fstat(fh.fileno())
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("Asset must be a regular file")
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
+    return data
 
 
 def _is_windows() -> bool:
@@ -73,9 +95,15 @@ class _SidecarContext:
 
     def safe_discover_pets(self) -> tuple[dict, str | None]:
         try:
-            return discover_pets(self.pets_dir), None
+            packs = discover_pets(self.pets_dir)
         except ManifestError as exc:
             return {}, str(exc)
+        valid_packs = {
+            pid: pack
+            for pid, pack in packs.items()
+            if not validate_pack(pack, check_dimensions=False)
+        }
+        return valid_packs, None
 
     def build_config_payload(self) -> dict:
         return {
@@ -200,10 +228,19 @@ class SidecarHandler(JsonHTTPHandler):
             if pack is None or validate_pack(pack, check_dimensions=False):
                 self._send_json(404, {"error": "Unknown or invalid pet sprite"})
                 return
+            raw_sprite = pack.root_dir.resolve() / pack.manifest.spritesheet_path
             try:
-                self._send_bytes(200, "image/webp", pack.spritesheet_file.read_bytes())
+                sprite_bytes = _read_bounded_regular_file(raw_sprite, MAX_SPRITE_BYTES)
+            except _AssetTooLargeError as exc:
+                self._send_json(413, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
             except OSError as exc:
                 self._send_json(500, {"error": f"Failed to read sprite ({exc})"})
+                return
+            self._send_bytes(200, "image/webp", sprite_bytes)
             return
 
         if path.startswith("/api/variant/"):
@@ -228,14 +265,23 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(404, {"error": "Unknown variant"})
                 return
             root = pack.root_dir.resolve()
-            vfile = (root / var.path).resolve()
-            if not vfile.is_relative_to(root) or not vfile.is_file():
+            raw_vfile = root / var.path
+            vfile = raw_vfile.resolve()
+            if raw_vfile.is_symlink() or not vfile.is_relative_to(root) or not vfile.is_file():
                 self._send_json(404, {"error": "Variant file not found"})
                 return
             try:
-                self._send_bytes(200, "image/webp", vfile.read_bytes())
+                variant_bytes = _read_bounded_regular_file(raw_vfile, MAX_SPRITE_BYTES)
+            except _AssetTooLargeError as exc:
+                self._send_json(413, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
             except OSError as exc:
                 self._send_json(500, {"error": f"Failed to read variant ({exc})"})
+                return
+            self._send_bytes(200, "image/webp", variant_bytes)
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -348,10 +394,8 @@ class SidecarHandler(JsonHTTPHandler):
                 _launch_executable(),
                 "-m",
                 "deskpet",
-                "--pets-dir",
-                str(self.ctx.pets_dir),
-                "--pet",
-                pet_id,
+                f"--pets-dir={self.ctx.pets_dir}",
+                f"--pet={pet_id}",
                 "--hook-port",
                 str(self.ctx.bridge_port),
             ]

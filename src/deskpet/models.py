@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -14,6 +17,9 @@ GRID_ROWS = 11
 ATLAS_WIDTH = CELL_WIDTH * GRID_COLS
 ATLAS_HEIGHT = CELL_HEIGHT * GRID_ROWS
 SUPPORTED_SPRITE_VERSION = 2
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_SPRITE_BYTES = 16 * 1024 * 1024
+SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 
 class ManifestError(ValueError):
@@ -148,17 +154,52 @@ def _require_non_empty_str(raw: dict, key: str, path: Path) -> str:
     return value.strip()
 
 
+def _require_safe_id(raw: dict, key: str, path: Path) -> str:
+    value = raw.get(key)
+    if not isinstance(value, str) or SAFE_ID_RE.fullmatch(value) is None:
+        raise ManifestError(f"{path}: invalid '{key}' {value!r} (must match {SAFE_ID_RE.pattern})")
+    return value
+
+
 def load_manifest(manifest_path: Path) -> PetManifest:
     """Load and validate a pet.json manifest at the boundary."""
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        st = manifest_path.lstat()
+    except OSError as exc:
+        raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ManifestError(f"{manifest_path}: manifest must be a regular file")
+
+    if st.st_size > MAX_MANIFEST_BYTES:
+        raise ManifestError(
+            f"{manifest_path}: manifest exceeds {MAX_MANIFEST_BYTES} byte limit "
+            f"({st.st_size} bytes)"
+        )
+
+    try:
+        with manifest_path.open("rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise ManifestError(f"{manifest_path}: manifest must be a regular file")
+            raw_bytes = fh.read(MAX_MANIFEST_BYTES + 1)
+    except ManifestError:
+        raise
+    except OSError as exc:
+        raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
+
+    if len(raw_bytes) > MAX_MANIFEST_BYTES:
+        raise ManifestError(f"{manifest_path}: manifest exceeds {MAX_MANIFEST_BYTES} byte limit")
+
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
 
     if not isinstance(raw, dict):
         raise ManifestError(f"{manifest_path}: manifest must be a JSON object")
 
-    pet_id = _require_non_empty_str(raw, "id", manifest_path)
+    pet_id = _require_safe_id(raw, "id", manifest_path)
     display_name = _require_non_empty_str(raw, "displayName", manifest_path)
     spritesheet_path = _require_non_empty_str(raw, "spritesheetPath", manifest_path)
 
@@ -211,7 +252,7 @@ def _parse_variants(
                 raise ManifestError(
                     f"{manifest_path}: variants['{state_key}'][{idx}] must be an object"
                 )
-            vid = _require_non_empty_str(item, "id", manifest_path)
+            vid = _require_safe_id(item, "id", manifest_path)
             vpath = _require_non_empty_str(item, "path", manifest_path)
             frames = item.get("frames")
             if (
