@@ -8,9 +8,6 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QRect
-from PySide6.QtGui import QImage, QPixmap, QPixmapCache
-from PySide6.QtWidgets import QApplication
 
 from deskpet.models import (
     ANIMATIONS,
@@ -24,7 +21,15 @@ from deskpet.models import (
     PetState,
 )
 from deskpet.registry import discover_pets
-from deskpet.ui import DEFAULT_ROW_CACHE_SIZE, PetWindow, _row_clip_rect
+
+try:
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QImage, QPixmap, QPixmapCache
+    from PySide6.QtWidgets import QApplication
+
+    from deskpet.ui import DEFAULT_ROW_CACHE_SIZE, PetWindow, _row_clip_rect
+except ImportError as exc:
+    pytest.skip(f"PySide6 GUI runtime unavailable: {exc}", allow_module_level=True)
 
 SHIPPED_PETS_DIR = Path(__file__).resolve().parent.parent / "pets"
 
