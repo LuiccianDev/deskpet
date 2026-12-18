@@ -107,3 +107,87 @@ def test_validate_pack_checks_variant_dimensions(tmp_path: Path):
     pack = discover_pets(tmp_path)["amber"]
     errors = validate_pack(pack, check_dimensions=True)
     assert any("1152x208" in err for err in errors)
+
+
+def test_discover_pets_skips_symlinked_pack_dir_and_manifest(tmp_path: Path):
+    import os
+
+    outside = tmp_path / "outside"
+    outside_pack = _write_pack(outside, "external")
+
+    pets_dir = tmp_path / "pets"
+    _write_pack(pets_dir, "valid")
+
+    linked_dir = pets_dir / "linked-dir"
+    linked_manifest_pack = pets_dir / "linked-manifest"
+    linked_manifest_pack.mkdir()
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(
+        linked_manifest_pack / "spritesheet.webp", format="WEBP"
+    )
+    try:
+        os.symlink(outside_pack, linked_dir, target_is_directory=True)
+        os.symlink(outside_pack / "pet.json", linked_manifest_pack / "pet.json")
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+
+    packs = discover_pets(pets_dir)
+    assert list(packs.keys()) == ["valid"]
+
+
+def test_validate_pack_rejects_symlinked_spritesheet_and_variant(tmp_path: Path):
+    import os
+
+    outside = tmp_path / "outside.webp"
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(outside, format="WEBP")
+
+    pets_dir = tmp_path / "pets"
+    pack_dir = _write_pack(pets_dir, "sym-sprite")
+    (pack_dir / "spritesheet.webp").unlink()
+    try:
+        os.symlink(outside, pack_dir / "spritesheet.webp")
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+
+    pack = discover_pets(pets_dir)["sym-sprite"]
+    errors = validate_pack(pack, check_dimensions=False)
+    assert any("symlink" in err.lower() for err in errors)
+
+    var_pack_dir = _write_pack(pets_dir, "sym-var")
+    vdir = var_pack_dir / "variants"
+    vdir.mkdir()
+    outside_var = tmp_path / "outside_var.webp"
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(outside_var, format="WEBP")
+    os.symlink(outside_var, vdir / "coding_v2.webp")
+    data = json.loads((var_pack_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (var_pack_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    var_pack = discover_pets(pets_dir)["sym-var"]
+    var_errors = validate_pack(var_pack, check_dimensions=False)
+    assert any("symlink" in err.lower() for err in var_errors)
+
+
+def test_validate_pack_rejects_symlinked_internal_file_and_oversized_assets(tmp_path: Path):
+    import os
+
+    from deskpet.models import MAX_SPRITE_BYTES
+
+    pets_dir = tmp_path / "pets"
+    internal_dir = _write_pack(pets_dir, "internal-sym")
+    real_sheet = internal_dir / "real.webp"
+    (internal_dir / "spritesheet.webp").rename(real_sheet)
+    try:
+        os.symlink(real_sheet, internal_dir / "spritesheet.webp")
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+
+    internal_pack = discover_pets(pets_dir)["internal-sym"]
+    internal_errors = validate_pack(internal_pack, check_dimensions=False)
+    assert any("symlink" in err.lower() for err in internal_errors)
+
+    big_dir = _write_pack(pets_dir, "oversized")
+    with (big_dir / "spritesheet.webp").open("wb") as fh:
+        fh.truncate(MAX_SPRITE_BYTES + 1)
+    big_pack = discover_pets(pets_dir)["oversized"]
+    big_errors = validate_pack(big_pack, check_dimensions=False)
+    assert any("byte limit" in err.lower() for err in big_errors)

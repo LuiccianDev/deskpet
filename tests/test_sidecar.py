@@ -623,3 +623,200 @@ def test_sidecar_state_sanitizes_and_caps_message(tmp_path: Path, monkeypatch):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_filters_invalid_packs_from_status_and_character(tmp_path: Path):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+
+    valid = pets_dir / "amber"
+    valid.mkdir(parents=True)
+    (valid / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "valid",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(valid / "spritesheet.webp", format="WEBP")
+
+    invalid = pets_dir / "evil"
+    invalid.mkdir(parents=True)
+    (invalid / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "evil",
+                "displayName": "Evil",
+                "description": "traversal",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "../../secret.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        assert [p["id"] for p in status["pets"]] == ["amber"]
+
+        bad_char = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/character",
+            data=json.dumps({"petId": "evil"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_char, timeout=2)
+            raise AssertionError("expected 404")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_rejects_oversized_sprite_and_variant(tmp_path: Path):
+    from deskpet.models import MAX_SPRITE_BYTES
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+
+    big_sprite = pets_dir / "big-sprite"
+    big_sprite.mkdir(parents=True)
+    (big_sprite / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "big-sprite",
+                "displayName": "Big",
+                "description": "oversized sprite",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (big_sprite / "spritesheet.webp").open("wb") as fh:
+        fh.truncate(MAX_SPRITE_BYTES + 1)
+
+    big_var = pets_dir / "big-var"
+    (big_var / "variants").mkdir(parents=True)
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(big_var / "spritesheet.webp", format="WEBP")
+    with (big_var / "variants" / "coding_v2.webp").open("wb") as fh:
+        fh.truncate(MAX_SPRITE_BYTES + 1)
+    (big_var / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "big-var",
+                "displayName": "BigVar",
+                "description": "oversized variant",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for url in (
+            f"http://127.0.0.1:{port}/api/sprite/big-sprite",
+            f"http://127.0.0.1:{port}/api/variant/big-var/coding/v2",
+        ):
+            try:
+                urllib.request.urlopen(url, timeout=2)
+                raise AssertionError(f"expected error for {url}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code in (404, 413)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+    # Also verify the bounded reader helper enforces max_bytes directly.
+    small_file = tmp_path / "small.webp"
+    small_file.write_bytes(b"x" * 32)
+    try:
+        mod._read_bounded_regular_file(small_file, max_bytes=16)
+        raise AssertionError("expected _AssetTooLargeError")
+    except mod._AssetTooLargeError:
+        pass
+
+
+def test_sidecar_launch_uses_equals_flags_for_pet_and_pets_dir(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    captured: list[list[str]] = []
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(
+        mod.subprocess, "Popen", lambda cmd, **_kw: captured.append(cmd) or object()
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["launched"] is True
+        assert len(captured) == 1
+        cmd = captured[0]
+        assert "--pet=amber" in cmd
+        assert f"--pets-dir={pets_dir}" in cmd
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

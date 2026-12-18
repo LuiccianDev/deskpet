@@ -142,3 +142,132 @@ def test_load_manifest_rejects_invalid_variant_state(tmp_path: Path):
     )
     with pytest.raises(ManifestError, match="unknown_state"):
         load_manifest(path)
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../escape",
+        "a/b",
+        "--no-bridge",
+        "-leading-hyphen",
+        "_leading_underscore",
+        "pet\nid",
+        "pet\n",
+        "has space",
+        "",
+        "a" * 65,
+    ],
+)
+def test_load_manifest_rejects_unsafe_pet_ids(tmp_path: Path, bad_id: str):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": bad_id,
+                "displayName": "Bad",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="invalid 'id'"):
+        load_manifest(path)
+
+
+@pytest.mark.parametrize(
+    "bad_variant_id",
+    ["../escape", "a/b", "--flag", "var\nid", "v" * 65],
+)
+def test_load_manifest_rejects_unsafe_variant_ids(tmp_path: Path, bad_variant_id: str):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": bad_variant_id, "path": "variants/x.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="invalid 'id'"):
+        load_manifest(path)
+
+
+def test_load_manifest_accepts_max_length_safe_id(tmp_path: Path):
+    safe_id = "A" + "b0_-" * 15 + "xyz"
+    assert len(safe_id) == 64
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": safe_id,
+                "displayName": "Boundary",
+                "description": "ok",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = load_manifest(path)
+    assert manifest.id == safe_id
+
+
+def test_load_manifest_rejects_oversized_file(tmp_path: Path):
+    from deskpet.models import MAX_MANIFEST_BYTES
+
+    path = tmp_path / "pet.json"
+    base = json.dumps(
+        {
+            "id": "amber",
+            "displayName": "Amber",
+            "description": "",
+            "spriteVersionNumber": 2,
+            "spritesheetPath": "spritesheet.webp",
+        }
+    )
+    padding = " " * (MAX_MANIFEST_BYTES - len(base.encode("utf-8")) + 1)
+    path.write_text(base + padding, encoding="utf-8")
+    assert path.stat().st_size == MAX_MANIFEST_BYTES + 1
+    with pytest.raises(ManifestError, match="byte limit"):
+        load_manifest(path)
+
+
+def test_load_manifest_rejects_symlink_and_directory(tmp_path: Path):
+    import os
+
+    dir_path = tmp_path / "not_a_file"
+    dir_path.mkdir()
+    with pytest.raises(ManifestError, match="regular file"):
+        load_manifest(dir_path)
+
+    real_manifest = tmp_path / "real.json"
+    real_manifest.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    link_manifest = tmp_path / "pet.json"
+    try:
+        os.symlink(real_manifest, link_manifest)
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+
+    with pytest.raises(ManifestError, match="regular file"):
+        load_manifest(link_manifest)

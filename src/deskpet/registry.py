@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 from deskpet.models import (
@@ -10,10 +11,72 @@ from deskpet.models import (
     ATLAS_WIDTH,
     CELL_HEIGHT,
     CELL_WIDTH,
+    MAX_SPRITE_BYTES,
     ManifestError,
     PetPack,
     load_manifest,
 )
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _has_symlink_component(root: Path, rel_path: Path) -> bool:
+    current = root
+    for part in rel_path.parts:
+        current = current / part
+        if part not in (".", "..") and _is_symlink_or_junction(current):
+            return True
+    return False
+
+
+def _validate_asset_file(
+    pet_id: str,
+    root: Path,
+    rel_path_str: str,
+    label: str,
+) -> tuple[Path | None, str | None]:
+    rel_path = Path(rel_path_str)
+    if rel_path.is_absolute():
+        return (
+            None,
+            f"{pet_id}: {label} path '{rel_path_str}' escapes outside pet directory {root}",
+        )
+
+    if _has_symlink_component(root, rel_path):
+        return (
+            None,
+            f"{pet_id}: {label} path '{rel_path_str}' must not use symlinks",
+        )
+
+    candidate = root / rel_path
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        return (
+            None,
+            f"{pet_id}: {label} path '{rel_path_str}' escapes outside pet directory {root}",
+        )
+
+    try:
+        st = candidate.lstat()
+    except OSError:
+        return None, f"{pet_id}: missing {label} file {resolved}"
+
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{pet_id}: {label} file {resolved} must be a regular file"
+
+    if st.st_size == 0:
+        return None, f"{pet_id}: empty {label} file {resolved}"
+
+    if st.st_size > MAX_SPRITE_BYTES:
+        return (
+            None,
+            f"{pet_id}: {label} file {resolved} exceeds {MAX_SPRITE_BYTES} byte limit "
+            f"({st.st_size} bytes)",
+        )
+
+    return resolved, None
 
 
 def default_pets_dir() -> Path:
@@ -35,12 +98,16 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
     if not pets_dir.is_dir():
         return {}
 
+    resolved_pets_dir = pets_dir.resolve()
     discovered: dict[str, PetPack] = {}
     for entry in sorted(pets_dir.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir():
+        if _is_symlink_or_junction(entry) or not entry.is_dir():
+            continue
+        root_dir = entry.resolve()
+        if not root_dir.is_relative_to(resolved_pets_dir):
             continue
         manifest_path = entry / "pet.json"
-        if not manifest_path.is_file():
+        if _is_symlink_or_junction(manifest_path) or not manifest_path.is_file():
             continue
         manifest = load_manifest(manifest_path)
         if manifest.id in discovered:
@@ -48,10 +115,10 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
                 f"Duplicate pet id '{manifest.id}' in {manifest_path} "
                 f"(already defined in {discovered[manifest.id].root_dir})"
             )
-        sprite_file = (entry / manifest.spritesheet_path).resolve()
+        sprite_file = (root_dir / manifest.spritesheet_path).resolve()
         discovered[manifest.id] = PetPack(
             manifest=manifest,
-            root_dir=entry.resolve(),
+            root_dir=root_dir,
             spritesheet_file=sprite_file,
         )
 
@@ -61,22 +128,32 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
     """Return human-readable validation errors for a pet pack, or [] when valid."""
     errors: list[str] = []
-    root = pack.root_dir.resolve()
-    sprite = pack.spritesheet_file.resolve()
+    if _is_symlink_or_junction(pack.root_dir):
+        errors.append(f"{pack.manifest.id}: pack directory {pack.root_dir} must not be a symlink")
+        return errors
 
-    if not sprite.is_relative_to(root):
+    root = pack.root_dir.resolve()
+    if _is_symlink_or_junction(pack.spritesheet_file):
+        errors.append(
+            f"{pack.manifest.id}: spritesheet file {pack.spritesheet_file} must not be a symlink"
+        )
+        return errors
+
+    sprite, sprite_err = _validate_asset_file(
+        pack.manifest.id,
+        root,
+        pack.manifest.spritesheet_path,
+        "spritesheet",
+    )
+    if sprite_err is not None or sprite is None:
+        errors.append(sprite_err or f"{pack.manifest.id}: invalid spritesheet")
+        return errors
+
+    if not pack.spritesheet_file.resolve().is_relative_to(root):
         errors.append(
             f"{pack.manifest.id}: spritesheetPath '{pack.manifest.spritesheet_path}' "
             f"escapes outside pet directory {root}"
         )
-        return errors
-
-    if not sprite.is_file():
-        errors.append(f"{pack.manifest.id}: missing spritesheet file {sprite}")
-        return errors
-
-    if sprite.stat().st_size == 0:
-        errors.append(f"{pack.manifest.id}: empty spritesheet file {sprite}")
         return errors
 
     if check_dimensions:
@@ -104,16 +181,15 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
 
     for state_key, variants in pack.manifest.variants.items():
         for var in variants:
-            vfile = (root / var.path).resolve()
-            if not vfile.is_relative_to(root):
+            vfile, var_err = _validate_asset_file(
+                pack.manifest.id,
+                root,
+                var.path,
+                f"variant {state_key}/{var.id}",
+            )
+            if var_err is not None or vfile is None:
                 errors.append(
-                    f"{pack.manifest.id}: variant {state_key}/{var.id} path '{var.path}' "
-                    f"escapes outside pet directory {root}"
-                )
-                continue
-            if not vfile.is_file() or vfile.stat().st_size == 0:
-                errors.append(
-                    f"{pack.manifest.id}: missing or empty variant {state_key}/{var.id} at {vfile}"
+                    var_err or f"{pack.manifest.id}: invalid variant {state_key}/{var.id}"
                 )
                 continue
             if check_dimensions:
