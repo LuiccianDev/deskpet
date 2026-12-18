@@ -38,7 +38,7 @@ echo "==> Ruff format check"
 run_tool ruff format --check src tests plugin
 
 echo "==> Pytest suite"
-run_tool pytest -v
+run_tool pytest -v --cov=src/deskpet --cov=plugin --cov-report=term-missing --cov-fail-under=85
 
 echo "==> Validate shipped pet packs"
 run_tool deskpet validate

@@ -47,7 +47,7 @@ jobs:
         run: uv run --no-sync pip-audit --skip-editable
 
       - name: Run unit and asset tests
-        run: uv run --no-sync pytest -v
+        run: uv run --no-sync pytest -v --cov=src/deskpet --cov=plugin --cov-report=term-missing --cov-fail-under=85
 
       - name: Validate shipped pet packs
         run: uv run --no-sync deskpet validate
