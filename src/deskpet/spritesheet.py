@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -63,35 +62,58 @@ ANIMATION_FILENAMES: dict[PetState, str] = {
 }
 
 
+def _flood_fill_exterior(is_bg: np.ndarray) -> np.ndarray:
+    """Return 4-connected exterior mask of background pixels reachable from array borders."""
+    mask = np.asarray(is_bg, dtype=bool)
+    h, w = mask.shape
+    if h == 0 or w == 0 or not mask.any():
+        return np.zeros((h, w), dtype=bool)
+    if mask.all():
+        return np.ones((h, w), dtype=bool)
+
+    reached = np.zeros((h, w), dtype=bool)
+    reached[0, :] = mask[0, :]
+    reached[-1, :] = mask[-1, :]
+    reached[:, 0] = mask[:, 0]
+    reached[:, -1] = mask[:, -1]
+    if not reached.any() or h <= 2 or w <= 2:
+        return reached
+
+    h_starts = mask.copy()
+    h_starts[:, 1:] &= ~mask[:, :-1]
+    h_run_id = np.cumsum(h_starts.ravel(), dtype=np.int32).reshape(h, w)
+    h_active = np.zeros(int(h_run_id[-1, -1]) + 1, dtype=bool)
+
+    v_starts = mask.copy()
+    v_starts[1:, :] &= ~mask[:-1, :]
+    v_run_id = np.cumsum(v_starts.T.ravel(), dtype=np.int32).reshape(w, h).T
+    v_active = np.zeros(int(v_run_id[-1, -1]) + 1, dtype=bool)
+
+    prev_count = int(reached.sum())
+    while True:
+        h_active[h_run_id[reached]] = True
+        reached = mask & h_active[h_run_id]
+
+        v_active[v_run_id[reached]] = True
+        reached = mask & v_active[v_run_id]
+
+        count = int(reached.sum())
+        if count == prev_count:
+            break
+        prev_count = count
+
+    return reached
+
+
 def remove_outer_bg(cell: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Image.Image:
     """Remove only exterior background connected to cell edges, softening 1px JPEG halo."""
     rgba = np.array(cell.convert("RGBA"))
-    h, w, _ = rgba.shape
     rgb = rgba[:, :, :3].astype(np.int16)
     dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
     is_bg = dist <= tolerance
 
-    visited = np.zeros((h, w), dtype=bool)
-    queue: deque[tuple[int, int]] = deque()
-
-    for x in range(w):
-        for y in (0, h - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-    for y in range(h):
-        for x in (0, w - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-
-    while queue:
-        cy, cx = queue.popleft()
-        rgba[cy, cx, 3] = 0
-        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg[ny, nx]:
-                visited[ny, nx] = True
-                queue.append((ny, nx))
+    exterior = _flood_fill_exterior(is_bg)
+    rgba[exterior, 3] = 0
 
     alpha = rgba[:, :, 3]
     transparent = alpha == 0
@@ -229,7 +251,6 @@ def despill_green(rgba: np.ndarray) -> np.ndarray:
 
 def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Image.Image:
     rgba = np.array(img.convert("RGBA"))
-    h, w, _ = rgba.shape
     rgb = rgba[:, :, :3].astype(np.int16)
     dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
     chroma_bg = (bg_rgb[1] > int(bg_rgb[0]) + 60) and (bg_rgb[1] > int(bg_rgb[2]) + 60)
@@ -245,26 +266,8 @@ def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int
         is_green_bg = False
         is_bg = dist <= tolerance
 
-    visited = np.zeros((h, w), dtype=bool)
-    queue: deque[tuple[int, int]] = deque()
-    for x in range(w):
-        for y in (0, h - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-    for y in range(h):
-        for x in (0, w - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-
-    while queue:
-        cy, cx = queue.popleft()
-        rgba[cy, cx, 3] = 0
-        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg[ny, nx]:
-                visited[ny, nx] = True
-                queue.append((ny, nx))
+    exterior = _flood_fill_exterior(is_bg)
+    rgba[exterior, 3] = 0
 
     if isinstance(is_green_bg, np.ndarray):
         rgba[is_green_bg, 3] = 0
