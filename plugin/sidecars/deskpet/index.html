@@ -297,17 +297,17 @@
     display: flex;
     gap: 6px;
     overflow-x: auto;
-    padding: 2px 1px 4px;
+    padding: 2px 1px 5px;
     scrollbar-width: thin;
-    scrollbar-color: var(--border-strong) transparent;
+    scrollbar-color: color-mix(in srgb, var(--border-strong) 70%, transparent) transparent;
   }
 
   .pet-strip::-webkit-scrollbar {
-    height: 4px;
+    height: 3px;
   }
 
   .pet-strip::-webkit-scrollbar-thumb {
-    background: var(--border-strong);
+    background: color-mix(in srgb, var(--border-strong) 75%, transparent);
     border-radius: 999px;
   }
 
@@ -358,12 +358,31 @@
     font-weight: 500;
   }
 
-  .pet-meta {
-    font-size: 11px;
-    color: var(--dim);
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pet-active-pill {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 120px;
+  }
+
+  .widget-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
   .panel-card {
@@ -382,16 +401,31 @@
     gap: 8px;
   }
 
-  .ghost-link {
+  .card-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ghost-link,
+  .widget-swap {
     background: transparent;
     border: none;
-    padding: 1px 4px;
+    padding: 1px 5px;
     font-size: 10px;
     color: var(--muted);
     cursor: pointer;
+    border-radius: var(--radius);
   }
 
-  .ghost-link:hover {
+  .widget-swap {
+    font-size: 11px;
+    line-height: 1;
+    color: var(--dim);
+  }
+
+  .ghost-link:hover,
+  .widget-swap:hover {
     color: var(--ink);
     background: var(--surface-hover);
   }
@@ -625,49 +659,11 @@
     font-weight: 500;
   }
 
-  details.more {
+  .stage-divider {
     border-top: 1px solid var(--border);
-    padding-top: 8px;
-  }
-
-  details.more summary {
-    list-style: none;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  details.more summary::-webkit-details-marker {
-    display: none;
-  }
-
-  details.more summary:hover {
-    color: var(--ink);
-  }
-
-  details.more summary::after {
-    content: "+";
-    font-size: 13px;
-    line-height: 1;
-    color: var(--dim);
-  }
-
-  details.more[open] summary::after {
-    content: "\2212";
-  }
-
-  details.more .more-content {
-    margin-top: 8px;
+    padding-top: 10px;
     display: grid;
-    gap: 8px;
-  }
-
-  details.more > .grid-3 {
-    margin-top: 8px;
+    gap: 12px;
   }
 
   .msg-form {
@@ -833,24 +829,30 @@
   }
 
   .depth-control {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    justify-content: flex-end;
+    display: grid;
+    gap: 5px;
+    padding-top: 2px;
   }
 
   .depth-control[hidden] {
     display: none;
   }
 
-  .depth-control span {
+  .depth-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     font-size: 10px;
     color: var(--muted);
   }
 
+  .depth-pct {
+    font-variant-numeric: tabular-nums;
+    color: var(--dim);
+  }
+
   .depth-control input[type="range"] {
-    width: 86px;
+    width: 100%;
     height: 4px;
     accent-color: var(--ide-accent);
     cursor: pointer;
@@ -920,112 +922,127 @@
   <div class="body">
     <div id="panel-control" class="tab-panel" role="tabpanel">
       <div class="section">
-        <span class="label">Companion</span>
+        <div class="section-head">
+          <span class="label">Companions</span>
+          <span id="pet-active-pill" class="pet-active-pill"></span>
+        </div>
         <div id="pet-strip" class="pet-strip" role="listbox" aria-label="Select pet"></div>
-        <div id="pet-meta" class="pet-meta"></div>
       </div>
 
-      <div id="focus-card" class="panel-card">
-        <div class="card-head">
-          <span class="label">Focus timer</span>
-          <button id="focus-mute" class="ghost-link" type="button" title="Toggle completion chime">Sound on</button>
-        </div>
-        <div class="focus-main">
-          <span id="focus-time" class="focus-time">25:00</span>
-          <div class="focus-controls">
-            <button id="focus-toggle" class="focus-start" type="button">Start</button>
-            <button id="focus-reset" class="focus-reset" type="button" title="Reset timer">Reset</button>
+      <div id="widget-stack" class="widget-stack">
+        <div id="focus-card" class="panel-card" data-widget="focus">
+          <div class="card-head">
+            <span class="label">Focus timer</span>
+            <div class="card-actions">
+              <button id="focus-mute" class="ghost-link" type="button" title="Toggle completion chime">Sound on</button>
+              <button class="widget-swap" type="button" title="Swap widget order" aria-label="Swap widget order">⇅</button>
+            </div>
+          </div>
+          <div class="focus-main">
+            <span id="focus-time" class="focus-time">25:00</span>
+            <div class="focus-controls">
+              <button id="focus-toggle" class="focus-start" type="button">Start</button>
+              <button id="focus-reset" class="focus-reset" type="button" title="Reset timer">Reset</button>
+            </div>
+          </div>
+          <div id="focus-presets" class="focus-presets">
+            <button type="button" data-preset="focus25" class="active">25m</button>
+            <button type="button" data-preset="focus50">50m</button>
+            <button type="button" data-preset="break5">5m break</button>
+          </div>
+          <div class="focus-track" aria-hidden="true">
+            <div id="focus-fill" class="focus-fill"></div>
           </div>
         </div>
-        <div id="focus-presets" class="focus-presets">
-          <button type="button" data-preset="focus25" class="active">25m</button>
-          <button type="button" data-preset="focus50">50m</button>
-          <button type="button" data-preset="break5">5m break</button>
-        </div>
-        <div class="focus-track" aria-hidden="true">
-          <div id="focus-fill" class="focus-fill"></div>
-        </div>
-      </div>
 
-      <div id="tasks-card" class="panel-card">
-        <div class="card-head">
-          <span class="label">Quick tasks</span>
-          <button id="tasks-clear" class="ghost-link" type="button" hidden>Clear done</button>
-        </div>
-        <div id="task-list" class="task-list"></div>
-        <form id="task-form" class="task-form">
-          <input id="task-input" type="text" maxlength="64" placeholder="+ Add task..." autocomplete="off">
-        </form>
-      </div>
-
-      <details id="behavior-details" class="more">
-        <summary>Behavior</summary>
-        <div class="more-content">
-          <div id="state-buttons" class="grid-3"></div>
-          <form id="msg-form" class="msg-form">
-            <input id="msg-input" type="text" maxlength="48" placeholder="Send bubble message..." autocomplete="off">
-            <button type="submit" title="Send">↵</button>
+        <div id="tasks-card" class="panel-card" data-widget="tasks">
+          <div class="card-head">
+            <span class="label">Quick tasks</span>
+            <div class="card-actions">
+              <button id="tasks-clear" class="ghost-link" type="button" hidden>Clear done</button>
+              <button class="widget-swap" type="button" title="Swap widget order" aria-label="Swap widget order">⇅</button>
+            </div>
+          </div>
+          <div id="task-list" class="task-list"></div>
+          <form id="task-form" class="task-form">
+            <input id="task-input" type="text" maxlength="64" placeholder="+ Add task..." autocomplete="off">
           </form>
         </div>
-      </details>
+      </div>
 
-      <details class="more">
-        <summary>More actions</summary>
-        <div id="action-buttons" class="grid-3"></div>
-      </details>
+      <form id="msg-form" class="msg-form">
+        <input id="msg-input" type="text" maxlength="48" placeholder="Send bubble message..." autocomplete="off">
+        <button type="submit" title="Send">↵</button>
+      </form>
     </div>
 
     <div id="panel-appearance" class="tab-panel" role="tabpanel" hidden>
       <div class="section">
-        <span class="label">Palette</span>
-        <div id="palette-modes" class="grid-3">
-          <button type="button" data-palette="character" title="Colors sampled from active companion">Character</button>
-          <button type="button" data-palette="ide" title="Harmonized with active Antigravity theme">IDE Theme</button>
-          <button type="button" data-palette="custom" title="Define your own 3-color palette">Custom</button>
-        </div>
-      </div>
-
-      <div id="custom-palette" class="custom-palette" hidden>
-        <div class="custom-head">
-          <span>Custom colors</span>
-          <button id="copy-char-palette" type="button">Match Pet</button>
-        </div>
-        <div class="custom-swatches">
-          <label class="color-chip" title="Horizon glow">
-            <input id="custom-c1" type="color" value="#4da8da">
-            <span id="hex-c1">#4da8da</span>
-          </label>
-          <label class="color-chip" title="Mid dune">
-            <input id="custom-c2" type="color" value="#7aa2f7">
-            <span id="hex-c2">#7aa2f7</span>
-          </label>
-          <label class="color-chip" title="Foreground dune">
-            <input id="custom-c3" type="color" value="#2e3440">
-            <span id="hex-c3">#2e3440</span>
-          </label>
-        </div>
+        <span class="label">Behavior</span>
+        <div id="state-buttons" class="grid-3"></div>
       </div>
 
       <div class="section">
-        <span class="label">Backdrop</span>
-        <div id="backdrop-modes" class="backdrop-row">
-          <button type="button" data-backdrop="aurora">Aurora</button>
-          <button type="button" data-backdrop="glow">Glow</button>
-          <button type="button" data-backdrop="solid">Solid</button>
-          <label class="color-chip" title="Stage base color">
-            <input id="bg-color" type="color" value="#18191c" aria-label="Background color">
-          </label>
+        <span class="label">More actions</span>
+        <div id="action-buttons" class="grid-3"></div>
+      </div>
+
+      <div class="stage-divider">
+        <div class="section">
+          <span class="label">Palette</span>
+          <div id="palette-modes" class="grid-3">
+            <button type="button" data-palette="character" title="Colors sampled from active companion">Character</button>
+            <button type="button" data-palette="ide" title="Harmonized with active Antigravity theme">IDE Theme</button>
+            <button type="button" data-palette="custom" title="Define your own 3-color palette">Custom</button>
+          </div>
         </div>
 
-        <div class="bg-presets">
-          <div class="bg-dots" aria-label="Background presets">
-            <button type="button" class="bg-dot ide-dot" data-bg="auto" title="Sync with Antigravity theme">IDE</button>
-            <button type="button" class="bg-dot" data-bg="#090a0e" style="background:#090a0e" title="Void"></button>
-            <button type="button" class="bg-dot" data-bg="#14161d" style="background:#14161d" title="Slate"></button>
-            <button type="button" class="bg-dot" data-bg="#1b1826" style="background:#1b1826" title="Dusk"></button>
+        <div id="custom-palette" class="custom-palette" hidden>
+          <div class="custom-head">
+            <span>Custom colors</span>
+            <button id="copy-char-palette" type="button">Match Pet</button>
           </div>
+          <div class="custom-swatches">
+            <label class="color-chip" title="Horizon glow">
+              <input id="custom-c1" type="color" value="#4da8da">
+              <span id="hex-c1">#4da8da</span>
+            </label>
+            <label class="color-chip" title="Mid dune">
+              <input id="custom-c2" type="color" value="#7aa2f7">
+              <span id="hex-c2">#7aa2f7</span>
+            </label>
+            <label class="color-chip" title="Foreground dune">
+              <input id="custom-c3" type="color" value="#2e3440">
+              <span id="hex-c3">#2e3440</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="section">
+          <span class="label">Backdrop</span>
+          <div id="backdrop-modes" class="backdrop-row">
+            <button type="button" data-backdrop="aurora">Aurora</button>
+            <button type="button" data-backdrop="glow">Glow</button>
+            <button type="button" data-backdrop="solid">Solid</button>
+            <label class="color-chip" title="Stage base color">
+              <input id="bg-color" type="color" value="#18191c" aria-label="Background color">
+            </label>
+          </div>
+
+          <div class="bg-presets">
+            <div class="bg-dots" aria-label="Background presets">
+              <button type="button" class="bg-dot ide-dot" data-bg="auto" title="Sync with Antigravity theme">IDE</button>
+              <button type="button" class="bg-dot" data-bg="#090a0e" style="background:#090a0e" title="Void"></button>
+              <button type="button" class="bg-dot" data-bg="#14161d" style="background:#14161d" title="Slate"></button>
+              <button type="button" class="bg-dot" data-bg="#1b1826" style="background:#1b1826" title="Dusk"></button>
+            </div>
+          </div>
+
           <label id="depth-control" class="depth-control">
-            <span>Glow</span>
+            <div class="depth-head">
+              <span>Glow intensity</span>
+              <span id="depth-pct" class="depth-pct">70%</span>
+            </div>
             <input id="depth-range" type="range" min="30" max="150" value="105">
           </label>
         </div>
@@ -1046,7 +1063,10 @@ const ctx = canvas.getContext('2d');
 const bubble = document.getElementById('bubble');
 const badge = document.getElementById('desktop-badge');
 const petStrip = document.getElementById('pet-strip');
-const petMeta = document.getElementById('pet-meta');
+const petActivePill = document.getElementById('pet-active-pill');
+const widgetStack = document.getElementById('widget-stack');
+const focusCard = document.getElementById('focus-card');
+const tasksCard = document.getElementById('tasks-card');
 const stateButtons = document.getElementById('state-buttons');
 const actionButtons = document.getElementById('action-buttons');
 const launchBtn = document.getElementById('launch-btn');
@@ -1062,6 +1082,7 @@ const taskListEl = document.getElementById('task-list');
 const taskForm = document.getElementById('task-form');
 const taskInput = document.getElementById('task-input');
 const tasksClearBtn = document.getElementById('tasks-clear');
+const depthPct = document.getElementById('depth-pct');
 const dotC1 = document.getElementById('dot-c1');
 const dotC2 = document.getElementById('dot-c2');
 const dotC3 = document.getElementById('dot-c3');
@@ -1365,10 +1386,13 @@ function applyStageUI() {
 
   bgColorInput.value = stageBg;
   depthRange.value = String(prefs.depth);
+  if (depthPct) {
+    depthPct.textContent = `${Math.round((prefs.depth / 150) * 100)}%`;
+  }
   depthControl.hidden = prefs.backdropMode === 'solid';
 
   stage.dataset.backdrop = prefs.backdropMode;
-  stage.classList.toggle('static-glow', prefs.backdropMode === 'glow' || (prefs.backdropMode === 'aurora' && !renderAmbient));
+  stage.classList.toggle('static-glow', prefs.backdropMode !== 'solid' && !renderAmbient);
 }
 
 function initAmbientGL() {
@@ -1399,6 +1423,7 @@ function initAmbientGL() {
     uniform float u_intensity;
     uniform float u_spread;
     uniform float u_aspect;
+    uniform float u_mode;
     uniform vec3 u_base;
     uniform vec3 u_c1;
     uniform vec3 u_c2;
@@ -1407,7 +1432,7 @@ function initAmbientGL() {
     float plume(float sx, float y, float cx, float width, float reach) {
       float dx = sx - cx;
       float bell = exp(-(dx * dx) / max(0.018, width * width));
-      float h = max(0.06, reach * (0.40 + 0.60 * bell));
+      float h = max(0.06, reach * (0.42 + 0.58 * bell));
       float vert = exp(-max(0.0, y) / h);
       return bell * vert;
     }
@@ -1421,33 +1446,47 @@ function initAmbientGL() {
     void main() {
       vec2 uv = v_uv;
       float t = u_time;
-      float sway = u_drift * 0.16;
-
+      float sway = u_drift * 0.14;
       float aspectComp = mix(1.0, clamp(u_aspect / 1.55, 0.85, 2.35), 0.68);
       float sx = (uv.x - 0.5) * aspectComp;
+      vec3 radiance;
 
-      float cx1 = -0.26 + 0.12 * sin(t * 0.55 + sway);
-      float cx2 = 0.01 + 0.14 * cos(t * 0.42 - sway * 0.8);
-      float cx3 = 0.27 + 0.12 * sin(t * 0.66 + 1.5 + sway * 1.1);
+      if (u_mode > 0.5) {
+        float breathe = 0.93 + 0.07 * sin(t * 0.72);
+        vec2 p = vec2(sx, (uv.y - 0.44) * 1.15);
+        float rCore = exp(-dot(p, p) / (0.16 * u_spread));
+        vec2 pL = vec2(sx + 0.24 - 0.03 * sin(t * 0.45), (uv.y - 0.28) * 1.25);
+        vec2 pR = vec2(sx - 0.24 + 0.03 * cos(t * 0.52), (uv.y - 0.30) * 1.25);
+        float g1 = exp(-dot(pL, pL) / (0.18 * u_spread));
+        float g3 = exp(-dot(pR, pR) / (0.18 * u_spread));
+        float floorWash = exp(-uv.y * 5.2) * exp(-(sx * sx) / 0.36) * 0.34;
+        vec3 halo = u_c2 * rCore * 0.58 + u_c1 * g1 * 0.42 + u_c3 * g3 * 0.42;
+        vec3 wash = mix(u_c2, vec3(1.0), 0.10) * floorWash;
+        radiance = (halo + wash) * u_intensity * breathe * 0.84;
+      } else {
+        float cx1 = -0.25 + 0.11 * sin(t * 0.52 + sway);
+        float cx2 = 0.01 + 0.12 * cos(t * 0.40 - sway * 0.8);
+        float cx3 = 0.26 + 0.11 * sin(t * 0.62 + 1.5 + sway * 1.1);
 
-      float wave = 0.022 * sin(sx * 6.5 + t * 0.95 + u_drift)
-                 + 0.014 * cos(sx * 10.5 - t * 0.72);
-      float wy = max(0.0, uv.y - wave * (1.0 - uv.y));
+        float wave = 0.019 * sin(sx * 6.2 + t * 0.90 + u_drift)
+                   + 0.012 * cos(sx * 9.8 - t * 0.68);
+        float wy = max(0.0, uv.y - wave * (1.0 - uv.y));
 
-      float k1 = plume(sx, wy, cx1, 0.26, 0.25 * u_spread);
-      float k2 = plume(sx, wy, cx2, 0.30, 0.32 * u_spread);
-      float k3 = plume(sx, wy, cx3, 0.26, 0.25 * u_spread);
+        float k1 = plume(sx, wy, cx1, 0.27, 0.24 * u_spread);
+        float k2 = plume(sx, wy, cx2, 0.31, 0.30 * u_spread);
+        float k3 = plume(sx, wy, cx3, 0.27, 0.24 * u_spread);
 
-      float rim = exp(-wy * 9.5) * (0.68 + 0.32 * sin(sx * 5.0 + t * 0.8));
-      float sideMask = smoothstep(0.95, 0.18, abs(sx)) * smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
+        float rim = exp(-wy * 10.5) * (0.65 + 0.35 * sin(sx * 4.8 + t * 0.75));
+        float sideMask = smoothstep(0.95, 0.18, abs(sx)) * smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
 
-      vec3 aurora = u_c1 * k1 + u_c2 * k2 + u_c3 * k3;
-      float energy = k1 + k2 + k3;
-      vec3 normTint = aurora / max(0.28, energy);
-      vec3 coreMist = mix(normTint, vec3(1.0), 0.18) * rim * 0.38;
+        vec3 aurora = u_c1 * k1 + u_c2 * k2 + u_c3 * k3;
+        float energy = k1 + k2 + k3;
+        vec3 normTint = aurora / max(0.32, energy);
+        vec3 coreMist = mix(normTint, vec3(1.0), 0.12) * rim * 0.24;
+        radiance = (aurora * 0.74 + coreMist) * u_intensity * (0.44 + 0.56 * sideMask);
+      }
 
-      vec3 radiance = (aurora * 0.96 + coreMist) * u_intensity * (0.42 + 0.58 * sideMask);
-      vec3 color = 1.0 - (1.0 - u_base) * exp(-radiance * 1.38);
+      vec3 color = 1.0 - (1.0 - u_base) * exp(-radiance * 1.18);
       float dither = (hash12(gl_FragCoord.xy) - 0.5) / 255.0;
       gl_FragColor = vec4(clamp(color + dither, 0.0, 1.0), 1.0);
     }
@@ -1484,6 +1523,7 @@ function initAmbientGL() {
     intensity: gl.getUniformLocation(prog, 'u_intensity'),
     spread: gl.getUniformLocation(prog, 'u_spread'),
     aspect: gl.getUniformLocation(prog, 'u_aspect'),
+    mode: gl.getUniformLocation(prog, 'u_mode'),
     base: gl.getUniformLocation(prog, 'u_base'),
     c1: gl.getUniformLocation(prog, 'u_c1'),
     c2: gl.getUniformLocation(prog, 'u_c2'),
@@ -1504,13 +1544,14 @@ function initAmbientGL() {
   };
 
   function drawCurrent() {
-    if (contextLost || prefs.backdropMode !== 'aurora') return;
+    if (contextLost || prefs.backdropMode === 'solid') return;
     const aspect = glCanvas.width / Math.max(1, glCanvas.height);
     gl.uniform1f(loc.time, shaderTime);
     gl.uniform1f(loc.drift, driftPhase);
     gl.uniform1f(loc.intensity, cur.intensity);
     gl.uniform1f(loc.spread, cur.spread);
     gl.uniform1f(loc.aspect, aspect);
+    gl.uniform1f(loc.mode, prefs.backdropMode === 'glow' ? 1.0 : 0.0);
     gl.uniform3fv(loc.base, cur.base);
     gl.uniform3fv(loc.c1, cur.c1);
     gl.uniform3fv(loc.c2, cur.c2);
@@ -1544,7 +1585,7 @@ function initAmbientGL() {
   function lerp(a, b, t) { return a + (b - a) * t; }
 
   return function renderGL(dtSec) {
-    if (contextLost || prefs.backdropMode !== 'aurora') return;
+    if (contextLost || prefs.backdropMode === 'solid') return;
     syncCanvasSize();
     const dyn = STATE_DYNAMICS[currentState] || STATE_DYNAMICS.idle;
     const palette = activePaletteHexes().map(hexToRgb01);
@@ -1610,14 +1651,8 @@ function syncActiveButtons() {
 
 function updatePetMeta(petId) {
   const info = petsById.get(petId);
-  if (!info) {
-    petMeta.textContent = '';
-    return;
-  }
-  const parts = [];
-  if (info.description) parts.push(info.description);
-  if (info.author) parts.push(`by ${info.author}`);
-  petMeta.textContent = parts.join(' \u00b7 ');
+  petActivePill.textContent = info ? info.displayName : '';
+  petActivePill.hidden = !info;
 }
 
 async function loadConfig() {
@@ -1943,7 +1978,7 @@ function selectVariantForState(petId, stateKey, trigger) {
 function tick(now) {
   if (!document.hidden) {
     const dtMs = prevTime === null ? 16 : Math.min(80, Math.max(0, now - prevTime));
-    if (renderAmbient && prefs.backdropMode === 'aurora') {
+    if (renderAmbient && prefs.backdropMode !== 'solid') {
       renderAmbient(dtMs / 1000);
     }
 
@@ -2272,6 +2307,42 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+const WIDGET_ORDER_KEY = 'deskpet.widgetOrder.v1';
+
+function loadWidgetOrder() {
+  try {
+    const raw = localStorage.getItem(WIDGET_ORDER_KEY);
+    if (!raw) return ['focus', 'tasks'];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length === 2 && parsed.includes('focus') && parsed.includes('tasks')) {
+      return parsed;
+    }
+  } catch {
+  }
+  return ['focus', 'tasks'];
+}
+
+let widgetOrder = loadWidgetOrder();
+
+function applyWidgetOrder() {
+  const map = {focus: focusCard, tasks: tasksCard};
+  for (const key of widgetOrder) {
+    if (map[key]) widgetStack.appendChild(map[key]);
+  }
+}
+
+for (const btn of widgetStack.querySelectorAll('.widget-swap')) {
+  btn.addEventListener('click', () => {
+    widgetOrder = [widgetOrder[1], widgetOrder[0]];
+    applyWidgetOrder();
+    try {
+      localStorage.setItem(WIDGET_ORDER_KEY, JSON.stringify(widgetOrder));
+    } catch {
+    }
+  });
+}
+
+applyWidgetOrder();
 renderFocusUI();
 renderTasks();
 setInterval(tickFocus, 250);
