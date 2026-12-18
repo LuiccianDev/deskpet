@@ -240,3 +240,273 @@ def test_allowed_system_symlink_permits_macos_var(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(Path, "resolve", fake_resolve)
     assert fs_safety._is_allowed_system_symlink(Path("/var")) is True
     assert fs_safety._is_allowed_system_symlink(Path("/custom")) is False
+
+
+def test_verify_and_harden_existing_dir_handles_symlink_non_dir_and_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from deskpet import fs_safety
+
+    target_dir = tmp_path / "dir"
+    target_dir.mkdir()
+    regular_file = tmp_path / "file.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+
+    # Symlink rejection inside _verify_and_harden_existing_dir
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == target_dir)
+    with pytest.raises(OSError) as sym_exc:
+        fs_safety._verify_and_harden_existing_dir(target_dir, 0o700)
+    assert sym_exc.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    # Non-directory fstat check on POSIX
+    if os.name == "posix":
+        monkeypatch.setattr(
+            fs_safety.os,
+            "fstat",
+            lambda _fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o600),
+        )
+        with pytest.raises(NotADirectoryError):
+            fs_safety._verify_and_harden_existing_dir(target_dir, 0o700)
+        monkeypatch.undo()
+
+    # Non-POSIX (Windows) lstat branch
+    monkeypatch.setattr(fs_safety.os, "name", "nt")
+    fs_safety._verify_and_harden_existing_dir(target_dir, 0o700)
+    with pytest.raises(NotADirectoryError):
+        fs_safety._verify_and_harden_existing_dir(regular_file, 0o700)
+
+
+def test_ensure_private_dir_handles_non_dir_parent_symlink_race_and_mkdir_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    # Existing non-directory ancestor
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        ensure_private_dir(blocker / "nested")
+
+    # FileExistsError race during os.mkdir
+    raced_dir = tmp_path / "raced"
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path, mode=0o777):
+        real_mkdir(path, mode)
+        raise FileExistsError(errno.EEXIST, "already exists", str(path))
+
+    monkeypatch.setattr(fs_safety.os, "mkdir", racing_mkdir)
+    ensure_private_dir(raced_dir, mode=0o700)
+    assert raced_dir.is_dir()
+    monkeypatch.undo()
+
+    # Symlinked parent appearing after reject_symlink_ancestors
+    sym_parent = tmp_path / "sym_race_parent"
+    sym_parent.mkdir()
+    monkeypatch.setattr(fs_safety, "reject_symlink_ancestors", lambda _p: None)
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == sym_parent)
+    with pytest.raises(OSError) as exc_info:
+        ensure_private_dir(sym_parent / "child")
+    assert exc_info.value.errno == errno.ELOOP
+
+
+def test_replace_file_with_retry_retries_permission_error_and_rejects_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("new", encoding="utf-8")
+
+    # Rejects symlinked dst
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == dst)
+    with pytest.raises(OSError) as sym_exc:
+        fs_safety.replace_file_with_retry(src, dst)
+    assert sym_exc.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    # Succeeds after transient PermissionError retries
+    monkeypatch.setattr(fs_safety.time, "sleep", lambda _s: None)
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(s, d):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("file locked")
+        return real_replace(s, d)
+
+    monkeypatch.setattr(fs_safety.os, "replace", flaky_replace)
+    fs_safety.replace_file_with_retry(src, dst)
+    assert attempts["count"] == 3
+    assert dst.read_text(encoding="utf-8") == "new"
+
+    # Re-raises PermissionError after exhausting retries
+    src2 = tmp_path / "src2.txt"
+    src2.write_text("newer", encoding="utf-8")
+    monkeypatch.setattr(
+        fs_safety.os,
+        "replace",
+        lambda _s, _d: (_ for _ in ()).throw(PermissionError("still locked")),
+    )
+    with pytest.raises(PermissionError):
+        fs_safety.replace_file_with_retry(src2, dst)
+
+
+def test_atomic_write_text_rejects_directory_and_cleans_up_temp_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    target_dir = tmp_path / "target_dir"
+    target_dir.mkdir()
+    with pytest.raises(IsADirectoryError):
+        atomic_write_text(target_dir, "data")
+
+    # Cleans up temporary file when replace fails
+    work_dir = tmp_path / "work"
+    target_file = work_dir / "state.json"
+    monkeypatch.setattr(
+        fs_safety,
+        "replace_file_with_retry",
+        lambda _s, _d: (_ for _ in ()).throw(PermissionError("locked")),
+    )
+    with pytest.raises(PermissionError):
+        atomic_write_text(target_file, "{}")
+    assert list(work_dir.glob(".tmp-*")) == []
+    monkeypatch.undo()
+
+    # Closes raw fd and unlinks temp file if fchmod fails before fdopen
+    if os.name == "posix":
+        monkeypatch.setattr(
+            fs_safety.os,
+            "fchmod",
+            lambda _fd, _mode: (_ for _ in ()).throw(OSError(errno.EPERM, "denied")),
+        )
+        with pytest.raises(OSError):
+            atomic_write_text(work_dir / "state2.json", "{}")
+        assert list(work_dir.glob(".tmp-*")) == []
+
+
+def test_read_regular_file_bytes_rejects_negative_limit_nofollow_fallback_and_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from deskpet import fs_safety
+
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"0123456789")
+
+    with pytest.raises(ValueError, match="non-negative"):
+        fs_safety.read_regular_file_bytes(sample, max_bytes=-1)
+
+    # Fallback symlink check when O_NOFOLLOW is unavailable
+    monkeypatch.delattr(fs_safety.os, "O_NOFOLLOW", raising=False)
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == sample)
+    with pytest.raises(OSError) as sym_exc:
+        fs_safety.read_regular_file_bytes(sample, max_bytes=16)
+    assert sym_exc.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    # File growing past max_bytes between fstat and read loop
+    monkeypatch.setattr(
+        fs_safety.os,
+        "fstat",
+        lambda _fd: SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=2),
+    )
+    with pytest.raises(OSError) as grow_exc:
+        fs_safety.read_regular_file_bytes(sample, max_bytes=4)
+    assert grow_exc.value.errno == errno.EFBIG
+
+
+def test_advisory_file_lock_error_and_msvcrt_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from deskpet import fs_safety
+
+    # fcntl error branches
+    class FakeFcntl:
+        LOCK_EX = 2
+        LOCK_NB = 4
+        LOCK_UN = 8
+
+        def __init__(self, exc: Exception | None = None):
+            self.exc = exc
+
+        def flock(self, _fd, _flags):
+            if self.exc is not None:
+                raise self.exc
+
+    monkeypatch.setattr(fs_safety, "fcntl", FakeFcntl(BlockingIOError()))
+    assert fs_safety._try_acquire_fd_lock(1) is False
+
+    monkeypatch.setattr(fs_safety, "fcntl", FakeFcntl(OSError(errno.EACCES, "busy")))
+    assert fs_safety._try_acquire_fd_lock(1) is False
+
+    monkeypatch.setattr(fs_safety, "fcntl", FakeFcntl(OSError(errno.EBADF, "bad fd")))
+    with pytest.raises(OSError) as bad_fcntl:
+        fs_safety._try_acquire_fd_lock(1)
+    assert bad_fcntl.value.errno == errno.EBADF
+
+    # msvcrt lock/unlock/error branches
+    calls: list[tuple[int, int, int]] = []
+
+    class FakeMsvcrt:
+        LK_NBLCK = 1
+        LK_UNLCK = 2
+
+        def __init__(self, exc: Exception | None = None):
+            self.exc = exc
+
+        def locking(self, fd, mode, nbytes):
+            calls.append((fd, mode, nbytes))
+            if self.exc is not None:
+                raise self.exc
+
+    monkeypatch.setattr(fs_safety, "fcntl", None)
+    monkeypatch.setattr(fs_safety.os, "lseek", lambda _fd, _pos, _how: 0)
+
+    monkeypatch.setattr(fs_safety, "msvcrt", FakeMsvcrt())
+    assert fs_safety._try_acquire_fd_lock(7) is True
+    fs_safety._release_fd_lock(7)
+    assert calls == [(7, FakeMsvcrt.LK_NBLCK, 1), (7, FakeMsvcrt.LK_UNLCK, 1)]
+
+    monkeypatch.setattr(fs_safety, "msvcrt", FakeMsvcrt(OSError(errno.EACCES, "locked")))
+    assert fs_safety._try_acquire_fd_lock(7) is False
+
+    monkeypatch.setattr(fs_safety, "msvcrt", FakeMsvcrt(OSError(errno.EBADF, "bad fd")))
+    with pytest.raises(OSError) as bad_msvcrt:
+        fs_safety._try_acquire_fd_lock(7)
+    assert bad_msvcrt.value.errno == errno.EBADF
+    monkeypatch.undo()
+
+    # advisory_file_lock symlink and non-regular file guards
+    lock_path = tmp_path / "locks" / ".state.lock"
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == lock_path)
+    with pytest.raises(OSError) as sym_lock, advisory_file_lock(lock_path):
+        pass
+    assert sym_lock.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    real_fstat = os.fstat
+
+    def non_regular_lock_fstat(fd: int):
+        st = real_fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return st
+        return SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+
+    monkeypatch.setattr(fs_safety.os, "fstat", non_regular_lock_fstat)
+    try:
+        with pytest.raises(OSError) as nonreg_lock, advisory_file_lock(lock_path):
+            pass
+        assert nonreg_lock.value.errno == errno.EINVAL
+    finally:
+        monkeypatch.undo()

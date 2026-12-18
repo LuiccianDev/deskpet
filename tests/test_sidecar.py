@@ -2429,3 +2429,343 @@ def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_status_merges_live_bridge_health_and_default_snapshot(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    monkeypatch.setattr(
+        mod,
+        "probe_bridge",
+        lambda _port: {"petId": "kitsune", "state": "coding", "agentBusy": True},
+    )
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "missing_state.json",
+        bridge_port=47890,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert payload["desktopRunning"] is True
+        assert payload["snapshot"]["petId"] == "kitsune"
+        assert payload["snapshot"]["state"] == "coding"
+        assert payload["snapshot"]["agentBusy"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_sprite_and_variant_read_and_error_paths(tmp_path: Path, monkeypatch, capsys):
+    import errno
+
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    Image.new("RGBA", (1536, 2288), (1, 2, 3, 255)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (4, 5, 6, 255)).save(
+        amber / "variants" / "coding_v2.webp", format="WEBP"
+    )
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Unexpected OSError in _read_bounded_regular_file is re-raised directly
+    monkeypatch.setattr(
+        mod,
+        "read_regular_file_bytes",
+        lambda _p, max_bytes: (_ for _ in ()).throw(OSError(errno.EIO, "io failure")),
+    )
+    with pytest.raises(OSError) as io_exc:
+        mod._read_bounded_regular_file(sprite_path, max_bytes=1024)
+    assert io_exc.value.errno == errno.EIO
+    monkeypatch.undo()
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # Happy path for /api/sprite/<pet_id>
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sprite/amber", timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert resp.read() == sprite_path.read_bytes()
+
+        # Unknown GET route, malformed variant path, unknown variant pack
+        for bad_url in (
+            f"http://127.0.0.1:{port}/api/unknown",
+            f"http://127.0.0.1:{port}/api/variant/amber/coding",
+            f"http://127.0.0.1:{port}/api/variant/amber//v2",
+            f"http://127.0.0.1:{port}/api/variant/missing-pet/coding/v2",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(bad_url, timeout=2)
+            assert exc_info.value.code == 404
+
+        # Variant file flagged as symlink/junction
+        variant_file = (amber / "variants" / "coding_v2.webp").resolve()
+        monkeypatch.setattr(
+            mod,
+            "is_symlink_or_junction",
+            lambda p: p.resolve() == variant_file,
+        )
+        with pytest.raises(urllib.error.HTTPError) as sym_exc:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/variant/amber/coding/v2", timeout=2
+            )
+        assert sym_exc.value.code == 404
+        monkeypatch.undo()
+
+        # Error mapping for both /api/sprite and /api/variant: 413, 404, 500
+        for error_obj, expected_code in (
+            (mod._AssetTooLargeError("too large"), 413),
+            (ValueError("not regular"), 404),
+            (OSError(errno.EIO, "disk read failed"), 500),
+        ):
+            monkeypatch.setattr(
+                mod,
+                "_read_bounded_regular_file_with_stat",
+                lambda _p, _max, err=error_obj: (_ for _ in ()).throw(err),
+            )
+            for url in (
+                f"http://127.0.0.1:{port}/api/sprite/amber",
+                f"http://127.0.0.1:{port}/api/variant/amber/coding/v2",
+            ):
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(url, timeout=2)
+                assert exc_info.value.code == expected_code
+        stderr = capsys.readouterr().err
+        assert "failed to read sprite" in stderr
+        assert "failed to read variant" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_character_state_and_unknown_post_validation_errors(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import pytest
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        # Missing/blank petId -> 400
+        for body in ({}, {"petId": "   "}, {"petId": 123}):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/character",
+                data=json.dumps(body).encode("utf-8"),
+                headers=auth_headers,
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 400
+
+        # Invalid state -> 400
+        bad_state = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            data=json.dumps({"state": "not-a-valid-state"}).encode("utf-8"),
+            headers=auth_headers,
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as state_exc:
+            urllib.request.urlopen(bad_state, timeout=2)
+        assert state_exc.value.code == 400
+
+        # Unknown POST endpoint -> 404
+        unknown_post = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/unknown",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as post_exc:
+            urllib.request.urlopen(unknown_post, timeout=2)
+        assert post_exc.value.code == 404
+
+        # Persistence OSError on /api/character -> 500 + stderr log
+        monkeypatch.setattr(
+            mod,
+            "update_state_snapshot",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        char_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/character",
+            data=json.dumps({"petId": "amber"}).encode("utf-8"),
+            headers=auth_headers,
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as persist_exc:
+            urllib.request.urlopen(char_req, timeout=2)
+        assert persist_exc.value.code == 500
+        assert "failed to persist state" in capsys.readouterr().err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_already_running_empty_packs_and_oserror(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        def post_launch():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/launch",
+                data=b"{}",
+                headers=auth_headers,
+                method="POST",
+            )
+            return urllib.request.urlopen(req, timeout=2)
+
+        # 1. Pre-lock alreadyRunning
+        monkeypatch.setattr(mod, "probe_bridge", lambda _p: {"ok": True})
+        with post_launch() as resp:
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "alreadyRunning": True}
+
+        # 2. Inside-lock alreadyRunning race
+        probe_calls = iter([None, {"ok": True}])
+        monkeypatch.setattr(mod, "probe_bridge", lambda _p: next(probe_calls))
+        with post_launch() as resp:
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "alreadyRunning": True}
+
+        # 3. subprocess.Popen OSError -> 500 + stderr log
+        monkeypatch.setattr(mod, "probe_bridge", lambda _p: None)
+        monkeypatch.setattr(
+            mod.subprocess,
+            "Popen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("spawn failed")),
+        )
+        with pytest.raises(urllib.error.HTTPError) as spawn_exc:
+            post_launch()
+        assert spawn_exc.value.code == 500
+        assert json.loads(spawn_exc.value.read().decode("utf-8")) == {
+            "error": "Failed to launch deskpet"
+        }
+        assert "failed to launch deskpet" in capsys.readouterr().err
+
+        # 4. Empty valid pets directory -> 500
+        empty_pets = tmp_path / "empty_pets"
+        empty_pets.mkdir()
+        srv.RequestHandlerClass.ctx.pets_dir = empty_pets
+        with pytest.raises(urllib.error.HTTPError) as empty_exc:
+            post_launch()
+        assert empty_exc.value.code == 500
+        assert json.loads(empty_exc.value.read().decode("utf-8")) == {
+            "error": "No valid pet packs available"
+        }
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_resolve_port_default_and_boot_index_invalid_theme(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    mod = _load_sidecar_module()
+    monkeypatch.setenv("ANTIGRAVITY_SIDECAR_WEB_PORT", "not-a-number")
+    monkeypatch.setenv("PORT", "99999")
+    assert mod._resolve_sidecar_port(None) == mod.DEFAULT_SIDECAR_PORT
+
+    monkeypatch.setattr(
+        mod,
+        "load_ide_theme",
+        lambda _path: SimpleNamespace(
+            to_dict=lambda: {"background": "bad", "foreground": "#ffffff", "accent": "#000000"}
+        ),
+    )
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+        assert "/*__BOOT_CSS__*/" in html
+        assert "/*__BOOT_TOKEN__*/" not in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

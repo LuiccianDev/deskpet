@@ -47,7 +47,7 @@ try {
 
     Invoke-RepoTool "Ruff lint check" "ruff" @("check", "src", "tests", "plugin")
     Invoke-RepoTool "Ruff format check" "ruff" @("format", "--check", "src", "tests", "plugin")
-    Invoke-RepoTool "Pytest suite" "pytest" @("-v")
+    Invoke-RepoTool "Pytest suite" "pytest" @("-v", "--cov=src/deskpet", "--cov=plugin", "--cov-report=term-missing", "--cov-fail-under=85")
     Invoke-RepoTool "Validate shipped pet packs" "deskpet" @("validate")
 
     Write-Host "All verification checks passed." -ForegroundColor Green
