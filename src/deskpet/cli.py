@@ -322,16 +322,28 @@ def _install_plugin(
         print(f"Error: Refusing to install into symlinked path: {exc}", file=sys.stderr)
         return 1
 
-    if target_dir.exists() and not target_dir.is_dir():
-        print(f"Error: Target path is not a directory: {target_dir}", file=sys.stderr)
+    try:
+        target_exists = target_dir.exists()
+    except OSError as exc:
+        print(f"Error: Failed to inspect target path {target_dir}: {exc}", file=sys.stderr)
         return 1
 
-    sidecar_dst = target_dir / "sidecars"
-    if not include_sidecar and (is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()):
-        refusal = verify_plugin_ownership(target_dir)
-        if refusal is not None:
-            print(f"Error: {refusal}", file=sys.stderr)
+    if target_exists:
+        if not target_dir.is_dir():
+            print(f"Error: Target path is not a directory: {target_dir}", file=sys.stderr)
             return 1
+        try:
+            has_entries = any(target_dir.iterdir())
+        except OSError as exc:
+            print(f"Error: Failed to inspect target directory {target_dir}: {exc}", file=sys.stderr)
+            return 1
+        if has_entries:
+            refusal = verify_plugin_ownership(target_dir)
+            if refusal is not None:
+                print(f"Error: {refusal}", file=sys.stderr)
+                return 1
+
+    sidecar_dst = target_dir / "sidecars"
 
     python_exe = _console_python_executable()
     scripts_dst = target_dir / "scripts"
@@ -341,11 +353,11 @@ def _install_plugin(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    resolved_pets_dir = (pets_dir if pets_dir is not None else default_pets_dir()).resolve()
     staged_entries: list[tuple[Path, str | bytes]] = []
     managed_subdirs: list[Path] = [Path("scripts")]
 
     try:
+        resolved_pets_dir = (pets_dir if pets_dir is not None else default_pets_dir()).resolve()
         plugin_json_src = src_dir / "plugin.json"
         if is_symlink_or_junction(plugin_json_src):
             raise OSError(errno.ELOOP, "Refusing symlinked source file", str(plugin_json_src))
@@ -455,7 +467,7 @@ def _install_plugin(
                 is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()
             ):
                 _remove_sidecar_dir(target_dir, sidecar_dst)
-    except OSError as exc:
+    except (OSError, shutil.Error) as exc:
         print(f"Error: Failed to install plugin at {target_dir}: {exc}", file=sys.stderr)
         return 1
     finally:
