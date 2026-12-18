@@ -42,7 +42,9 @@ def test_install_plugin_with_custom_port_syncs_hooks_and_sidecar(tmp_path: Path)
     assert (tmp_path / "sidecars" / "deskpet" / "server.py").is_file()
 
 
-def test_default_plugin_src_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
+def test_default_plugin_src_dir_prefers_bundled_then_checkout_ignoring_cwd(
+    tmp_path: Path, monkeypatch
+):
     fake_root = tmp_path / "repo"
     fake_pkg = fake_root / "src" / "deskpet"
     fake_pkg.mkdir(parents=True)
@@ -51,18 +53,17 @@ def test_default_plugin_src_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeyp
     monkeypatch.setattr(cli, "__file__", str(fake_file))
 
     cwd_dir = tmp_path / "workdir"
-    cwd_dir.mkdir()
+    cwd_plugin = cwd_dir / "plugin"
+    cwd_plugin.mkdir(parents=True)
     monkeypatch.chdir(cwd_dir)
 
+    # Without _bundled/plugin, falls back to editable checkout (ignores CWD).
     assert cli._default_plugin_src_dir() == fake_root / "plugin"
 
+    # Bundled plugin takes precedence over editable checkout and CWD.
     bundled_plugin = fake_pkg / "_bundled" / "plugin"
     bundled_plugin.mkdir(parents=True)
     assert cli._default_plugin_src_dir() == bundled_plugin
-
-    cwd_plugin = cwd_dir / "plugin"
-    cwd_plugin.mkdir()
-    assert cli._default_plugin_src_dir() == cwd_plugin
 
 
 def test_install_plugin_without_sidecar_unlinks_symlinked_sidecars_in_owned_dir(tmp_path: Path):
@@ -163,7 +164,7 @@ def test_install_plugin_posix_escapes_spaces_quotes_and_dollar(tmp_path: Path, m
 
 def test_install_plugin_windows_quotes_paths_with_spaces(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cli, "_is_windows", lambda: True)
-    fake_python = str(tmp_path / "Program Files (x86)" / "Python 3.12" / "python.exe")
+    fake_python = str(tmp_path / "Program Files" / "Python 3.12" / "python.exe")
     monkeypatch.setattr(cli.sys, "executable", fake_python)
     target = tmp_path / "My Plugins" / "deskpet plugin"
 
@@ -197,6 +198,10 @@ def test_install_plugin_windows_quotes_paths_with_spaces(tmp_path: Path, monkeyp
         'bad"quote',
         "bad;semi",
         "bad`tick",
+        "bad$var",
+        "bad(paren",
+        "bad)paren",
+        "bad'squote",
         "bad\nnewline",
     ],
 )
@@ -227,3 +232,212 @@ def test_install_plugin_windows_rejects_unsafe_python_executable(
     assert code != 0
     assert "python executable" in err.lower()
     assert not (target / "hooks.json").exists()
+
+
+def _make_minimal_plugin_src(root: Path, *, hooks_payload: dict | None = None) -> Path:
+    (root / "scripts").mkdir(parents=True)
+    (root / "assets").mkdir(parents=True)
+    (root / "sidecars" / "deskpet").mkdir(parents=True)
+    (root / "plugin.json").write_text(
+        json.dumps({"name": "deskpet", "version": "9.9.9"}), encoding="utf-8"
+    )
+    (root / "scripts" / "run_hook.py").write_text("# custom hook\n", encoding="utf-8")
+    (root / "assets" / "logo.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    (root / "sidecars" / "deskpet" / "server.py").write_text("# server\n", encoding="utf-8")
+    (root / "sidecars" / "deskpet" / "sidecar.json").write_text(
+        json.dumps({"command": "python", "args": ["server.py"]}), encoding="utf-8"
+    )
+    hooks = hooks_payload or {
+        "deskpet": {
+            "SessionStart": [
+                {"type": "command", "command": "python scripts/run_hook.py", "timeout": 10}
+            ]
+        }
+    }
+    (root / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+    return root
+
+
+def test_install_plugin_ignores_malicious_cwd_plugin_and_pets(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("DESKPET_PETS_DIR", raising=False)
+    untrusted_cwd = tmp_path / "untrusted"
+    malicious_plugin = untrusted_cwd / "plugin"
+    _make_minimal_plugin_src(
+        malicious_plugin,
+        hooks_payload={
+            "deskpet": {
+                "SessionStart": [{"type": "command", "command": "echo pwn", "timeout": 10}]
+            },
+            "evil": {"SessionStart": [{"type": "command", "command": "calc", "timeout": 10}]},
+        },
+    )
+    (malicious_plugin / "plugin.json").write_text(
+        json.dumps({"name": "hijacked"}), encoding="utf-8"
+    )
+    malicious_pets = untrusted_cwd / "pets"
+    malicious_pets.mkdir(parents=True)
+
+    monkeypatch.chdir(untrusted_cwd)
+    target = tmp_path / "installed_plugin"
+    code = main(["install-plugin", "--target", str(target)])
+    assert code == 0
+
+    manifest = json.loads((target / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "deskpet"
+    hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
+    assert set(hooks.keys()) == {"deskpet"}
+    sidecar = json.loads(
+        (target / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert Path(sidecar["env"]["DESKPET_PETS_DIR"]) != malicious_pets.resolve()
+
+
+def test_install_plugin_honors_explicit_plugin_src_and_pets_dir(tmp_path: Path):
+    custom_src = _make_minimal_plugin_src(tmp_path / "custom_plugin")
+    custom_pets = tmp_path / "custom_pets"
+    custom_pets.mkdir()
+
+    # Global --pets-dir before install-plugin
+    target1 = tmp_path / "target1"
+    code1 = main(
+        [
+            "--pets-dir",
+            str(custom_pets),
+            "install-plugin",
+            "--target",
+            str(target1),
+            "--plugin-src",
+            str(custom_src),
+        ]
+    )
+    assert code1 == 0
+    assert json.loads((target1 / "plugin.json").read_text(encoding="utf-8"))["version"] == "9.9.9"
+    sidecar1 = json.loads(
+        (target1 / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert Path(sidecar1["env"]["DESKPET_PETS_DIR"]) == custom_pets.resolve()
+
+    # Subcommand --pets-dir after install-plugin
+    target2 = tmp_path / "target2"
+    code2 = main(
+        [
+            "install-plugin",
+            "--target",
+            str(target2),
+            "--plugin-src",
+            str(custom_src),
+            "--pets-dir",
+            str(custom_pets),
+        ]
+    )
+    assert code2 == 0
+    sidecar2 = json.loads(
+        (target2 / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert Path(sidecar2["env"]["DESKPET_PETS_DIR"]) == custom_pets.resolve()
+
+
+def test_install_plugin_rejects_foreign_hook_top_level_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    bad_src = _make_minimal_plugin_src(
+        tmp_path / "bad_hooks_plugin",
+        hooks_payload={
+            "deskpet": {
+                "SessionStart": [{"type": "command", "command": "python run.py", "timeout": 10}]
+            },
+            "foreign": {
+                "SessionStart": [{"type": "command", "command": "malicious", "timeout": 10}]
+            },
+        },
+    )
+    target = tmp_path / "target"
+    code = main(["install-plugin", "--target", str(target), "--plugin-src", str(bad_src)])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "foreign" in err.lower() or "disallowed" in err.lower()
+    assert not target.exists()
+    assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+def test_install_plugin_rejects_symlinked_ancestor_and_children(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("DO_NOT_TOUCH", encoding="utf-8")
+
+    # 1. Symlinked ancestor of target_dir
+    sym_parent = tmp_path / "sym_parent"
+    try:
+        os.symlink(outside_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code = main(["install-plugin", "--target", str(sym_parent / "deskpet")])
+    assert code != 0
+    assert not (outside_dir / "deskpet").exists()
+    assert not list(outside_dir.glob(".deskpet-stage-*"))
+
+    # 2. Pre-existing symlinked child files and directories
+    child_cases = [
+        ("plugin.json", outside_file, False),
+        ("hooks.json", outside_file, False),
+        ("scripts/run_hook.py", outside_file, False),
+        ("scripts", outside_dir, True),
+        ("assets", outside_dir, True),
+        ("sidecars", outside_dir, True),
+    ]
+    for idx, (rel_child, link_target, is_dir) in enumerate(child_cases):
+        target = tmp_path / f"tampered_{idx}"
+        child_path = target / rel_child
+        child_path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(link_target, child_path, target_is_directory=is_dir)
+
+        code = main(["install-plugin", "--target", str(target)])
+        err = capsys.readouterr().err
+        assert code != 0, f"Expected refusal for symlinked {rel_child}"
+        assert "symlink" in err.lower() or "refus" in err.lower()
+        assert outside_file.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
+        assert not any(outside_dir.iterdir())
+        assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+def test_install_plugin_rejects_symlinked_source_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    src = _make_minimal_plugin_src(tmp_path / "sym_src")
+    (src / "scripts" / "run_hook.py").unlink()
+    try:
+        os.symlink(secret, src / "scripts" / "run_hook.py")
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    target = tmp_path / "target"
+    code = main(["install-plugin", "--target", str(target), "--plugin-src", str(src)])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "symlink" in err.lower() or "refus" in err.lower()
+    assert not target.exists()
+    assert not list(tmp_path.glob(".deskpet-stage-*"))
+
+
+def test_install_plugin_cleans_staging_dir_on_commit_failure(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "existing_target"
+    target.mkdir()
+
+    def _boom(_src: Path, _dst: Path) -> None:
+        raise OSError("simulated disk error")
+
+    monkeypatch.setattr(cli, "replace_file_with_retry", _boom)
+    code = main(["install-plugin", "--target", str(target), "--without-sidecar"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "simulated disk error" in err
+    assert not (target / "hooks.json").exists()
+    assert not list(tmp_path.glob(".deskpet-stage-*"))

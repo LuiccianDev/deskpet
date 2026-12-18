@@ -43,13 +43,14 @@ def _is_allowed_system_symlink(path: Path) -> bool:
     return False
 
 
-def _reject_symlink_ancestors(path: Path) -> None:
-    """Reject symlinked or junctioned parent directories above ``path``."""
-    for ancestor in path.parents:
+def reject_symlink_ancestors(path: Path) -> None:
+    """Raise ELOOP if ``path`` or any existing ancestor is a symlink or junction."""
+    abs_path = Path(os.path.abspath(path))
+    for ancestor in (abs_path, *abs_path.parents):
         if ancestor == ancestor.parent:
             break
         if is_symlink_or_junction(ancestor) and not _is_allowed_system_symlink(ancestor):
-            raise OSError(errno.ELOOP, "Refusing symlinked parent directory", str(ancestor))
+            raise OSError(errno.ELOOP, "Refusing symlinked directory or ancestor", str(ancestor))
 
 
 def _verify_and_harden_existing_dir(path: Path, mode: int) -> None:
@@ -88,11 +89,23 @@ def _verify_and_harden_existing_dir(path: Path, mode: int) -> None:
         raise NotADirectoryError(errno.ENOTDIR, "Path is not a directory", str(path))
 
 
+def replace_file_with_retry(src: Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src`` without following symlinks, retrying on Windows."""
+    for attempt in range(3):
+        if is_symlink_or_junction(dst):
+            raise OSError(errno.ELOOP, "Refusing symlinked target file", str(dst))
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.01)
+
+
 def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> None:
     """Ensure ``path`` is a non-symlink directory, enforcing ``mode`` on POSIX."""
-    if is_symlink_or_junction(path):
-        raise OSError(errno.ELOOP, "Refusing symlinked directory", str(path))
-    _reject_symlink_ancestors(path)
+    reject_symlink_ancestors(path)
 
     if path.exists():
         _verify_and_harden_existing_dir(path, mode)
@@ -121,17 +134,16 @@ def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> N
             _verify_and_harden_existing_dir(directory, mode)
 
 
-def atomic_write_text(
+def atomic_write_bytes(
     path: Path,
-    content: str,
+    content: bytes,
     *,
     dir_mode: int = DEFAULT_PRIVATE_DIR_MODE,
     file_mode: int = DEFAULT_PRIVATE_FILE_MODE,
     prefix: str = ".tmp-",
     suffix: str = ".tmp",
-    encoding: str = "utf-8",
 ) -> None:
-    """Atomically write UTF-8 text to ``path`` without following symlinks."""
+    """Atomically write raw bytes to ``path`` without following symlinks or junctions."""
     ensure_private_dir(path.parent, mode=dir_mode)
     if is_symlink_or_junction(path):
         raise OSError(errno.ELOOP, "Refusing symlinked target file", str(path))
@@ -143,19 +155,10 @@ def atomic_write_text(
     try:
         if os.name == "posix":
             os.fchmod(fd, file_mode)
-        with os.fdopen(fd, "w", encoding=encoding) as handle:
+        with os.fdopen(fd, "wb") as handle:
             fd = -1
             handle.write(content)
-        for attempt in range(3):
-            if is_symlink_or_junction(path):
-                raise OSError(errno.ELOOP, "Refusing symlinked target file", str(path))
-            try:
-                os.replace(tmp_path, path)
-                return
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.01)
+        replace_file_with_retry(tmp_path, path)
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -163,6 +166,27 @@ def atomic_write_text(
         with contextlib.suppress(OSError):
             if tmp_path.exists() or is_symlink_or_junction(tmp_path):
                 tmp_path.unlink(missing_ok=True)
+
+
+def atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    dir_mode: int = DEFAULT_PRIVATE_DIR_MODE,
+    file_mode: int = DEFAULT_PRIVATE_FILE_MODE,
+    prefix: str = ".tmp-",
+    suffix: str = ".tmp",
+    encoding: str = "utf-8",
+) -> None:
+    """Atomically write UTF-8 text to ``path`` without following symlinks."""
+    atomic_write_bytes(
+        path,
+        content.encode(encoding),
+        dir_mode=dir_mode,
+        file_mode=file_mode,
+        prefix=prefix,
+        suffix=suffix,
+    )
 
 
 def read_regular_file_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, os.stat_result]:

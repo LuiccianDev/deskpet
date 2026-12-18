@@ -94,13 +94,10 @@ def _validate_asset_file(
 
 
 def default_pets_dir() -> Path:
-    """Resolve the pet packs directory from DESKPET_PETS_DIR or local checkout."""
+    """Resolve the pet packs directory from DESKPET_PETS_DIR, bundled assets, or checkout."""
     env_dir = os.environ.get("DESKPET_PETS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    cwd_pets = Path.cwd() / "pets"
-    if cwd_pets.is_dir():
-        return cwd_pets
     bundled_pets = Path(__file__).resolve().parent / "_bundled" / "pets"
     if bundled_pets.is_dir():
         return bundled_pets

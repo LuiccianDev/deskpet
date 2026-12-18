@@ -21,7 +21,7 @@ deskpet install-plugin
 deskpet install-plugin --without-sidecar
 ```
 
-By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from `./plugin` or the wheel-bundled `_bundled/plugin`) copies `plugin.json`, `assets/` (the plugin logo referenced by the `logo` field), `scripts/`, `hooks.json`, and `sidecars/`, and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
+By default, `install-plugin` installs into `~/.gemini/config/plugins/deskpet/` (reading from the wheel-bundled `_bundled/plugin` first, then the editable checkout `plugin/` directory; pass `--plugin-src DIR` and `--pets-dir DIR` to override explicitly), copies `plugin.json`, `assets/` (the plugin logo referenced by the `logo` field), `scripts/`, `hooks.json`, and `sidecars/` via symlink-safe atomic staging, and rewrites `hooks.json` and `sidecar.json` to point directly to your current Python executable.
 
 The `logo` field in `plugin.json` must be a path relative to the plugin directory ending in `.png`, `.svg`, `.jpg`, `.jpeg`, or `.webp`; the shipped plugin uses a square `assets/logo.webp`.
 

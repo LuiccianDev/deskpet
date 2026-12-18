@@ -4,14 +4,28 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
+from deskpet.fs_safety import (
+    DEFAULT_PRIVATE_DIR_MODE,
+    atomic_write_bytes,
+    atomic_write_text,
+    ensure_private_dir,
+    is_symlink_or_junction,
+    read_regular_file_bytes,
+    read_regular_file_text,
+    reject_symlink_ancestors,
+    replace_file_with_retry,
+)
 from deskpet.hooks import (
     DEFAULT_PET_ID,
     default_state_file,
@@ -28,15 +42,14 @@ from deskpet.uninstall import (
     verify_plugin_ownership,
 )
 
+_MAX_PLUGIN_FILE_BYTES = 10 * 1024 * 1024
+
 
 def _read_utf8_stdin() -> str:
     return read_bounded_utf8_stdin()
 
 
 def _default_plugin_src_dir() -> Path:
-    cwd_plugin = Path.cwd() / "plugin"
-    if cwd_plugin.is_dir():
-        return cwd_plugin
     bundled_plugin = Path(__file__).resolve().parent / "_bundled" / "plugin"
     if bundled_plugin.is_dir():
         return bundled_plugin
@@ -60,7 +73,7 @@ def _console_python_executable() -> str:
     return exe
 
 
-_WINDOWS_UNSAFE_CMD_CHARS = frozenset('"%!&|<>^;`')
+_WINDOWS_UNSAFE_CMD_CHARS = frozenset("\"%!&|<>^;`$()'")
 
 
 def _validate_windows_command_arg(value: str, label: str) -> None:
@@ -73,7 +86,7 @@ def _validate_windows_command_arg(value: str, label: str) -> None:
         if ch in _WINDOWS_UNSAFE_CMD_CHARS:
             raise ValueError(
                 f"Invalid {label} for Windows hook command: contains unsafe shell "
-                f"character {ch!r}. Choose a path without cmd.exe metacharacters."
+                f"character {ch!r}. Choose a path without cmd.exe or PowerShell metacharacters."
             )
 
 
@@ -86,30 +99,235 @@ def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> 
     return shlex.join(args)
 
 
-def _rewrite_hook_commands(hooks_path: Path, command: str) -> None:
-    raw = json.loads(hooks_path.read_text(encoding="utf-8"))
-    for entries in raw.get("deskpet", {}).values():
+def _render_hook_config(raw_text: str, command: str) -> str:
+    try:
+        raw = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hooks.json: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid hooks.json: top-level JSON value must be an object.")
+
+    keys = set(raw.keys())
+    foreign_keys = sorted(keys - {"deskpet"})
+    if foreign_keys:
+        raise ValueError(
+            f"Invalid hooks.json: disallowed top-level key(s): {', '.join(foreign_keys)}"
+        )
+    if "deskpet" not in raw:
+        raise ValueError("Invalid hooks.json: missing required 'deskpet' top-level key.")
+
+    deskpet_hooks = raw["deskpet"]
+    if not isinstance(deskpet_hooks, dict) or not deskpet_hooks:
+        raise ValueError("Invalid hooks.json: 'deskpet' must be a non-empty object.")
+
+    rewritten_count = 0
+    for event_name, entries in deskpet_hooks.items():
+        if not isinstance(event_name, str) or not event_name.strip():
+            raise ValueError("Invalid hooks.json: hook event names must be non-empty strings.")
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(
+                f"Invalid hooks.json: event '{event_name}' must map to a non-empty list."
+            )
         for entry in entries:
-            if "command" in entry:
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"Invalid hooks.json: event '{event_name}' entries must be objects."
+                )
+            has_cmd = "command" in entry
+            has_nested = "hooks" in entry
+            if has_cmd == has_nested:
+                raise ValueError(
+                    f"Invalid hooks.json: event '{event_name}' entry must define either "
+                    "'command' or 'hooks'."
+                )
+            if has_cmd:
+                if not isinstance(entry["command"], str) or not entry["command"].strip():
+                    raise ValueError(
+                        f"Invalid hooks.json: event '{event_name}' command must be "
+                        "a non-empty string."
+                    )
+                if "type" in entry and entry["type"] != "command":
+                    raise ValueError(
+                        f"Invalid hooks.json: unsupported hook type {entry['type']!r} "
+                        f"in event '{event_name}'."
+                    )
                 entry["command"] = command
-            for nested in entry.get("hooks", []):
-                if "command" in nested:
+                rewritten_count += 1
+            else:
+                nested_hooks = entry["hooks"]
+                if not isinstance(nested_hooks, list) or not nested_hooks:
+                    raise ValueError(
+                        f"Invalid hooks.json: event '{event_name}' nested 'hooks' must be "
+                        "a non-empty list."
+                    )
+                for nested in nested_hooks:
+                    if not isinstance(nested, dict):
+                        raise ValueError(
+                            f"Invalid hooks.json: event '{event_name}' nested hook "
+                            "must be an object."
+                        )
+                    if "hooks" in nested or "command" not in nested:
+                        raise ValueError(
+                            f"Invalid hooks.json: event '{event_name}' nested hook "
+                            "must define 'command'."
+                        )
+                    if not isinstance(nested["command"], str) or not nested["command"].strip():
+                        raise ValueError(
+                            f"Invalid hooks.json: event '{event_name}' nested command must be "
+                            "a non-empty string."
+                        )
+                    if "type" in nested and nested["type"] != "command":
+                        raise ValueError(
+                            f"Invalid hooks.json: unsupported nested hook type {nested['type']!r} "
+                            f"in event '{event_name}'."
+                        )
                     nested["command"] = command
-    hooks_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+                    rewritten_count += 1
+
+    if rewritten_count == 0:
+        raise ValueError("Invalid hooks.json: no command entries found under 'deskpet'.")
+
+    return json.dumps(raw, indent=2) + "\n"
 
 
-def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) -> int:
-    src_dir = _default_plugin_src_dir()
+def _rewrite_hook_commands(hooks_path: Path, command: str) -> None:
+    if is_symlink_or_junction(hooks_path):
+        raise OSError(errno.ELOOP, "Refusing symlinked hooks.json", str(hooks_path))
+    raw_text, _ = read_regular_file_text(hooks_path, max_bytes=_MAX_PLUGIN_FILE_BYTES)
+    rendered = _render_hook_config(raw_text, command)
+    atomic_write_text(hooks_path, rendered)
+
+
+def _collect_source_tree(
+    src_root: Path,
+    rel_prefix: Path,
+    *,
+    skip_pycache: bool = False,
+) -> list[tuple[Path, Path]]:
+    """Collect regular non-symlink files under ``src_root``, rejecting any symlinks or junctions."""
+    if is_symlink_or_junction(src_root):
+        raise OSError(errno.ELOOP, "Refusing symlinked source directory", str(src_root))
+    if not src_root.is_dir():
+        raise NotADirectoryError(errno.ENOTDIR, "Source path is not a directory", str(src_root))
+
+    collected: list[tuple[Path, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            candidate_dir = current / dname
+            if is_symlink_or_junction(candidate_dir):
+                raise OSError(
+                    errno.ELOOP, "Refusing symlinked source directory", str(candidate_dir)
+                )
+            if skip_pycache and dname == "__pycache__":
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            candidate_file = current / fname
+            if is_symlink_or_junction(candidate_file):
+                raise OSError(errno.ELOOP, "Refusing symlinked source file", str(candidate_file))
+            rel_path = rel_prefix / candidate_file.relative_to(src_root)
+            collected.append((rel_path, candidate_file))
+    return collected
+
+
+def _preflight_destination_paths(
+    target_dir: Path,
+    planned_rel_paths: list[Path],
+    managed_subdirs: list[Path],
+) -> None:
+    """Reject pre-existing symlinked/junctioned destination dirs/files or type conflicts."""
+    reject_symlink_ancestors(target_dir)
+    if target_dir.exists() and not target_dir.is_dir():
+        raise NotADirectoryError(errno.ENOTDIR, "Target path is not a directory", str(target_dir))
+
+    for subdir in managed_subdirs:
+        dst_subdir = target_dir / subdir
+        if is_symlink_or_junction(dst_subdir):
+            raise OSError(errno.ELOOP, "Refusing symlinked destination directory", str(dst_subdir))
+        if dst_subdir.exists() and not dst_subdir.is_dir():
+            raise NotADirectoryError(
+                errno.ENOTDIR, "Destination path is not a directory", str(dst_subdir)
+            )
+
+    checked_dirs: set[Path] = set()
+    for rel_path in planned_rel_paths:
+        current = target_dir
+        for part in rel_path.parts[:-1]:
+            current = current / part
+            if current in checked_dirs:
+                continue
+            checked_dirs.add(current)
+            if is_symlink_or_junction(current):
+                raise OSError(errno.ELOOP, "Refusing symlinked destination directory", str(current))
+            if current.exists() and not current.is_dir():
+                raise NotADirectoryError(
+                    errno.ENOTDIR, "Destination path is not a directory", str(current)
+                )
+
+        dst_file = target_dir / rel_path
+        if is_symlink_or_junction(dst_file):
+            raise OSError(errno.ELOOP, "Refusing symlinked destination file", str(dst_file))
+        if dst_file.exists() and dst_file.is_dir():
+            raise IsADirectoryError(
+                errno.EISDIR, "Destination file path is a directory", str(dst_file)
+            )
+
+
+def _remove_sidecar_dir(target_dir: Path, sidecar_dst: Path) -> None:
+    if sidecar_dst.is_symlink():
+        sidecar_dst.unlink()
+    elif hasattr(sidecar_dst, "is_junction") and sidecar_dst.is_junction():
+        sidecar_dst.rmdir()
+    elif sidecar_dst.is_dir():
+        resolved_root = target_dir.resolve()
+        if not sidecar_dst.resolve().is_relative_to(resolved_root):
+            raise OSError(
+                errno.ELOOP,
+                f"Refusing to remove sidecar outside {target_dir}",
+                str(sidecar_dst),
+            )
+        _unlink_nested_symlinks(sidecar_dst)
+        shutil.rmtree(sidecar_dst, onexc=_clear_readonly)
+    else:
+        sidecar_dst.unlink()
+
+
+def _install_plugin(
+    target_dir: Path,
+    *,
+    include_sidecar: bool,
+    hook_port: int,
+    plugin_src: Path | None = None,
+    pets_dir: Path | None = None,
+) -> int:
+    src_dir = plugin_src if plugin_src is not None else _default_plugin_src_dir()
+    if is_symlink_or_junction(src_dir):
+        print(
+            f"Error: Refusing to install from symlinked template directory: {src_dir}",
+            file=sys.stderr,
+        )
+        return 1
     if not src_dir.is_dir():
         print(f"Error: Plugin template directory not found at {src_dir}", file=sys.stderr)
         return 1
 
-    if target_dir.is_symlink():
-        print(f"Error: Refusing to install into symlinked directory: {target_dir}", file=sys.stderr)
+    try:
+        reject_symlink_ancestors(target_dir)
+    except OSError as exc:
+        print(f"Error: Refusing to install into symlinked path: {exc}", file=sys.stderr)
+        return 1
+
+    if target_dir.exists() and not target_dir.is_dir():
+        print(f"Error: Target path is not a directory: {target_dir}", file=sys.stderr)
         return 1
 
     sidecar_dst = target_dir / "sidecars"
-    if not include_sidecar and (sidecar_dst.is_symlink() or sidecar_dst.exists()):
+    if not include_sidecar and (is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()):
         refusal = verify_plugin_ownership(target_dir)
         if refusal is not None:
             print(f"Error: {refusal}", file=sys.stderr)
@@ -123,50 +341,127 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src_dir / "plugin.json", target_dir / "plugin.json")
+    resolved_pets_dir = (pets_dir if pets_dir is not None else default_pets_dir()).resolve()
+    staged_entries: list[tuple[Path, str | bytes]] = []
+    managed_subdirs: list[Path] = [Path("scripts")]
 
-    if (src_dir / "assets").is_dir():
-        shutil.copytree(src_dir / "assets", target_dir / "assets", dirs_exist_ok=True)
+    try:
+        plugin_json_src = src_dir / "plugin.json"
+        if is_symlink_or_junction(plugin_json_src):
+            raise OSError(errno.ELOOP, "Refusing symlinked source file", str(plugin_json_src))
+        plugin_json_text, _ = read_regular_file_text(
+            plugin_json_src, max_bytes=_MAX_PLUGIN_FILE_BYTES
+        )
+        staged_entries.append((Path("plugin.json"), plugin_json_text))
 
-    scripts_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src_dir / "scripts" / "run_hook.py", scripts_dst / "run_hook.py")
+        scripts_src = src_dir / "scripts"
+        if is_symlink_or_junction(scripts_src):
+            raise OSError(errno.ELOOP, "Refusing symlinked source directory", str(scripts_src))
+        run_hook_src = scripts_src / "run_hook.py"
+        if is_symlink_or_junction(run_hook_src):
+            raise OSError(errno.ELOOP, "Refusing symlinked source file", str(run_hook_src))
+        run_hook_text, _ = read_regular_file_text(run_hook_src, max_bytes=_MAX_PLUGIN_FILE_BYTES)
+        staged_entries.append((Path("scripts") / "run_hook.py", run_hook_text))
 
-    hooks_dst = target_dir / "hooks.json"
-    shutil.copy2(src_dir / "hooks.json", hooks_dst)
-    _rewrite_hook_commands(hooks_dst, hook_cmd)
+        hooks_src = src_dir / "hooks.json"
+        if is_symlink_or_junction(hooks_src):
+            raise OSError(errno.ELOOP, "Refusing symlinked source file", str(hooks_src))
+        hooks_raw_text, _ = read_regular_file_text(hooks_src, max_bytes=_MAX_PLUGIN_FILE_BYTES)
+        hooks_rendered = _render_hook_config(hooks_raw_text, hook_cmd)
 
-    if include_sidecar and (src_dir / "sidecars").is_dir():
-        shutil.copytree(src_dir / "sidecars", sidecar_dst, dirs_exist_ok=True)
-        sidecar_cfg = sidecar_dst / "deskpet" / "sidecar.json"
-        if sidecar_cfg.is_file():
-            cfg = json.loads(sidecar_cfg.read_text(encoding="utf-8"))
-            cfg["command"] = python_exe
-            cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
-            cfg["env"] = {
-                "DESKPET_PORT": str(hook_port),
-                "DESKPET_PETS_DIR": str(default_pets_dir().resolve()),
-            }
-            sidecar_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    elif not include_sidecar and (sidecar_dst.is_symlink() or sidecar_dst.exists()):
-        try:
-            if sidecar_dst.is_symlink():
-                sidecar_dst.unlink()
-            elif sidecar_dst.is_dir():
-                resolved_root = target_dir.resolve()
-                if not sidecar_dst.resolve().is_relative_to(resolved_root):
-                    print(
-                        f"Error: Refusing to remove sidecar outside {target_dir}: {sidecar_dst}",
-                        file=sys.stderr,
+        assets_src = src_dir / "assets"
+        if is_symlink_or_junction(assets_src) or assets_src.exists():
+            managed_subdirs.append(Path("assets"))
+            for rel_path, src_file in _collect_source_tree(assets_src, Path("assets")):
+                raw_bytes, _ = read_regular_file_bytes(src_file, max_bytes=_MAX_PLUGIN_FILE_BYTES)
+                staged_entries.append((rel_path, raw_bytes))
+
+        sidecars_src = src_dir / "sidecars"
+        sidecar_cfg_rel = Path("sidecars") / "deskpet" / "sidecar.json"
+        if include_sidecar and (is_symlink_or_junction(sidecars_src) or sidecars_src.exists()):
+            managed_subdirs.append(Path("sidecars"))
+            for rel_path, src_file in _collect_source_tree(
+                sidecars_src, Path("sidecars"), skip_pycache=True
+            ):
+                if rel_path == sidecar_cfg_rel:
+                    cfg_text, _ = read_regular_file_text(src_file, max_bytes=_MAX_PLUGIN_FILE_BYTES)
+                    cfg = json.loads(cfg_text)
+                    if not isinstance(cfg, dict):
+                        raise ValueError(
+                            "Invalid sidecar.json: top-level JSON value must be an object."
+                        )
+                    cfg["command"] = python_exe
+                    cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
+                    cfg["env"] = {
+                        "DESKPET_PORT": str(hook_port),
+                        "DESKPET_PETS_DIR": str(resolved_pets_dir),
+                    }
+                    staged_entries.append((rel_path, json.dumps(cfg, indent=2) + "\n"))
+                else:
+                    raw_bytes, _ = read_regular_file_bytes(
+                        src_file, max_bytes=_MAX_PLUGIN_FILE_BYTES
                     )
-                    return 1
-                _unlink_nested_symlinks(sidecar_dst)
-                shutil.rmtree(sidecar_dst, onexc=_clear_readonly)
+                    staged_entries.append((rel_path, raw_bytes))
+
+        # Commit hooks.json last so Antigravity never observes active hooks before scripts exist.
+        staged_entries.append((Path("hooks.json"), hooks_rendered))
+
+        _preflight_destination_paths(
+            target_dir,
+            [rel_path for rel_path, _ in staged_entries],
+            managed_subdirs,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    stage_dir: Path | None = None
+    try:
+        ensure_private_dir(target_dir.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
+        stage_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=".deskpet-stage-"))
+        if os.name == "posix":
+            os.chmod(stage_dir, DEFAULT_PRIVATE_DIR_MODE)
+
+        for rel_path, payload in staged_entries:
+            staged_path = stage_dir / rel_path
+            ensure_private_dir(staged_path.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
+            if isinstance(payload, str):
+                atomic_write_text(staged_path, payload)
             else:
-                sidecar_dst.unlink()
-        except OSError as exc:
-            print(f"Error: Failed to remove sidecar at {sidecar_dst}: {exc}", file=sys.stderr)
-            return 1
+                atomic_write_bytes(staged_path, payload)
+
+        if not target_dir.exists() and not is_symlink_or_junction(target_dir):
+            for attempt in range(3):
+                if is_symlink_or_junction(target_dir):
+                    raise OSError(
+                        errno.ELOOP, "Refusing symlinked target directory", str(target_dir)
+                    )
+                try:
+                    os.replace(stage_dir, target_dir)
+                    stage_dir = None
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.01)
+        else:
+            ensure_private_dir(target_dir, mode=DEFAULT_PRIVATE_DIR_MODE)
+            for rel_path, _ in staged_entries:
+                dst_path = target_dir / rel_path
+                ensure_private_dir(dst_path.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
+                replace_file_with_retry(stage_dir / rel_path, dst_path)
+
+            if not include_sidecar and (
+                is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()
+            ):
+                _remove_sidecar_dir(target_dir, sidecar_dst)
+    except OSError as exc:
+        print(f"Error: Failed to install plugin at {target_dir}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if stage_dir is not None and (stage_dir.exists() or is_symlink_or_junction(stage_dir)):
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stage_dir, onexc=_clear_readonly)
 
     print(f"Installed deskpet plugin at {target_dir}")
     return 0
@@ -181,7 +476,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--pets-dir",
         type=Path,
         default=None,
-        help="Directory containing pet packs (default: ./pets).",
+        help="Directory containing pet packs (default: DESKPET_PETS_DIR or bundled pets).",
     )
     parser.add_argument(
         "--pet",
@@ -222,6 +517,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Install Antigravity hooks and optional sidecar plugin.",
     )
     inst.add_argument("--target", type=Path, default=None, help="Override plugin destination.")
+    inst.add_argument(
+        "--plugin-src",
+        type=Path,
+        default=None,
+        help="Override plugin template source directory.",
+    )
+    inst.add_argument(
+        "--pets-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Override pet packs directory written to sidecar.json.",
+    )
     inst.add_argument(
         "--without-sidecar",
         action="store_true",
@@ -269,6 +576,8 @@ def main(argv: list[str] | None = None) -> int:
             target,
             include_sidecar=not args.without_sidecar,
             hook_port=hook_port,
+            plugin_src=args.plugin_src,
+            pets_dir=args.pets_dir,
         )
 
     if args.command == "uninstall-plugin":

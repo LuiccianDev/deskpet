@@ -62,7 +62,7 @@ def test_validate_pack_checks_atlas_dimensions(tmp_path: Path):
     assert any("1536x2288" in err for err in errors)
 
 
-def test_default_pets_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
+def test_default_pets_dir_prefers_env_then_bundled_ignoring_cwd(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("DESKPET_PETS_DIR", raising=False)
     fake_root = tmp_path / "repo"
     fake_pkg = fake_root / "src" / "deskpet"
@@ -72,18 +72,22 @@ def test_default_pets_dir_prefers_cwd_then_bundled(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(registry, "__file__", str(fake_file))
 
     cwd_dir = tmp_path / "workdir"
-    cwd_dir.mkdir()
+    cwd_pets = cwd_dir / "pets"
+    cwd_pets.mkdir(parents=True)
     monkeypatch.chdir(cwd_dir)
 
+    # Without _bundled/pets or DESKPET_PETS_DIR, falls back to editable checkout (ignores CWD).
     assert default_pets_dir() == fake_root / "pets"
 
+    # Bundled pets take precedence over editable checkout and CWD.
     bundled_pets = fake_pkg / "_bundled" / "pets"
     bundled_pets.mkdir(parents=True)
     assert default_pets_dir() == bundled_pets
 
-    cwd_pets = cwd_dir / "pets"
-    cwd_pets.mkdir()
-    assert default_pets_dir() == cwd_pets
+    # Explicit DESKPET_PETS_DIR overrides bundled pets.
+    custom_pets = tmp_path / "custom_pets"
+    monkeypatch.setenv("DESKPET_PETS_DIR", str(custom_pets))
+    assert default_pets_dir() == custom_pets
 
 
 def test_validate_pack_rejects_variant_path_traversal(tmp_path: Path):
