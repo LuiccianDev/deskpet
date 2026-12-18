@@ -522,6 +522,13 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument("--bg", choices=("auto", "black", "white", "none"), default="auto")
     conv.add_argument("--tolerance", type=int, default=28)
     conv.add_argument("--no-upscale", action="store_true")
+    conv.add_argument(
+        "--webp-method",
+        type=int,
+        choices=range(7),
+        default=0,
+        help="WebP compression effort (0=fastest, 6=smallest; default: 0).",
+    )
 
     inst = sub.add_parser(
         "install-plugin",
@@ -640,6 +647,7 @@ def main(argv: list[str] | None = None) -> int:
             bg_mode=args.bg,
             tolerance=args.tolerance,
             no_upscale=args.no_upscale,
+            webp_method=args.webp_method,
         )
         for path in written:
             print(f"Generated: {path}")
