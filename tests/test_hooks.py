@@ -1,5 +1,8 @@
+import socket
+import threading
 from pathlib import Path
 
+from deskpet.bridge import BridgeCallbacks, BridgeServer
 from deskpet.hooks import (
     StateSnapshot,
     dispatch_hook_stdin,
@@ -88,3 +91,55 @@ def test_map_hook_payload_captures_trigger_hint():
     ev_err = map_hook_payload({"hookEventName": "PostToolUse", "isError": True})
     assert ev_err is not None
     assert ev_err.trigger == "PostToolUse:error"
+
+
+def test_dispatch_hook_stdin_bypasses_environment_proxies(monkeypatch, tmp_path: Path):
+    received = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy)),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0)
+    assert server.start() is True
+
+    proxy_hits: list[bool] = []
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(5)
+    proxy_sock.settimeout(0.1)
+    proxy_port = proxy_sock.getsockname()[1]
+    stop_proxy = threading.Event()
+
+    def _run_proxy() -> None:
+        while not stop_proxy.is_set():
+            try:
+                conn, _ = proxy_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            proxy_hits.append(True)
+            conn.close()
+
+    proxy_thread = threading.Thread(target=_run_proxy, daemon=True)
+    proxy_thread.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        for var in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.setenv(var, proxy_url)
+
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=server.port,
+            state_file=tmp_path / "state.json",
+            timeout_s=1.0,
+        )
+        assert ok is True
+        assert received == [(PetState.REVIEW, "LGTM!", False)]
+        assert proxy_hits == []
+    finally:
+        stop_proxy.set()
+        proxy_sock.close()
+        proxy_thread.join(timeout=2.0)
+        server.stop()
