@@ -675,3 +675,24 @@ def test_bridge_token_write_replaces_symlink_without_modifying_target(tmp_path: 
     finally:
         server.stop()
     assert target.read_text(encoding="utf-8") == "original-secret"
+
+
+def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():
+    relaxed = object.__new__(JsonHTTPHandler)
+    relaxed.strict_loopback_port = False
+
+    assert relaxed._is_loopback_origin("https://localhost", expected_port=443) is True
+    assert relaxed._is_loopback_origin("https://127.0.0.1", expected_port=443) is True
+    assert relaxed._is_loopback_origin("https://[::1]", expected_port=443) is True
+    assert relaxed._is_loopback_origin("https://localhost", expected_port=80) is False
+    assert relaxed._is_loopback_origin("http://localhost", expected_port=80) is True
+    assert relaxed._is_loopback_origin("http://localhost", expected_port=443) is False
+    assert relaxed._is_loopback_origin("https://localhost:8443", expected_port=8443) is True
+
+    strict = object.__new__(JsonHTTPHandler)
+    strict.strict_loopback_port = True
+
+    assert strict._is_loopback_origin("https://localhost", expected_port=443) is False
+    assert strict._is_loopback_origin("https://localhost:8443", expected_port=8443) is False
+    assert strict._is_loopback_origin("http://localhost", expected_port=80) is True
+    assert strict._is_loopback_origin("http://127.0.0.1:47891", expected_port=47891) is True
