@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -92,6 +93,7 @@ class _SidecarContext:
     pets_dir: Path
     index_html: bytes
     theme_file: Path | None = None
+    session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
     last_launch_mono: float | None = None
 
@@ -99,7 +101,8 @@ class _SidecarContext:
         try:
             packs = discover_pets(self.pets_dir)
         except ManifestError as exc:
-            return {}, str(exc)
+            print(f"deskpet sidecar: failed to discover pets: {exc}", file=sys.stderr)
+            return {}, "Failed to load pet packs"
         valid_packs = {
             pid: pack
             for pid, pack in packs.items()
@@ -129,13 +132,15 @@ class SidecarHandler(JsonHTTPHandler):
     ctx: _SidecarContext
 
     def _boot_index(self) -> bytes:
-        """Return index.html with the active IDE theme baked in to avoid a default-color flash."""
+        """Return index.html with the session token and active IDE theme baked in."""
+        token_boot = json.dumps(self.ctx.session_token).replace("<", "\\u003c").encode("utf-8")
+        html = self.ctx.index_html.replace(b"/*__BOOT_TOKEN__*/ ''", token_boot)
         theme = load_ide_theme(self.ctx.theme_file).to_dict()
         hex_re = re.compile(r"^#[0-9a-fA-F]{6}$")
         if not all(
             hex_re.match(str(theme.get(k, ""))) for k in ("background", "foreground", "accent")
         ):
-            return self.ctx.index_html
+            return html
 
         def _hex_lum(color: str) -> float:
             r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
@@ -149,7 +154,7 @@ class SidecarHandler(JsonHTTPHandler):
             f"--accent-ink:{accent_ink};}}"
         )
         boot = json.dumps(theme).replace("<", "\\u003c")
-        return self.ctx.index_html.replace(b"/*__BOOT_CSS__*/", css.encode()).replace(
+        return html.replace(b"/*__BOOT_CSS__*/", css.encode()).replace(
             b"/*__BOOT_THEME__*/ null", boot.encode()
         )
 
@@ -240,7 +245,11 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(404, {"error": str(exc)})
                 return
             except OSError as exc:
-                self._send_json(500, {"error": f"Failed to read sprite ({exc})"})
+                print(
+                    f"deskpet sidecar: failed to read sprite for {pet_id}: {exc}",
+                    file=sys.stderr,
+                )
+                self._send_json(500, {"error": "Failed to read sprite"})
                 return
             self._send_bytes(200, "image/webp", sprite_bytes)
             return
@@ -281,7 +290,12 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(404, {"error": str(exc)})
                 return
             except OSError as exc:
-                self._send_json(500, {"error": f"Failed to read variant ({exc})"})
+                print(
+                    f"deskpet sidecar: failed to read variant "
+                    f"{pet_id}/{state_key}/{variant_id}: {exc}",
+                    file=sys.stderr,
+                )
+                self._send_json(500, {"error": "Failed to read variant"})
                 return
             self._send_bytes(200, "image/webp", variant_bytes)
             return
@@ -292,7 +306,7 @@ class SidecarHandler(JsonHTTPHandler):
         path = urlsplit(self.path).path
 
         if path == "/api/character":
-            data = self._read_json_object()
+            data = self._read_json_object(bearer_token=self.ctx.session_token)
             if data is None:
                 return
             pet_id = data.get("petId")
@@ -310,14 +324,15 @@ class SidecarHandler(JsonHTTPHandler):
             try:
                 update_state_snapshot(self.ctx.state_file, pet_id=pet_id, source="sidecar")
             except OSError as exc:
-                self._send_json(500, {"error": f"Failed to persist state ({exc})"})
+                print(f"deskpet sidecar: failed to persist state: {exc}", file=sys.stderr)
+                self._send_json(500, {"error": "Failed to persist state"})
                 return
             post_bridge(self.ctx.bridge_port, "/character", {"petId": pet_id})
             self._send_json(200, {"ok": True, "petId": pet_id})
             return
 
         if path == "/api/state":
-            data = self._read_json_object()
+            data = self._read_json_object(bearer_token=self.ctx.session_token)
             if data is None:
                 return
             try:
@@ -335,7 +350,8 @@ class SidecarHandler(JsonHTTPHandler):
                     source="sidecar",
                 )
             except OSError as exc:
-                self._send_json(500, {"error": f"Failed to persist state ({exc})"})
+                print(f"deskpet sidecar: failed to persist state: {exc}", file=sys.stderr)
+                self._send_json(500, {"error": "Failed to persist state"})
                 return
             post_bridge(
                 self.ctx.bridge_port,
@@ -350,7 +366,7 @@ class SidecarHandler(JsonHTTPHandler):
             return
 
         if path == "/api/recall":
-            data = self._read_json_object()
+            data = self._read_json_object(bearer_token=self.ctx.session_token)
             if data is None:
                 return
             recalled = post_bridge(self.ctx.bridge_port, "/shutdown", {})
@@ -359,10 +375,12 @@ class SidecarHandler(JsonHTTPHandler):
             self._send_json(200, {"ok": True, "recalled": recalled})
             return
 
+        if not self._verify_loopback_request():
+            return
         self._send_json(404, {"error": "Not found"})
 
     def _handle_launch(self) -> None:
-        data = self._read_json_object()
+        data = self._read_json_object(bearer_token=self.ctx.session_token)
         if data is None:
             return
         if probe_bridge(self.ctx.bridge_port) is not None:
@@ -413,7 +431,8 @@ class SidecarHandler(JsonHTTPHandler):
                 subprocess.Popen(cmd, **popen_kwargs)
                 self.ctx.last_launch_mono = time.monotonic()
             except OSError as exc:
-                self._send_json(500, {"error": f"Failed to launch deskpet ({exc})"})
+                print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)
+                self._send_json(500, {"error": "Failed to launch deskpet"})
                 return
         self._send_json(200, {"ok": True, "launched": True})
 

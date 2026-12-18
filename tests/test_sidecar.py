@@ -21,6 +21,10 @@ def _load_sidecar_module():
     return mod
 
 
+def _sidecar_token(srv) -> str:
+    return srv.RequestHandlerClass.ctx.session_token
+
+
 def test_sidecar_status_config_and_mutations(tmp_path: Path):
     mod = _load_sidecar_module()
     state_file = tmp_path / "state.json"
@@ -65,10 +69,14 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             for p in data["pets"]
         )
 
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
         char_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/character",
             data=json.dumps({"petId": "kitsune"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(char_req, timeout=2) as r_char:
@@ -77,7 +85,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
         state_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/state",
             data=json.dumps({"state": "review", "message": "Done"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(state_req, timeout=2) as r_state:
@@ -86,7 +94,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
         bad_json = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/state",
             data=b"{bad",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         try:
@@ -100,6 +108,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
         launch_no_ct = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"",
+            headers={"Authorization": f"Bearer {_sidecar_token(srv)}"},
             method="POST",
         )
         try:
@@ -212,7 +221,10 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
@@ -279,10 +291,14 @@ def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkey
     port = srv.server_address[1]
     thread = mod.start_in_thread(srv)
     try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
         req1 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(req1, timeout=2) as resp1:
@@ -290,7 +306,7 @@ def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkey
         req2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(req2, timeout=2) as resp2:
@@ -351,10 +367,14 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
     port = srv.server_address[1]
     thread = mod.start_in_thread(srv)
     try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
         r1 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(r1, timeout=2) as resp:
@@ -363,7 +383,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
         recall_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/recall",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(recall_req, timeout=2) as resp:
@@ -374,7 +394,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
         r2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(r2, timeout=2) as resp:
@@ -540,6 +560,12 @@ def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
         assert html.index("--ide-bg: #18191c;") < html.index(injected_css)
         assert "/*__BOOT_CSS__*/" not in html
         assert "/*__BOOT_THEME__*/" not in html
+        assert "/*__BOOT_TOKEN__*/" not in html
+        assert f'const SIDECAR_TOKEN = "{_sidecar_token(srv)}";' in html
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert resp.headers["Referrer-Policy"] == "no-referrer"
+        assert resp.headers["X-Frame-Options"] == "SAMEORIGIN"
+        assert "default-src 'self'" in resp.headers["Content-Security-Policy"]
         assert "uniform float u_aspect;" in html
         assert "drawCurrent();" in html
 
@@ -600,7 +626,10 @@ def test_sidecar_state_sanitizes_and_caps_message(tmp_path: Path, monkeypatch):
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/state",
             data=json.dumps({"state": "review", "message": dirty_message}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
@@ -677,7 +706,10 @@ def test_sidecar_filters_invalid_packs_from_status_and_character(tmp_path: Path)
         bad_char = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/character",
             data=json.dumps({"petId": "evil"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
             method="POST",
         )
         try:
@@ -807,7 +839,10 @@ def test_sidecar_launch_uses_equals_flags_for_pet_and_pets_dir(tmp_path: Path, m
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
@@ -816,6 +851,162 @@ def test_sidecar_launch_uses_equals_flags_for_pet_and_pets_dir(tmp_path: Path, m
         cmd = captured[0]
         assert "--pet=amber" in cmd
         assert f"--pets-dir={pets_dir}" in cmd
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_requires_bearer_token_and_enforces_headers(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    launched = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **kw: launched.append((a, kw)))
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for endpoint, body in (
+            ("/api/launch", {}),
+            ("/api/recall", {}),
+            ("/api/state", {"state": "coding"}),
+            ("/api/character", {"petId": "amber"}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=2)
+                raise AssertionError(f"expected 401 on {endpoint}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 401
+                assert exc.headers["X-Frame-Options"] == "DENY"
+
+        assert launched == []
+
+        wrong_port = port + 1 if port < 65535 else port - 1
+        bad_origin = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{wrong_port}",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_origin, timeout=2)
+            raise AssertionError("expected 403 on cross-port Origin")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+
+        same_site = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Sec-Fetch-Site": "same-site",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(same_site, timeout=2)
+            raise AssertionError("expected 403 on Sec-Fetch-Site: same-site")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        assert launched == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_sanitizes_500_errors_and_logs_to_stderr(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_sidecar_module()
+    broken_pets = tmp_path / "secret_local_path" / "pets"
+    bad_pack = broken_pets / "broken"
+    bad_pack.mkdir(parents=True)
+    (bad_pack / "pet.json").write_text("{invalid json", encoding="utf-8")
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=broken_pets,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_payload = json.loads(resp.read().decode("utf-8"))
+        assert status_payload["error"] == "Failed to load pet packs"
+        assert "secret_local_path" not in json.dumps(status_payload)
+
+        for path in ("/api/sprite/broken", "/api/variant/broken/coding/v1"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
+                raise AssertionError(f"expected 500 on {path}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 500
+                body = exc.read().decode("utf-8")
+                assert "secret_local_path" not in body
+                assert json.loads(body) == {"error": "Failed to load pet packs"}
+
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        for endpoint, payload in (
+            ("/api/character", {"petId": "broken"}),
+            ("/api/launch", {}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(payload).encode(),
+                headers=auth_headers,
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=2)
+                raise AssertionError(f"expected 500 on {endpoint}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 500
+                body = exc.read().decode("utf-8")
+                assert "secret_local_path" not in body
+                assert json.loads(body) == {"error": "Failed to load pet packs"}
+
+        def boom_persist(*_a, **_kw):
+            raise OSError(f"cannot write {tmp_path / 'secret_local_path' / 'state.json'}")
+
+        monkeypatch.setattr(mod, "update_state_snapshot", boom_persist)
+        state_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            data=json.dumps({"state": "coding"}).encode(),
+            headers=auth_headers,
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(state_req, timeout=2)
+            raise AssertionError("expected 500 on /api/state")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500
+            body = exc.read().decode("utf-8")
+            assert "secret_local_path" not in body
+            assert json.loads(body) == {"error": "Failed to persist state"}
+
+        stderr = capsys.readouterr().err
+        assert "secret_local_path" in stderr
     finally:
         srv.shutdown()
         srv.server_close()

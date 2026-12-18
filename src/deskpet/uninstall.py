@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from deskpet.bridge import post_bridge
+from deskpet.hooks import default_bridge_token_file
 
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY_S = 0.1
@@ -185,6 +186,9 @@ def _purge_state_dir(
         return
 
     _remove_file_with_retry(state_file, resolved_parent, removed, skipped)
+    _remove_file_with_retry(
+        default_bridge_token_file(state_file), resolved_parent, removed, skipped
+    )
 
     entries = list(parent.iterdir())
     if any(entry.suffix != ".tmp" and entry.name != ".state.lock" for entry in entries):

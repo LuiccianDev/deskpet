@@ -92,6 +92,24 @@ def default_state_file() -> Path:
     return root / "state.json"
 
 
+def default_bridge_token_file(state_file: Path | None = None) -> Path:
+    """Return the bridge session token path beside the shared state snapshot."""
+    target = state_file or default_state_file()
+    return target.parent / "bridge.token"
+
+
+def read_bridge_token(token_file: Path | None = None) -> str | None:
+    """Read the active bridge bearer token, failing open (None) on missing/unreadable files."""
+    path = token_file or default_bridge_token_file()
+    try:
+        if path.is_symlink():
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token or None
+
+
 def _is_error_payload(payload: dict) -> bool:
     if payload.get("is_error") or payload.get("isError") or payload.get("error"):
         return True
@@ -321,6 +339,10 @@ def dispatch_hook_stdin(
         )
 
     safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
+    headers = {"Content-Type": "application/json"}
+    token = read_bridge_token(default_bridge_token_file(target_file))
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"http://127.0.0.1:{safe_port}/event",
         data=json.dumps(
@@ -332,7 +354,7 @@ def dispatch_hook_stdin(
                 "trigger": hook_event.trigger,
             }
         ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:

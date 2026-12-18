@@ -328,3 +328,35 @@ def test_purge_state_dir_cleans_up_state_lock_alongside_tmp_files(
 
     assert skipped == []
     assert not state_dir.exists()
+
+
+def test_uninstall_authenticates_against_live_bridge_and_purges_token(tmp_path: Path, monkeypatch):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+
+    data_dir = tmp_path / ".deskpet"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    quit_calls = []
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0)
+    assert server.start() is True
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=True,
+            bridge_port=server.port,
+            state_file=data_dir / "state.json",
+        )
+        assert report.exit_code == 0
+        assert report.bridge_stopped is True
+        assert quit_calls == [True]
+        assert not (data_dir / "bridge.token").exists()
+    finally:
+        server.stop()

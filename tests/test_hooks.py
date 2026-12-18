@@ -325,6 +325,8 @@ def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path
 
 
 def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(tmp_path: Path):
+    from deskpet.hooks import default_bridge_token_file
+
     state_file = tmp_path / "state.json"
     received: list[tuple[PetState, str, bool, str]] = []
     cb = BridgeCallbacks(
@@ -333,7 +335,7 @@ def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(
         get_status=lambda: {"ok": True},
         on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
     )
-    server = BridgeServer(cb, port=0)
+    server = BridgeServer(cb, port=0, token_file=default_bridge_token_file(state_file))
     assert server.start() is True
     try:
         oversized_json = json.dumps(
@@ -377,13 +379,16 @@ def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(
 
 
 def test_dispatch_hook_stdin_bypasses_environment_proxies(monkeypatch, tmp_path: Path):
+    from deskpet.hooks import default_bridge_token_file
+
+    state_file = tmp_path / "state.json"
     received = []
     cb = BridgeCallbacks(
         on_event=lambda st, msg, busy: received.append((st, msg, busy)),
         on_character=lambda _: False,
         get_status=lambda: {"ok": True},
     )
-    server = BridgeServer(cb, port=0)
+    server = BridgeServer(cb, port=0, token_file=default_bridge_token_file(state_file))
     assert server.start() is True
 
     proxy_hits: list[bool] = []
@@ -415,7 +420,7 @@ def test_dispatch_hook_stdin_bypasses_environment_proxies(monkeypatch, tmp_path:
         ok = dispatch_hook_stdin(
             '{"hookEventName": "Stop"}',
             port=server.port,
-            state_file=tmp_path / "state.json",
+            state_file=state_file,
             timeout_s=1.0,
         )
         assert ok is True
@@ -425,4 +430,42 @@ def test_dispatch_hook_stdin_bypasses_environment_proxies(monkeypatch, tmp_path:
         stop_proxy.set()
         proxy_sock.close()
         proxy_thread.join(timeout=2.0)
+        server.stop()
+
+
+def test_dispatch_hook_stdin_authenticates_with_bridge_token_and_fails_open(tmp_path: Path):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+    from deskpet.hooks import default_bridge_token_file
+
+    state_file = tmp_path / "state.json"
+    token_file = default_bridge_token_file(state_file)
+    received = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy)),
+        on_character=lambda _pid: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=token_file)
+    assert server.start() is True
+    try:
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "PreToolUse", "toolName": "run_command"}',
+            port=server.port,
+            state_file=state_file,
+            timeout_s=1.0,
+        )
+        assert ok is True
+        assert received == [(PetState.CODING, "Running...", True)]
+
+        # Missing token file beside a different state_file still fails open and returns True.
+        isolated_state = tmp_path / "other" / "state.json"
+        ok_missing = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=server.port,
+            state_file=isolated_state,
+            timeout_s=1.0,
+        )
+        assert ok_missing is True
+        assert len(received) == 1
+    finally:
         server.stop()
