@@ -20,6 +20,7 @@ from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_bytes
 from deskpet.hooks import (
     DEFAULT_PET_ID,
     MAX_MESSAGE_LEN,
+    default_bridge_token_file,
     default_state_file,
     load_state_snapshot,
     resolve_bridge_port,
@@ -333,7 +334,12 @@ class SidecarHandler(JsonHTTPHandler):
                 print(f"deskpet sidecar: failed to persist state: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to persist state"})
                 return
-            post_bridge(self.ctx.bridge_port, "/character", {"petId": pet_id})
+            post_bridge(
+                self.ctx.bridge_port,
+                "/character",
+                {"petId": pet_id},
+                token_file=default_bridge_token_file(self.ctx.state_file),
+            )
             self._send_json(200, {"ok": True, "petId": pet_id})
             return
 
@@ -363,6 +369,7 @@ class SidecarHandler(JsonHTTPHandler):
                 self.ctx.bridge_port,
                 "/event",
                 {"state": state.value, "message": message, "agentBusy": False},
+                token_file=default_bridge_token_file(self.ctx.state_file),
             )
             self._send_json(200, {"ok": True, "state": state.value})
             return
@@ -375,7 +382,22 @@ class SidecarHandler(JsonHTTPHandler):
             data = self._read_json_object(bearer_token=self.ctx.session_token)
             if data is None:
                 return
-            recalled = post_bridge(self.ctx.bridge_port, "/shutdown", {})
+            recalled = post_bridge(
+                self.ctx.bridge_port,
+                "/shutdown",
+                {},
+                token_file=default_bridge_token_file(self.ctx.state_file),
+            )
+            if not recalled and probe_bridge(self.ctx.bridge_port) is not None:
+                self._send_json(
+                    502,
+                    {
+                        "ok": False,
+                        "recalled": False,
+                        "error": "Failed to recall desktop pet",
+                    },
+                )
+                return
             with self.ctx.launch_lock:
                 self.ctx.last_launch_mono = None
             self._send_json(200, {"ok": True, "recalled": recalled})
@@ -424,10 +446,13 @@ class SidecarHandler(JsonHTTPHandler):
                 "--hook-port",
                 str(self.ctx.bridge_port),
             ]
+            child_env = os.environ.copy()
+            child_env["DESKPET_DATA_DIR"] = str(self.ctx.state_file.parent)
             popen_kwargs: dict = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
+                "env": child_env,
             }
             if _is_windows():
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

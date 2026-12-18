@@ -392,10 +392,14 @@ def _install_plugin(
                         )
                     cfg["command"] = python_exe
                     cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
-                    cfg["env"] = {
+                    sidecar_env = {
                         "DESKPET_PORT": str(hook_port),
                         "DESKPET_PETS_DIR": str(resolved_pets_dir),
                     }
+                    raw_data_dir = os.environ.get("DESKPET_DATA_DIR", "").strip()
+                    if raw_data_dir:
+                        sidecar_env["DESKPET_DATA_DIR"] = raw_data_dir
+                    cfg["env"] = sidecar_env
                     staged_entries.append((rel_path, json.dumps(cfg, indent=2) + "\n"))
                 else:
                     raw_bytes, _ = read_regular_file_bytes(

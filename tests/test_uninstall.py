@@ -34,10 +34,17 @@ def test_uninstall_removes_owned_plugin_and_stops_bridge(tmp_path: Path, monkeyp
     plugin_dir = tmp_path / "plugins" / "deskpet"
     _make_owned_plugin(plugin_dir)
     state_file = tmp_path / ".deskpet" / "state.json"
-    calls: list[tuple[int, str, dict]] = []
+    calls: list[tuple[int, str, dict, Path | None]] = []
 
-    def fake_post(port: int, path: str, payload: dict, *, timeout_s: float = 0.3) -> bool:
-        calls.append((port, path, payload))
+    def fake_post(
+        port: int,
+        path: str,
+        payload: dict,
+        *,
+        timeout_s: float = 0.3,
+        token_file: Path | None = None,
+    ) -> bool:
+        calls.append((port, path, payload, token_file))
         return True
 
     monkeypatch.setattr("deskpet.uninstall.post_bridge", fake_post)
@@ -54,7 +61,7 @@ def test_uninstall_removes_owned_plugin_and_stops_bridge(tmp_path: Path, monkeyp
     assert report.skipped == []
     assert report.bridge_stopped is True
     assert report.exit_code == 0
-    assert calls == [(47890, "/shutdown", {})]
+    assert calls == [(47890, "/shutdown", {}, state_file.parent / "bridge.token")]
     assert not plugin_dir.exists()
 
 
@@ -420,3 +427,42 @@ def test_verify_plugin_ownership_rejects_oversized_fifo_symlink_and_junction(
     junction_reason = verify_plugin_ownership(junction_dir)
     assert junction_reason is not None
     assert "symlinked directory" in junction_reason
+
+
+def test_uninstall_stops_bridge_with_custom_state_file_independent_of_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet.bridge import BridgeCallbacks, BridgeServer
+    from deskpet.hooks import default_bridge_token_file
+
+    # Point DESKPET_DATA_DIR elsewhere to ensure uninstall_plugin uses state_file's token path.
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(tmp_path / "other_data_dir"))
+    custom_state_dir = tmp_path / "custom_state_dir"
+    custom_state_file = custom_state_dir / "state.json"
+    token_file = default_bridge_token_file(custom_state_file)
+
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    quit_calls: list[bool] = []
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0, token_file=token_file)
+    assert server.start() is True
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=False,
+            bridge_port=server.port,
+            state_file=custom_state_file,
+        )
+        assert report.exit_code == 0
+        assert report.bridge_stopped is True
+        assert quit_calls == [True]
+        assert not plugin_dir.exists()
+    finally:
+        server.stop()

@@ -1344,6 +1344,8 @@ let prevCell = null;
 let lastPetKey = '';
 let mutating = false;
 let clickTimer = null;
+let mutationError = '';
+let mutationErrorTimer = null;
 
 function hexToRgb01(hex) {
   const clean = hex.replace('#', '');
@@ -1824,6 +1826,28 @@ async function loadConfig() {
   syncActiveButtons();
 }
 
+function clearMutationError() {
+  mutationError = '';
+  if (mutationErrorTimer !== null) {
+    clearTimeout(mutationErrorTimer);
+    mutationErrorTimer = null;
+  }
+}
+
+function showMutationError(message) {
+  mutationError = message || 'Request failed';
+  bubble.textContent = mutationError;
+  bubble.hidden = false;
+  if (mutationErrorTimer !== null) {
+    clearTimeout(mutationErrorTimer);
+  }
+  mutationErrorTimer = setTimeout(() => {
+    mutationError = '';
+    mutationErrorTimer = null;
+    pollStatus(true);
+  }, 5000);
+}
+
 async function postMutation(url, payload) {
   mutating = true;
   try {
@@ -1836,11 +1860,25 @@ async function postMutation(url, payload) {
       headers,
       body: JSON.stringify(payload),
     });
-    if (res.ok) {
-      await pollStatus(true);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
     }
-    return res.ok;
+    if (res.ok && (!data || data.ok !== false)) {
+      clearMutationError();
+      await pollStatus(true);
+      return true;
+    }
+    const errMsg =
+      (data && typeof data.error === 'string' && data.error.trim()) ||
+      `Request failed (${res.status})`;
+    showMutationError(errMsg);
+    await pollStatus(true);
+    return false;
   } catch {
+    showMutationError('Sidecar request failed');
+    await pollStatus(true);
     return false;
   } finally {
     mutating = false;
@@ -1906,7 +1944,10 @@ async function pollStatus(force = false) {
       syncActiveButtons();
     }
 
-    if (snap.message && !desktopRunning) {
+    if (mutationError) {
+      bubble.textContent = mutationError;
+      bubble.hidden = false;
+    } else if (snap.message && !desktopRunning) {
       bubble.textContent = snap.message;
       bubble.hidden = false;
     } else {
