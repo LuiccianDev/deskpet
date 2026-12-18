@@ -33,8 +33,7 @@ from deskpet.hooks import (
     read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
-from deskpet.models import ManifestError
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.registry import default_pets_dir, discover_pets_with_errors, validate_pack
 from deskpet.uninstall import (
     _clear_readonly,
     _unlink_nested_symlinks,
@@ -548,16 +547,17 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_packs_or_error(pets_dir: Path) -> dict | None:
-    try:
-        packs = discover_pets(pets_dir)
-    except ManifestError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return None
-    if not packs:
+def _load_packs_or_error(
+    pets_dir: Path, *, emit_warnings: bool = True
+) -> tuple[dict, list[str]] | None:
+    packs, discovery_errors = discover_pets_with_errors(pets_dir)
+    if emit_warnings:
+        for err in discovery_errors:
+            print(f"Warning: {err}", file=sys.stderr)
+    if not packs and (emit_warnings or not discovery_errors):
         print(f"Error: No pets found in {pets_dir}", file=sys.stderr)
         return None
-    return packs
+    return packs, discovery_errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -633,9 +633,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Generated: {path}")
         return 0
 
-    packs = _load_packs_or_error(pets_dir)
-    if packs is None:
+    loaded = _load_packs_or_error(pets_dir, emit_warnings=args.command != "validate")
+    if loaded is None:
         return 1
+    packs, discovery_errors = loaded
 
     if args.command == "list":
         for pet_id, pack in packs.items():
@@ -643,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "validate":
-        all_errors: list[str] = []
+        all_errors: list[str] = list(discovery_errors)
         for pet_id, pack in packs.items():
             errors = validate_pack(pack, check_dimensions=True)
             if errors:

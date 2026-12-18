@@ -6,7 +6,12 @@ from PIL import Image
 
 from deskpet import registry
 from deskpet.models import ManifestError, PetManifest, PetPack
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
+from deskpet.registry import (
+    default_pets_dir,
+    discover_pets,
+    discover_pets_with_errors,
+    validate_pack,
+)
 
 
 def _write_pack(root: Path, pet_id: str, size: tuple[int, int] = (1536, 2288)) -> Path:
@@ -275,3 +280,70 @@ def test_validate_pack_catches_variant_decompression_bomb(tmp_path: Path, monkey
     Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
     errors = validate_pack(pack, check_dimensions=True)
     assert any("unreadable variant coding/v2" in err and "limit" in err.lower() for err in errors)
+
+
+def test_discover_pets_with_errors_isolates_corrupt_manifest(tmp_path: Path):
+    _write_pack(tmp_path, "amber")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{not json", encoding="utf-8")
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["amber"]
+    assert len(errors) == 1
+    assert "broken" in errors[0]
+
+    with pytest.raises(ManifestError, match="broken"):
+        discover_pets(tmp_path)
+
+
+def test_discover_pets_with_errors_keeps_first_sorted_pack_on_duplicate_id(tmp_path: Path):
+    _write_pack(tmp_path, "alpha")
+    dup = _write_pack(tmp_path, "beta")
+    data = json.loads((dup / "pet.json").read_text(encoding="utf-8"))
+    data["id"] = "alpha"
+    (dup / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["alpha"]
+    assert packs["alpha"].root_dir == (tmp_path / "alpha").resolve()
+    assert len(errors) == 1
+    assert "Duplicate pet id 'alpha'" in errors[0]
+
+
+def test_discover_pets_with_errors_guards_unreadable_pets_dir(tmp_path: Path, monkeypatch):
+    _write_pack(tmp_path, "amber")
+    orig_iterdir = Path.iterdir
+
+    def guarded_iterdir(self: Path):
+        if self == tmp_path:
+            raise PermissionError("Permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert packs == {}
+    assert len(errors) == 1
+    assert "Failed to scan pets directory" in errors[0]
+
+    with pytest.raises(ManifestError, match="Failed to scan pets directory"):
+        discover_pets(tmp_path)
+
+
+def test_discover_pets_with_errors_isolates_per_pack_oserror(tmp_path: Path, monkeypatch):
+    bad_dir = _write_pack(tmp_path, "amber")
+    _write_pack(tmp_path, "kitsune")
+    orig_resolve = Path.resolve
+
+    def guarded_resolve(self: Path, strict: bool = False):
+        if self == bad_dir:
+            raise PermissionError("Cannot resolve amber")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", guarded_resolve)
+
+    packs, errors = discover_pets_with_errors(tmp_path)
+    assert list(packs.keys()) == ["kitsune"]
+    assert len(errors) == 1
+    assert "amber" in errors[0]

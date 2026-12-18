@@ -104,36 +104,55 @@ def default_pets_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "pets"
 
 
+def discover_pets_with_errors(pets_dir: Path) -> tuple[dict[str, PetPack], list[str]]:
+    """Scan pets_dir/*/pet.json, isolating per-pack errors and returning (packs, errors)."""
+    try:
+        if not pets_dir.is_dir():
+            return {}, []
+        resolved_pets_dir = pets_dir.resolve()
+        entries = sorted(pets_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        return {}, [f"Failed to scan pets directory {pets_dir}: {exc}"]
+
+    discovered: dict[str, PetPack] = {}
+    errors: list[str] = []
+    for entry in entries:
+        try:
+            if _is_symlink_or_junction(entry) or not entry.is_dir():
+                continue
+            root_dir = entry.resolve()
+            if not root_dir.is_relative_to(resolved_pets_dir):
+                continue
+            manifest_path = entry / "pet.json"
+            if _is_symlink_or_junction(manifest_path) or not manifest_path.is_file():
+                continue
+            manifest = load_manifest(manifest_path)
+            if manifest.id in discovered:
+                errors.append(
+                    f"Duplicate pet id '{manifest.id}' in {manifest_path} "
+                    f"(already defined in {discovered[manifest.id].root_dir})"
+                )
+                continue
+            sprite_file = (root_dir / manifest.spritesheet_path).resolve()
+            discovered[manifest.id] = PetPack(
+                manifest=manifest,
+                root_dir=root_dir,
+                spritesheet_file=sprite_file,
+            )
+        except ManifestError as exc:
+            errors.append(str(exc))
+        except OSError as exc:
+            errors.append(f"{entry}: {exc}")
+
+    return dict(sorted(discovered.items(), key=lambda item: item[0].lower())), errors
+
+
 def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
     """Scan pets_dir/*/pet.json and return packs keyed and sorted by pet id."""
-    if not pets_dir.is_dir():
-        return {}
-
-    resolved_pets_dir = pets_dir.resolve()
-    discovered: dict[str, PetPack] = {}
-    for entry in sorted(pets_dir.iterdir(), key=lambda p: p.name.lower()):
-        if _is_symlink_or_junction(entry) or not entry.is_dir():
-            continue
-        root_dir = entry.resolve()
-        if not root_dir.is_relative_to(resolved_pets_dir):
-            continue
-        manifest_path = entry / "pet.json"
-        if _is_symlink_or_junction(manifest_path) or not manifest_path.is_file():
-            continue
-        manifest = load_manifest(manifest_path)
-        if manifest.id in discovered:
-            raise ManifestError(
-                f"Duplicate pet id '{manifest.id}' in {manifest_path} "
-                f"(already defined in {discovered[manifest.id].root_dir})"
-            )
-        sprite_file = (root_dir / manifest.spritesheet_path).resolve()
-        discovered[manifest.id] = PetPack(
-            manifest=manifest,
-            root_dir=root_dir,
-            spritesheet_file=sprite_file,
-        )
-
-    return dict(sorted(discovered.items(), key=lambda item: item[0].lower()))
+    packs, errors = discover_pets_with_errors(pets_dir)
+    if errors:
+        raise ManifestError(errors[0])
+    return packs
 
 
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:

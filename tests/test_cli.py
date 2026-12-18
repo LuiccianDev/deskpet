@@ -172,3 +172,111 @@ def test_cli_uninstall_plugin_absent_target_exits_0(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "already removed" in out.lower()
+
+
+def _write_valid_pack(root: Path, pet_id: str) -> Path:
+    pet_dir = root / pet_id
+    pet_dir.mkdir(parents=True)
+    (pet_dir / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": pet_id,
+                "displayName": pet_id.title(),
+                "description": f"{pet_id} pet",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    return pet_dir
+
+
+def test_cli_list_isolates_corrupt_pack_and_warns(tmp_path: Path, capsys):
+    _write_valid_pack(tmp_path, "demo")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "list"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "demo" in captured.out
+    assert "warning:" in captured.err.lower()
+    assert "broken" in captured.err
+
+
+def test_cli_list_unreadable_pets_dir_exits_1(tmp_path: Path, monkeypatch, capsys):
+    orig_iterdir = Path.iterdir
+
+    def guarded_iterdir(self: Path):
+        if self == tmp_path:
+            raise PermissionError("Permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+
+    code = main(["--pets-dir", str(tmp_path), "list"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "no pets" in err.lower()
+    assert "permission denied" in err.lower()
+
+
+def test_cli_validate_reports_corrupt_and_duplicate_discovery_errors(tmp_path: Path, capsys):
+    _write_valid_pack(tmp_path, "alpha")
+    dup = _write_valid_pack(tmp_path, "beta")
+    data = json.loads((dup / "pet.json").read_text(encoding="utf-8"))
+    data["id"] = "alpha"
+    (dup / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "validate"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "OK: alpha" in captured.out
+    assert "ERROR:" in captured.err
+    assert "Duplicate pet id 'alpha'" in captured.err
+    assert "broken" in captured.err
+    assert "Warning:" not in captured.err
+
+
+def test_cli_validate_all_corrupt_exits_1_with_discovery_error(tmp_path: Path, capsys):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "validate"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "ERROR:" in err
+    assert "broken" in err
+
+
+def test_cli_launch_isolates_corrupt_pack_and_launches_valid_pack(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _write_valid_pack(tmp_path, "demo")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    launched: dict = {}
+
+    def fake_run_app(valid_packs, selected, **_kwargs):
+        launched["packs"] = list(valid_packs.keys())
+        launched["selected"] = selected
+        return 0
+
+    import types
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+    code = main(["--pets-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 0
+    assert launched == {"packs": ["demo"], "selected": "demo"}
+    assert "warning:" in err.lower()
+    assert "broken" in err
