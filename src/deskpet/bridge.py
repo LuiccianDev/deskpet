@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import http.client
 import json
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,6 @@ from urllib.parse import urlsplit
 from deskpet.fs_safety import atomic_write_text, read_regular_file_text
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
-    LOOPBACK_OPENER,
     MAX_BRIDGE_TOKEN_BYTES,
     MAX_MESSAGE_LEN,
     MAX_TRIGGER_LEN,
@@ -112,6 +112,7 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = False
     daemon_threads = True
+    block_on_close = False
     max_workers = MAX_CONCURRENT_REQUESTS
 
     def __init__(
@@ -126,6 +127,8 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
         if limit < 1:
             raise ValueError("max_workers must be >= 1")
         self._worker_slots = threading.BoundedSemaphore(limit)
+        self._active_requests_lock = threading.Lock()
+        self._active_requests: set[socket.socket] = set()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
 
     def process_request(self, request, client_address) -> None:
@@ -140,15 +143,31 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address) -> None:
+        with self._active_requests_lock:
+            self._active_requests.add(request)
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._active_requests_lock:
+                self._active_requests.discard(request)
             self._worker_slots.release()
+
+    def server_close(self) -> None:
+        super().server_close()
+        with self._active_requests_lock:
+            active = list(self._active_requests)
+        for req in active:
+            with contextlib.suppress(OSError):
+                req.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                req.close()
 
 
 class JsonHTTPHandler(BaseHTTPRequestHandler):
     """Shared JSON/static HTTP handler with loopback Host/Origin/CSRF protections."""
 
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     timeout = DEFAULT_REQUEST_TIMEOUT_S
     # When True, Host/Origin must target the exact bound port and only same-origin/none
     # fetch metadata is accepted. Embedded UIs served through an IDE proxy set this to False.
@@ -194,7 +213,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         if not is_html:
             self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", self._html_csp() if is_html else _API_CSP)
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "close" if self.close_connection else "keep-alive")
         self.end_headers()
         self.wfile.write(data)
         self.wfile.flush()
@@ -202,7 +221,12 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: dict) -> None:
         self._send_bytes(status, "application/json", json.dumps(payload).encode("utf-8"))
 
+    def _has_transfer_encoding(self) -> bool:
+        return any(value.strip() for value in (self.headers.get_all("Transfer-Encoding") or ()))
+
     def _drain_bounded_body(self) -> bool:
+        if self._has_transfer_encoding():
+            return True
         raw_len = self.headers.get("Content-Length")
         try:
             length = int(raw_len) if raw_len is not None else 0
@@ -223,7 +247,10 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
 
     def _parse_loopback_host_port(self, raw_host: str) -> int | None:
-        parsed = urlsplit(f"//{raw_host}")
+        try:
+            parsed = urlsplit(f"//{raw_host}")
+        except ValueError:
+            return None
         if (
             parsed.path
             or parsed.query
@@ -241,7 +268,10 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             return None
 
     def _is_loopback_origin(self, origin: str, *, expected_port: int) -> bool:
-        parsed = urlsplit(origin)
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
         allowed_schemes = ("http",) if self.strict_loopback_port else ("http", "https")
         if (
             parsed.scheme not in allowed_schemes
@@ -327,6 +357,17 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             self._reject_json(415, {"error": "Content-Type must be application/json"})
             return None
 
+        if self._has_transfer_encoding():
+            self.close_connection = True
+            if self.headers.get_all("Content-Length"):
+                self._send_json(
+                    400,
+                    {"error": "Conflicting Transfer-Encoding and Content-Length headers"},
+                )
+            else:
+                self._send_json(501, {"error": "Transfer-Encoding is not supported"})
+            return None
+
         raw_len = self.headers.get("Content-Length")
         try:
             length = int(raw_len) if raw_len is not None else 0
@@ -358,27 +399,117 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         return data
 
 
+class _LoopbackHTTPConnection(http.client.HTTPConnection):
+    """Loopback HTTP/1.1 connection with TCP_NODELAY enabled."""
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+@dataclass
+class _PortClientSlot:
+    lock: threading.Lock
+    conn: _LoopbackHTTPConnection | None = None
+
+
+_PORT_CLIENTS_LOCK = threading.Lock()
+_PORT_CLIENTS: dict[int, _PortClientSlot] = {}
+
+
+def _get_port_client_slot(port: int) -> _PortClientSlot:
+    with _PORT_CLIENTS_LOCK:
+        slot = _PORT_CLIENTS.get(port)
+        if slot is None:
+            slot = _PortClientSlot(lock=threading.Lock())
+            _PORT_CLIENTS[port] = slot
+        return slot
+
+
+def _close_slot_connection(slot: _PortClientSlot) -> None:
+    conn = slot.conn
+    slot.conn = None
+    if conn is not None:
+        with contextlib.suppress(OSError):
+            conn.close()
+
+
+def _response_requests_close(resp: http.client.HTTPResponse) -> bool:
+    if resp.will_close:
+        return True
+    conn_hdr = resp.getheader("Connection") or ""
+    return "close" in {token.strip().lower() for token in conn_hdr.split(",")}
+
+
+def _request_loopback(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: float,
+    max_response_bytes: int = MAX_HEALTH_RESPONSE_BYTES,
+) -> tuple[int, bytes] | None:
+    """Send a persistent HTTP/1.1 request to 127.0.0.1:<port>, reconnecting once if stale."""
+    slot = _get_port_client_slot(port)
+    close_after = urlsplit(path).path == "/shutdown"
+    req_headers = dict(headers) if headers else {}
+    req_headers["Connection"] = "close" if close_after else "keep-alive"
+
+    with slot.lock:
+        for attempt in range(2):
+            reused = slot.conn is not None
+            conn = slot.conn
+            if conn is None:
+                conn = _LoopbackHTTPConnection("127.0.0.1", port, timeout=timeout_s)
+                slot.conn = conn
+            try:
+                conn.timeout = timeout_s
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout_s)
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read(max_response_bytes + 1)
+                oversized = len(raw) > max_response_bytes
+                if oversized or close_after or _response_requests_close(resp) or conn.sock is None:
+                    _close_slot_connection(slot)
+                if oversized:
+                    return None
+                return resp.status, raw
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, OSError) as exc:
+                _close_slot_connection(slot)
+                if reused and attempt == 0 and not isinstance(exc, TimeoutError):
+                    continue
+                return None
+            except (http.client.HTTPException, ValueError, OverflowError):
+                _close_slot_connection(slot)
+                return None
+    return None
+
+
 def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
     """Query the running desktop pet health endpoint, returning None if unreachable."""
     if not (1 <= port <= 65535):
         return None
-    try:
-        with LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
-            if resp.status == 200:
-                raw = resp.read(MAX_HEALTH_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_HEALTH_RESPONSE_BYTES:
-                    return None
-                data = json.loads(raw.decode("utf-8"))
-                return data if isinstance(data, dict) else None
-    except (
-        OSError,
-        http.client.HTTPException,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        ValueError,
-    ):
+    result = _request_loopback(
+        port,
+        "GET",
+        "/health",
+        timeout_s=timeout_s,
+        max_response_bytes=MAX_HEALTH_RESPONSE_BYTES,
+    )
+    if result is None:
         return None
-    return None
+    status, raw = result
+    if status != 200:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
 
 
 def post_bridge(
@@ -397,17 +528,20 @@ def post_bridge(
     headers = {"Content-Type": "application/json"}
     if resolved_token:
         headers["Authorization"] = f"Bearer {resolved_token}"
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
     try:
-        with LOOPBACK_OPENER.open(req, timeout=timeout_s) as resp:
-            return resp.status == 200
-    except (OSError, http.client.HTTPException, ValueError, OverflowError):
+        body = json.dumps(payload).encode("utf-8")
+    except (TypeError, ValueError):
         return False
+    result = _request_loopback(
+        port,
+        "POST",
+        path,
+        body=body,
+        headers=headers,
+        timeout_s=timeout_s,
+        max_response_bytes=MAX_HEALTH_RESPONSE_BYTES,
+    )
+    return result is not None and result[0] == 200
 
 
 @dataclass(frozen=True)
@@ -473,6 +607,7 @@ def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTT
                     return
                 if callbacks.on_quit is not None:
                     callbacks.on_quit()
+                self.close_connection = True
                 self._send_json(200, {"ok": True})
                 return
 

@@ -629,6 +629,77 @@ def test_bridge_enforces_host_origin_port_and_fetch_metadata(tmp_path: Path):
         )
         assert status == 403
 
+        # Malformed IPv6 / port in Host header -> 403 JSON (never drops connection)
+        for malformed_host in ("[invalid", "[::1", "127.0.0.1:notaport"):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"GET /health HTTP/1.1\r\nHost: {malformed_host}\r\nConnection: close\r\n\r\n"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: {malformed_host}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+        # Malformed IPv6 / port in Origin header -> 403 JSON (drains body cleanly)
+        for malformed_origin in (
+            "http://[invalid",
+            "http://[::1",
+            "http://127.0.0.1:notaport",
+        ):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{server.port}\r\n"
+                    f"Origin: {malformed_origin}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden origin"}
+
+        # Valid IPv6 loopback Host and Origin -> 200
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"GET /health HTTP/1.1\r\nHost: [::1]:{server.port}\r\nConnection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8"))["ok"] is True
+
+        status, _, _ = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: [::1]:{server.port}\r\n"
+                f"Origin: http://[::1]:{server.port}\r\n"
+                f"Sec-Fetch-Site: same-origin\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            ).encode(),
+        )
+        assert status == 200
+
         # Exact bound-port Origin + Sec-Fetch-Site: same-origin + valid token -> 200
         status, headers, _ = _raw_http_request(
             server.port,
@@ -650,6 +721,77 @@ def test_bridge_enforces_host_origin_port_and_fetch_metadata(tmp_path: Path):
         assert "default-src 'none'" in headers["content-security-policy"]
     finally:
         server.stop()
+
+    # Non-strict loopback port mode (used by SidecarHandler behind an IDE proxy)
+    class _RelaxedHandler(JsonHTTPHandler):
+        strict_loopback_port = False
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+        def do_POST(self) -> None:
+            if self._read_json_object() is None:
+                return
+            self._send_json(200, {"ok": True})
+
+    relaxed_server = LoopbackHTTPServer(("127.0.0.1", 0), _RelaxedHandler)
+    relaxed_port = int(relaxed_server.server_address[1])
+    relaxed_thread = threading.Thread(target=relaxed_server.serve_forever, daemon=True)
+    relaxed_thread.start()
+    try:
+        proxy_port = relaxed_port + 1 if relaxed_port < 65535 else relaxed_port - 1
+
+        for malformed_host in ("[invalid", "[::1", "127.0.0.1:notaport"):
+            status, _, body = _raw_http_request(
+                relaxed_port,
+                (
+                    f"GET /api/status HTTP/1.1\r\n"
+                    f"Host: {malformed_host}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden host"}
+
+        for malformed_origin in (
+            "http://[invalid",
+            "https://[::1",
+            "http://127.0.0.1:notaport",
+        ):
+            status, _, body = _raw_http_request(
+                relaxed_port,
+                (
+                    f"POST /api/event HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy_port}\r\n"
+                    f"Origin: {malformed_origin}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n{{}}"
+                ).encode(),
+            )
+            assert status == 403
+            assert json.loads(body.decode("utf-8")) == {"error": "Forbidden origin"}
+
+        # Valid IPv6 loopback Host and Origin on proxied port -> 200
+        status, _, body = _raw_http_request(
+            relaxed_port,
+            (
+                f"POST /api/event HTTP/1.1\r\n"
+                f"Host: [::1]:{proxy_port}\r\n"
+                f"Origin: http://[::1]:{proxy_port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            ).encode(),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+    finally:
+        relaxed_server.shutdown()
+        relaxed_server.server_close()
+        relaxed_thread.join(timeout=2.0)
 
 
 def test_bridge_token_write_rejects_symlink_target_and_parent_with_eloop(tmp_path: Path):
@@ -749,3 +891,458 @@ def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():
     assert strict._is_loopback_origin("https://localhost:8443", expected_port=8443) is False
     assert strict._is_loopback_origin("http://localhost", expected_port=80) is True
     assert strict._is_loopback_origin("http://127.0.0.1:47891", expected_port=47891) is True
+
+
+def test_http_https_origin_default_port_for_relaxed_and_strict_handlers():
+    class RelaxedHandler(JsonHTTPHandler):
+        strict_loopback_port = False
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+    class StrictHandler(JsonHTTPHandler):
+        strict_loopback_port = True
+
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            self._send_json(200, {"ok": True})
+
+    relaxed_srv = LoopbackHTTPServer(("127.0.0.1", 0), RelaxedHandler)
+    relaxed_port = relaxed_srv.server_address[1]
+    relaxed_thread = threading.Thread(target=relaxed_srv.serve_forever, daemon=True)
+    relaxed_thread.start()
+
+    strict_srv = LoopbackHTTPServer(("127.0.0.1", 0), StrictHandler)
+    strict_port = strict_srv.server_address[1]
+    strict_thread = threading.Thread(target=strict_srv.serve_forever, daemon=True)
+    strict_thread.start()
+    try:
+        # Relaxed proxy mode: Origin: https://localhost matches Host: localhost:443 -> 200
+        status, _, body = _raw_http_request(
+            relaxed_port,
+            (
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: localhost:443\r\n"
+                b"Origin: https://localhost\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+
+        # Relaxed proxy mode: Origin: https://localhost does NOT match Host: localhost:80 -> 403
+        status, _, _ = _raw_http_request(
+            relaxed_port,
+            (
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: localhost:80\r\n"
+                b"Origin: https://localhost\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+        )
+        assert status == 403
+
+        # Strict mode: https origin is rejected even when port matches bound port -> 403
+        status, _, _ = _raw_http_request(
+            strict_port,
+            (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{strict_port}\r\n"
+                f"Origin: https://127.0.0.1:{strict_port}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert status == 403
+    finally:
+        relaxed_srv.shutdown()
+        relaxed_srv.server_close()
+        relaxed_thread.join(timeout=2.0)
+        strict_srv.shutdown()
+        strict_srv.server_close()
+        strict_thread.join(timeout=2.0)
+
+
+def test_bridge_rejects_chunked_and_dual_framed_post_requests(tmp_path: Path):
+    events: list[tuple[PetState, str, bool]] = []
+    quit_calls: list[bool] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+
+        def _chunk(payload: bytes) -> bytes:
+            return f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n"
+
+        # 1) Chunked valid JSON POST /event -> 501, no callback
+        valid_body = _chunk(b'{"state":"coding","message":"hi","agentBusy":true}')
+        status, headers, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /event HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+            ).encode("ascii")
+            + valid_body,
+        )
+        assert status == 501
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        # 2) Chunked invalid JSON POST /event -> 501, no callback
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /event HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+            ).encode("ascii")
+            + _chunk(b"{not-json"),
+        )
+        assert status == 501
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        # 3) Chunked valid and invalid JSON POST /shutdown -> 501, no on_quit
+        for payload in (b"{}", b"{malformed"):
+            status, _, body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /shutdown HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{server.port}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Transfer-Encoding: chunked\r\n\r\n"
+                ).encode("ascii")
+                + _chunk(payload),
+            )
+            assert status == 501
+            assert "error" in json.loads(body.decode("utf-8"))
+
+        # 4) Both Transfer-Encoding and Content-Length -> 400 immediately without draining
+        t0 = time.monotonic()
+        status, headers, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Length: 4096\r\n\r\n"
+                f"2\r\n{{}}\r\n0\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert time.monotonic() - t0 < 1.5
+        assert status == 400
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(body.decode("utf-8"))
+
+        assert events == []
+        assert quit_calls == []
+
+        # 5) Empty-body POST /shutdown without Transfer-Encoding or Content-Length still works
+        status, _, body = _raw_http_request(
+            server.port,
+            (
+                f"POST /shutdown HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
+        assert quit_calls == [True]
+    finally:
+        server.stop()
+
+
+def test_keep_alive_reuses_connection_and_worker_thread_with_tcp_nodelay():
+    assert JsonHTTPHandler.protocol_version == "HTTP/1.1"
+    assert JsonHTTPHandler.disable_nagle_algorithm is True
+    assert LoopbackHTTPServer.allow_reuse_address is False
+    assert LoopbackHTTPServer.daemon_threads is True
+    assert LoopbackHTTPServer.block_on_close is False
+
+    seen_clients: list[tuple[str, int]] = []
+    seen_threads: list[int] = []
+    seen_server_nodelay: list[int] = []
+
+    class TrackingHandler(JsonHTTPHandler):
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            seen_clients.append(self.client_address)
+            seen_threads.append(threading.get_ident())
+            seen_server_nodelay.append(
+                self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+            )
+            self._send_json(200, {"ok": True})
+
+        def do_POST(self) -> None:
+            data = self._read_json_object()
+            if data is None:
+                return
+            seen_clients.append(self.client_address)
+            seen_threads.append(threading.get_ident())
+            seen_server_nodelay.append(
+                self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+            )
+            self._send_json(200, {"ok": True})
+
+    server = LoopbackHTTPServer(("127.0.0.1", 0), TrackingHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        from deskpet.bridge import _PORT_CLIENTS
+
+        for _ in range(10):
+            assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+            assert post_bridge(port, "/event", {"state": "coding"}, timeout_s=1.0, token="")
+
+        assert len(seen_clients) == 20
+        assert len(set(seen_clients)) == 1
+        assert len(set(seen_threads)) == 1
+        assert all(flag != 0 for flag in seen_server_nodelay)
+
+        slot = _PORT_CLIENTS[port]
+        assert slot.conn is not None
+        assert slot.conn.sock is not None
+        assert slot.conn.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+
+        # Stop must not block on the idle keep-alive socket (timeout=5.0s)
+        t0 = time.monotonic()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_persistent_client_reconnects_after_server_restart_and_idle_close(
+    monkeypatch, tmp_path: Path
+):
+    from deskpet.bridge import _PORT_CLIENTS
+
+    # 1) Server closes idle keep-alive socket on timeout -> client reconnects once automatically
+    monkeypatch.setattr(JsonHTTPHandler, "timeout", 0.08)
+    cb1 = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "generation": 1},
+    )
+    token_file_1 = tmp_path / "bridge1.token"
+    server1 = BridgeServer(cb1, port=0, token_file=token_file_1)
+    assert server1.start() is True
+    port = server1.port
+    try:
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        first_conn = _PORT_CLIENTS[port].conn
+        assert first_conn is not None
+
+        # Wait for server idle timeout to close the keep-alive socket
+        time.sleep(0.2)
+
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        assert post_bridge(
+            port,
+            "/event",
+            {"state": "coding"},
+            timeout_s=1.0,
+            token_file=token_file_1,
+        )
+        assert _PORT_CLIENTS[port].conn is not first_conn
+    finally:
+        server1.stop()
+
+    # 2) Full server restart on the same port -> client reconnects once automatically
+    monkeypatch.setattr(JsonHTTPHandler, "timeout", 5.0)
+    from deskpet.bridge import _make_handler
+
+    class RestartableServer(LoopbackHTTPServer):
+        allow_reuse_address = True
+
+    cb_gen1 = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "generation": 1},
+    )
+    cb_gen2 = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "generation": 2},
+    )
+    import secrets
+
+    restart_token_1 = secrets.token_urlsafe(24)
+    restart_token_2 = secrets.token_urlsafe(24)
+
+    restart_s1 = RestartableServer(("127.0.0.1", 0), _make_handler(cb_gen1, restart_token_1))
+    restart_port = restart_s1.server_address[1]
+    restart_t1 = threading.Thread(target=restart_s1.serve_forever, daemon=True)
+    restart_t1.start()
+    try:
+        assert probe_bridge(restart_port, timeout_s=1.0) == {"ok": True, "generation": 1}
+        assert post_bridge(
+            restart_port,
+            "/event",
+            {"state": "coding"},
+            timeout_s=1.0,
+            token=restart_token_1,
+        )
+        stale_conn = _PORT_CLIENTS[restart_port].conn
+        assert stale_conn is not None
+    finally:
+        restart_s1.shutdown()
+        restart_s1.server_close()
+        restart_t1.join(timeout=2.0)
+
+    restart_s2 = RestartableServer(
+        ("127.0.0.1", restart_port), _make_handler(cb_gen2, restart_token_2)
+    )
+    restart_t2 = threading.Thread(target=restart_s2.serve_forever, daemon=True)
+    restart_t2.start()
+    try:
+        assert probe_bridge(restart_port, timeout_s=1.0) == {"ok": True, "generation": 2}
+        assert _PORT_CLIENTS[restart_port].conn is not stale_conn
+        assert post_bridge(
+            restart_port,
+            "/event",
+            {"state": "coding"},
+            timeout_s=1.0,
+            token=restart_token_2,
+        )
+    finally:
+        restart_s2.shutdown()
+        restart_s2.server_close()
+        restart_t2.join(timeout=2.0)
+
+
+def test_persistent_client_evicts_connection_on_shutdown_and_connection_close():
+    from deskpet.bridge import _PORT_CLIENTS
+
+    close_next = {"value": False}
+    seen_clients: list[tuple[str, int]] = []
+
+    class EvictionHandler(JsonHTTPHandler):
+        def do_GET(self) -> None:
+            if not self._verify_loopback_request():
+                return
+            seen_clients.append(self.client_address)
+            if close_next["value"]:
+                self.close_connection = True
+            self._send_json(200, {"ok": True})
+
+        def do_POST(self) -> None:
+            data = self._read_json_object()
+            if data is None:
+                return
+            seen_clients.append(self.client_address)
+            if self.path == "/shutdown":
+                self.close_connection = True
+            self._send_json(200, {"ok": True})
+
+    server = LoopbackHTTPServer(("127.0.0.1", 0), EvictionHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Normal keep-alive caches connection
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert _PORT_CLIENTS[port].conn is not None
+
+        # Server returning Connection: close evicts cached connection
+        close_next["value"] = True
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert _PORT_CLIENTS[port].conn is None
+
+        # Next request opens a fresh connection and caches it
+        close_next["value"] = False
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert _PORT_CLIENTS[port].conn is not None
+        assert seen_clients[2] != seen_clients[0]
+
+        # /shutdown request evicts cached connection
+        assert post_bridge(port, "/shutdown", {}, timeout_s=1.0, token="")
+        assert _PORT_CLIENTS[port].conn is None
+
+        # Subsequent request opens a new connection
+        assert probe_bridge(port, timeout_s=1.0) == {"ok": True}
+        assert seen_clients[4] != seen_clients[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_rejections_send_connection_close_and_drain_bounded_body(tmp_path: Path):
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+
+        # 403 Forbidden origin over HTTP/1.1 keep-alive with body
+        body_403 = b"x" * 4096
+        req_403 = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Origin: https://evil.example\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_403)}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + body_403
+        status, headers, _ = _raw_http_request(server.port, req_403)
+        assert status == 403
+        assert headers.get("connection") == "close"
+
+        # 413 Payload too large (> MAX_REQUEST_BYTES, <= MAX_DRAIN_BYTES) over HTTP/1.1 keep-alive
+        body_413 = b"y" * 24000
+        req_413 = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Authorization: Bearer {server.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_413)}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + body_413
+        status, headers, _ = _raw_http_request(server.port, req_413)
+        assert status == 413
+        assert headers.get("connection") == "close"
+
+        # 415 Unsupported Media Type over HTTP/1.1 keep-alive with body
+        body_415 = b"z" * 4096
+        req_415 = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Authorization: Bearer {server.token}\r\n"
+            f"Content-Type: text/plain\r\n"
+            f"Content-Length: {len(body_415)}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + body_415
+        status, headers, _ = _raw_http_request(server.port, req_415)
+        assert status == 415
+        assert headers.get("connection") == "close"
+    finally:
+        server.stop()
