@@ -8,7 +8,7 @@
 [![PyPI](https://img.shields.io/pypi/v/deskpet)](https://pypi.org/project/deskpet/)
 [![CI](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml/badge.svg)](https://github.com/LuiccianDev/deskpet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LuiccianDev/deskpet)](https://github.com/LuiccianDev/deskpet/releases)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/LuiccianDev/deskpet/blob/master/LICENSE)
 
 </div>
@@ -17,7 +17,7 @@
 
 ## Quickstart
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or standard `pip`).
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/) (or standard `pip`).
 
 - **Try instantly without installing:** `uvx deskpet`
 - **Install globally:** `uv tool install deskpet` (or `pip install deskpet`)

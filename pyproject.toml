@@ -10,7 +10,7 @@ authors = [
 maintainers = [
   { name = "LuiccianDev"},
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 keywords = ["desktop-pet", "pyside6", "spritesheet", "antigravity", "companion"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -19,7 +19,6 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Topic :: Desktop Environment",
@@ -69,7 +68,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
 

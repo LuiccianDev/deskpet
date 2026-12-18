@@ -4,7 +4,7 @@ Thank you for contributing to `deskpet`. Please read the guidelines below before
 
 ## Development Setup
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```powershell
 git clone https://github.com/LuiccianDev/deskpet.git
