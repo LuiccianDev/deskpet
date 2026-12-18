@@ -1316,9 +1316,19 @@ function savePrefs() {
 
 const prefs = loadPrefs();
 const extractedPalettes = new Map();
+const MAX_VARIANT_CACHE = 4;
 const variantCache = new Map();
 const variantCursor = new Map();
 let activeVariant = null;
+
+function clearVariantCache() {
+  for (const img of variantCache.values()) {
+    img.onerror = null;
+    img.src = '';
+  }
+  variantCache.clear();
+  activeVariant = null;
+}
 let ideTheme = Object.assign({
   background: '#18191c',
   foreground: '#e4e6eb',
@@ -1761,6 +1771,7 @@ applyStageUI();
 
 function setSprite(petId) {
   if (!petId || petId === loadedPetId) return;
+  clearVariantCache();
   loadedPetId = petId;
   loaded = false;
   prevCell = null;
@@ -2105,10 +2116,32 @@ function selectVariantForState(petId, stateKey, trigger) {
   if (!chosen) return null;
   const cacheKey = `${petId}/${stateKey}/${chosen.id}`;
   let img = variantCache.get(cacheKey);
-  if (!img) {
-    img = new Image();
-    img.src = `/api/variant/${encodeURIComponent(petId)}/${encodeURIComponent(stateKey)}/${encodeURIComponent(chosen.id)}`;
+  if (img) {
+    variantCache.delete(cacheKey);
     variantCache.set(cacheKey, img);
+  } else {
+    img = new Image();
+    const createdImg = img;
+    createdImg.onerror = () => {
+      if (variantCache.get(cacheKey) === createdImg) {
+        variantCache.delete(cacheKey);
+      }
+      if (activeVariant && activeVariant.img === createdImg) {
+        activeVariant = null;
+      }
+    };
+    createdImg.src = `/api/variant/${encodeURIComponent(petId)}/${encodeURIComponent(stateKey)}/${encodeURIComponent(chosen.id)}`;
+    variantCache.set(cacheKey, createdImg);
+    if (variantCache.size > MAX_VARIANT_CACHE) {
+      const activeImg = activeVariant ? activeVariant.img : null;
+      for (const [oldKey, oldImg] of variantCache) {
+        if (oldKey === cacheKey || oldImg === activeImg) continue;
+        oldImg.onerror = null;
+        oldImg.src = '';
+        variantCache.delete(oldKey);
+        if (variantCache.size <= MAX_VARIANT_CACHE) break;
+      }
+    }
   }
   return {id: chosen.id, frames: chosen.frames, img};
 }

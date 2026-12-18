@@ -182,13 +182,25 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
                     ancestors.append(token)
         return f"{_HTML_CSP}; frame-ancestors {' '.join(ancestors)}"
 
-    def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        data: bytes,
+        *,
+        cache_control: str = "no-store",
+        etag: str | None = None,
+    ) -> None:
         media_type = content_type.split(";", 1)[0].strip().lower()
         is_html = media_type == "text/html"
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304 and content_type:
+            self.send_header("Content-Type", content_type)
+        if status != 304:
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache_control)
+        if etag is not None:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if not is_html:
@@ -196,7 +208,8 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", self._html_csp() if is_html else _API_CSP)
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(data)
+        if status != 304:
+            self.wfile.write(data)
         self.wfile.flush()
 
     def _send_json(self, status: int, payload: dict) -> None:
