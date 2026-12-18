@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 
 from deskpet.fs_safety import advisory_file_lock  # noqa: E402
 from deskpet.hooks import STATE_LOCK_FILENAME  # noqa: E402
