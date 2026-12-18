@@ -16,6 +16,7 @@ from deskpet.hooks import (
     DEFAULT_PET_ID,
     default_state_file,
     dispatch_hook_stdin,
+    read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
 from deskpet.models import ManifestError
@@ -29,12 +30,7 @@ from deskpet.uninstall import (
 
 
 def _read_utf8_stdin() -> str:
-    if sys.stdin is None:
-        return ""
-    buf = getattr(sys.stdin, "buffer", None)
-    if buf is not None:
-        return buf.read().decode("utf-8", errors="replace")
-    return sys.stdin.read()
+    return read_bounded_utf8_stdin()
 
 
 def _default_plugin_src_dir() -> Path:

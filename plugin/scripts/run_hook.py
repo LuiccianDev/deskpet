@@ -5,14 +5,22 @@ from __future__ import annotations
 import argparse
 import sys
 
+MAX_HOOK_STDIN_BYTES = 65536
 
-def _read_utf8_stdin() -> str:
-    if sys.stdin is None:
+
+def _read_utf8_stdin(max_bytes: int = MAX_HOOK_STDIN_BYTES) -> str:
+    if sys.stdin is None or max_bytes <= 0:
         return ""
     buf = getattr(sys.stdin, "buffer", None)
     if buf is not None:
-        return buf.read().decode("utf-8", errors="replace")
-    return sys.stdin.read()
+        raw = buf.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return ""
+        return raw.decode("utf-8", errors="replace")
+    text = sys.stdin.read(max_bytes + 1)
+    if not text or len(text.encode("utf-8", errors="replace")) > max_bytes:
+        return ""
+    return text
 
 
 def main(argv: list[str] | None = None) -> int:

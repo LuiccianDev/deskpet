@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from deskpet.hooks import DEFAULT_BRIDGE_PORT
+from deskpet.hooks import (
+    DEFAULT_BRIDGE_PORT,
+    MAX_MESSAGE_LEN,
+    MAX_TRIGGER_LEN,
+    sanitize_text,
+)
 from deskpet.models import PetState
 
 MAX_REQUEST_BYTES = 16384
@@ -187,11 +192,9 @@ def _make_handler(callbacks: BridgeCallbacks) -> type[JsonHTTPHandler]:
                 except ValueError:
                     self._send_json(400, {"error": "Invalid pet state"})
                     return
-                raw_msg = data.get("message")
-                message = raw_msg if isinstance(raw_msg, str) else ""
+                message = sanitize_text(data.get("message"), max_len=MAX_MESSAGE_LEN)
                 busy = bool(data.get("agentBusy", False))
-                raw_trigger = data.get("trigger")
-                trigger = raw_trigger.strip() if isinstance(raw_trigger, str) else ""
+                trigger = sanitize_text(data.get("trigger"), max_len=MAX_TRIGGER_LEN)
                 if callbacks.on_trigger_event is not None:
                     callbacks.on_trigger_event(state, message, busy, trigger)
                 else:

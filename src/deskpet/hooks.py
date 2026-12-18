@@ -6,6 +6,8 @@ import contextlib
 import http.client
 import json
 import os
+import re
+import sys
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +21,13 @@ DEFAULT_HOOK_TIMEOUT_S = 0.2
 DEFAULT_PET_ID = "ryu-chan"
 MAX_STATE_FILE_BYTES = 64 * 1024
 STATE_LOCK_FILENAME = ".state.lock"
+MAX_HOOK_STDIN_BYTES = 65536
+MAX_TOOL_NAME_LEN = 128
+MAX_TRIGGER_LEN = 160
+MAX_MESSAGE_LEN = 160
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 @dataclass(frozen=True)
@@ -94,15 +103,46 @@ def _is_error_payload(payload: dict) -> bool:
     return False
 
 
+def read_bounded_utf8_stdin(
+    stream: object | None = None,
+    *,
+    max_bytes: int = MAX_HOOK_STDIN_BYTES,
+) -> str:
+    """Read UTF-8 text from stdin up to max_bytes, returning empty string on overflow."""
+    source = sys.stdin if stream is None else stream
+    if source is None or max_bytes <= 0:
+        return ""
+    buf = getattr(source, "buffer", None)
+    if buf is not None:
+        raw = buf.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return ""
+        return raw.decode("utf-8", errors="replace")
+    text = source.read(max_bytes + 1)
+    if not text or len(text.encode("utf-8", errors="replace")) > max_bytes:
+        return ""
+    return text
+
+
+def sanitize_text(value: object, *, max_len: int) -> str:
+    """Strip ANSI escape sequences and control characters, then truncate to max_len."""
+    if not isinstance(value, str) or max_len <= 0:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", value)
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip()
+    return cleaned
+
+
 def _extract_tool_name(payload: dict) -> str:
     direct = payload.get("tool_name") or payload.get("toolName")
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
+    cleaned = sanitize_text(direct, max_len=MAX_TOOL_NAME_LEN)
+    if cleaned:
+        return cleaned
     tool_call = payload.get("toolCall")
     if isinstance(tool_call, dict):
-        name = tool_call.get("name")
-        if isinstance(name, str) and name.strip():
-            return name.strip()
+        return sanitize_text(tool_call.get("name"), max_len=MAX_TOOL_NAME_LEN)
     return ""
 
 
@@ -119,16 +159,22 @@ def map_hook_payload(payload: dict) -> HookEvent | None:
         state, message, busy = _SIMPLE_EVENT_MAP[event_name]
         return HookEvent(
             state=state,
-            message=message,
+            message=sanitize_text(message, max_len=MAX_MESSAGE_LEN),
             agent_busy=busy,
             source=source,
-            trigger=event_name,
+            trigger=sanitize_text(event_name, max_len=MAX_TRIGGER_LEN),
         )
 
     if event_name == "PreToolUse":
         tool = _extract_tool_name(payload)
-        msg = "Running..." if "command" in tool.lower() else "Coding..."
-        trigger = f"PreToolUse:{tool}" if tool else "PreToolUse"
+        msg = sanitize_text(
+            "Running..." if "command" in tool.lower() else "Coding...",
+            max_len=MAX_MESSAGE_LEN,
+        )
+        trigger = sanitize_text(
+            f"PreToolUse:{tool}" if tool else "PreToolUse",
+            max_len=MAX_TRIGGER_LEN,
+        )
         return HookEvent(
             state=PetState.CODING,
             message=msg,
@@ -198,12 +244,12 @@ def load_state_snapshot(path: Path) -> StateSnapshot | None:
 
     return StateSnapshot(
         state=state,
-        message=str(raw.get("message") or ""),
+        message=sanitize_text(raw.get("message"), max_len=MAX_MESSAGE_LEN),
         agent_busy=bool(raw.get("agentBusy", False)),
         pet_id=str(raw.get("petId") or DEFAULT_PET_ID),
         source=str(raw.get("source") or ""),
         updated_at=str(raw.get("updatedAt") or ""),
-        trigger=str(raw.get("trigger") or ""),
+        trigger=sanitize_text(raw.get("trigger"), max_len=MAX_TRIGGER_LEN),
     )
 
 
@@ -221,16 +267,18 @@ def update_state_snapshot(
     lock_path = path.parent / STATE_LOCK_FILENAME
     with advisory_file_lock(lock_path, dir_mode=0o700, file_mode=0o600):
         prev = load_state_snapshot(path)
+        raw_message = message if message is not None else (prev.message if prev else "")
+        raw_trigger = trigger if trigger is not None else (prev.trigger if prev else "")
         snapshot = StateSnapshot(
             state=state if state is not None else (prev.state if prev else PetState.IDLE),
-            message=message if message is not None else (prev.message if prev else ""),
+            message=sanitize_text(raw_message, max_len=MAX_MESSAGE_LEN),
             agent_busy=(
                 agent_busy if agent_busy is not None else (prev.agent_busy if prev else False)
             ),
             pet_id=pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID),
             source=source,
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            trigger=trigger if trigger is not None else (prev.trigger if prev else ""),
+            trigger=sanitize_text(raw_trigger, max_len=MAX_TRIGGER_LEN),
         )
         save_state_snapshot(path, snapshot)
         return snapshot
@@ -244,6 +292,11 @@ def dispatch_hook_stdin(
     timeout_s: float = DEFAULT_HOOK_TIMEOUT_S,
 ) -> bool:
     """Parse hook stdin, persist state snapshot, and best-effort notify local bridge."""
+    if (
+        not isinstance(raw_stdin, str)
+        or len(raw_stdin.encode("utf-8", errors="replace")) > MAX_HOOK_STDIN_BYTES
+    ):
+        return False
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
     except json.JSONDecodeError:

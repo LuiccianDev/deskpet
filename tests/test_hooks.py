@@ -1,3 +1,5 @@
+import io
+import json
 import multiprocessing
 import os
 import stat
@@ -6,13 +8,20 @@ from pathlib import Path
 
 import pytest
 
+from deskpet.bridge import BridgeCallbacks, BridgeServer
 from deskpet.hooks import (
+    MAX_HOOK_STDIN_BYTES,
+    MAX_MESSAGE_LEN,
     MAX_STATE_FILE_BYTES,
+    MAX_TOOL_NAME_LEN,
+    MAX_TRIGGER_LEN,
     StateSnapshot,
     dispatch_hook_stdin,
     load_state_snapshot,
     map_hook_payload,
+    read_bounded_utf8_stdin,
     resolve_bridge_port,
+    sanitize_text,
     save_state_snapshot,
     update_state_snapshot,
 )
@@ -206,3 +215,160 @@ def test_load_state_snapshot_rejects_symlink_fifo_and_oversized(tmp_path: Path):
         start = time.monotonic()
         assert load_state_snapshot(fifo) is None
         assert time.monotonic() - start < 1.0
+
+
+def test_read_bounded_utf8_stdin_enforces_byte_cap():
+    class _CountingBinaryStream:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+            self.bytes_read = 0
+
+        def read(self, size: int = -1) -> bytes:
+            chunk = self._buf.read(size)
+            self.bytes_read += len(chunk)
+            return chunk
+
+    class _StdinWrapper:
+        def __init__(self, payload: bytes) -> None:
+            self.buffer = _CountingBinaryStream(payload)
+
+    valid = _StdinWrapper(b'{"hookEventName": "Stop"}\xff')
+    assert read_bounded_utf8_stdin(valid) == '{"hookEventName": "Stop"}\ufffd'
+
+    oversized = _StdinWrapper(b"a" * (MAX_HOOK_STDIN_BYTES + 4096))
+    assert read_bounded_utf8_stdin(oversized) == ""
+    assert oversized.buffer.bytes_read == MAX_HOOK_STDIN_BYTES + 1
+
+    exact = _StdinWrapper(b"x" * MAX_HOOK_STDIN_BYTES)
+    assert len(read_bounded_utf8_stdin(exact)) == MAX_HOOK_STDIN_BYTES
+
+    assert read_bounded_utf8_stdin(io.StringIO("ok")) == "ok"
+    assert read_bounded_utf8_stdin(io.StringIO("a" * (MAX_HOOK_STDIN_BYTES + 1))) == ""
+    assert read_bounded_utf8_stdin(io.StringIO("\u3042" * (MAX_HOOK_STDIN_BYTES // 2))) == ""
+
+
+def test_sanitize_text_strips_ansi_control_chars_and_truncates():
+    dirty = " \x1b[31mrun\x00\r\n\t\x1b]0;title\x07_cmd\x7f \x1b[0m"
+    assert sanitize_text(dirty, max_len=64) == "run_cmd"
+    assert sanitize_text("x" * 300, max_len=MAX_TOOL_NAME_LEN) == "x" * MAX_TOOL_NAME_LEN
+    assert sanitize_text(None, max_len=32) == ""
+    assert sanitize_text(123, max_len=32) == ""
+
+
+def test_map_hook_payload_sanitizes_tool_name_and_handles_control_only_fallback():
+    ev_dirty = map_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "toolName": "\x1b[31m" + ("a\x00\r\n" * 100) + "\x1b[0m",
+        }
+    )
+    assert ev_dirty is not None
+    assert ev_dirty.state == PetState.CODING
+    assert ev_dirty.message == "Coding..."
+    assert ev_dirty.trigger == f"PreToolUse:{'a' * 100}"
+    assert len(ev_dirty.trigger) <= MAX_TRIGGER_LEN
+
+    ev_long = map_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "toolName": "z" * 500,
+        }
+    )
+    assert ev_long is not None
+    assert ev_long.trigger == f"PreToolUse:{'z' * MAX_TOOL_NAME_LEN}"
+
+    ev_ctrl_only = map_hook_payload(
+        {
+            "hookEventName": "PreToolUse",
+            "toolName": " \x00\r\n\t\x1b[31m\x1b[0m ",
+        }
+    )
+    assert ev_ctrl_only is not None
+    assert ev_ctrl_only.trigger == "PreToolUse"
+    assert ev_ctrl_only.message == "Coding..."
+
+
+def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path):
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "state": "coding",
+                "message": "\x1b[31mhi\x00\r\n" + ("m" * 300),
+                "agentBusy": True,
+                "petId": "ryu-chan",
+                "source": "hook:PreToolUse",
+                "updatedAt": "2026-12-07T22:00:00Z",
+                "trigger": "PreToolUse:\x1b[32m\x00\r\n" + ("t" * 300),
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_state_snapshot(state_file)
+    assert loaded is not None
+    assert all(ch not in loaded.message for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert all(ch not in loaded.trigger for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert len(loaded.message) == MAX_MESSAGE_LEN
+    assert len(loaded.trigger) == MAX_TRIGGER_LEN
+
+    updated = update_state_snapshot(
+        state_file,
+        state=PetState.REVIEW,
+        message="\x1b[33mLGTM\x00\r\n!\x1b[0m",
+        trigger="Stop:\x00\r\nok",
+        source="hook:Stop",
+    )
+    assert updated.message == "LGTM!"
+    assert updated.trigger == "Stop:ok"
+
+
+def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(tmp_path: Path):
+    state_file = tmp_path / "state.json"
+    received: list[tuple[PetState, str, bool, str]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy, "")),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
+    )
+    server = BridgeServer(cb, port=0)
+    assert server.start() is True
+    try:
+        oversized_json = json.dumps(
+            {"hookEventName": "PreToolUse", "toolName": "a" * (MAX_HOOK_STDIN_BYTES + 100)}
+        )
+        assert (
+            dispatch_hook_stdin(
+                oversized_json,
+                port=server.port,
+                state_file=state_file,
+                timeout_s=1.0,
+            )
+            is False
+        )
+        assert not state_file.exists()
+        assert received == []
+
+        dirty_tool = "\x1b[31mrun_command\x00\r\n" + ("x" * 20000) + "\x1b[0m"
+        payload = json.dumps({"hookEventName": "PreToolUse", "toolName": dirty_tool})
+        assert len(payload.encode("utf-8")) < MAX_HOOK_STDIN_BYTES
+
+        ok = dispatch_hook_stdin(
+            payload,
+            port=server.port,
+            state_file=state_file,
+            timeout_s=1.0,
+        )
+        assert ok is True
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert len(received) == 1
+        st, msg, busy, trig = received[0]
+        assert st == snap.state == PetState.CODING
+        assert msg == snap.message == "Running..."
+        assert busy == snap.agent_busy is True
+        assert trig == snap.trigger
+        assert len(trig) <= MAX_TRIGGER_LEN
+        assert "\x00" not in trig and "\r" not in trig and "\n" not in trig and "\x1b" not in trig
+    finally:
+        server.stop()

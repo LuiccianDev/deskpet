@@ -572,3 +572,54 @@ def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_sidecar_state_sanitizes_and_caps_message(tmp_path: Path, monkeypatch):
+    from deskpet.hooks import MAX_MESSAGE_LEN, load_state_snapshot
+
+    mod = _load_sidecar_module()
+    posted: list[tuple[int, str, dict]] = []
+    monkeypatch.setattr(
+        mod,
+        "post_bridge",
+        lambda port, path, payload: posted.append((port, path, payload)) or True,
+    )
+
+    state_file = tmp_path / "state.json"
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=47890,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        dirty_message = "\x1b[31mDone\x00\r\n" + ("x" * 300) + "\x1b[0m"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            data=json.dumps({"state": "review", "message": dirty_message}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert len(snap.message) == MAX_MESSAGE_LEN
+        assert snap.message.startswith("Donex")
+        assert "\x00" not in snap.message
+        assert "\r" not in snap.message
+        assert "\n" not in snap.message
+        assert "\x1b" not in snap.message
+
+        assert len(posted) == 1
+        _, bridge_path, bridge_payload = posted[0]
+        assert bridge_path == "/event"
+        assert bridge_payload["message"] == snap.message
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

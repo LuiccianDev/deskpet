@@ -16,9 +16,11 @@ from urllib.parse import unquote, urlsplit
 from deskpet.bridge import JsonHTTPHandler, LoopbackHTTPServer, post_bridge, probe_bridge
 from deskpet.hooks import (
     DEFAULT_PET_ID,
+    MAX_MESSAGE_LEN,
     default_state_file,
     load_state_snapshot,
     resolve_bridge_port,
+    sanitize_text,
     update_state_snapshot,
 )
 from deskpet.models import (
@@ -277,8 +279,7 @@ class SidecarHandler(JsonHTTPHandler):
             except ValueError:
                 self._send_json(400, {"error": "Invalid state"})
                 return
-            raw_msg = data.get("message")
-            message = raw_msg if isinstance(raw_msg, str) else ""
+            message = sanitize_text(data.get("message"), max_len=MAX_MESSAGE_LEN)
             try:
                 update_state_snapshot(
                     self.ctx.state_file,

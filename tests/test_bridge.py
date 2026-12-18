@@ -4,6 +4,7 @@ import urllib.request
 
 from deskpet.behavior import PetController
 from deskpet.bridge import BridgeCallbacks, BridgeServer
+from deskpet.hooks import MAX_MESSAGE_LEN, MAX_TRIGGER_LEN
 from deskpet.models import PetState
 
 
@@ -171,5 +172,45 @@ def test_bridge_shutdown_endpoint_invokes_on_quit_and_enforces_json():
             raise AssertionError("expected 415")
         except urllib.error.HTTPError as exc:
             assert exc.code == 415
+    finally:
+        server.stop()
+
+
+def test_bridge_event_sanitizes_and_caps_message_and_trigger():
+    received = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy, "")),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
+    )
+    server = BridgeServer(cb, port=0)
+    assert server.start() is True
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/event",
+            data=json.dumps(
+                {
+                    "state": "coding",
+                    "message": "\x1b[31mhi\x00\r\n" + ("m" * 300) + "\x1b[0m",
+                    "agentBusy": True,
+                    "trigger": "PreToolUse:\x1b[32m\x00\r\n" + ("t" * 300),
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            assert resp.status == 200
+        assert len(received) == 1
+        st, msg, busy, trig = received[0]
+        assert st == PetState.CODING
+        assert busy is True
+        assert len(msg) == MAX_MESSAGE_LEN
+        assert msg.startswith("him")
+        assert "\x00" not in msg and "\r" not in msg and "\n" not in msg and "\x1b" not in msg
+        assert len(trig) == MAX_TRIGGER_LEN
+        assert trig.startswith("PreToolUse:t")
+        assert "\x00" not in trig and "\r" not in trig and "\n" not in trig and "\x1b" not in trig
     finally:
         server.stop()
