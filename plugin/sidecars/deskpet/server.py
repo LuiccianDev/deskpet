@@ -40,6 +40,27 @@ from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
+LAUNCH_WINDOW_S = 15.0
+RECALL_WAIT_TIMEOUT_S = 2.0
+RECALL_POLL_INTERVAL_S = 0.05
+
+
+def _wait_for_bridge_stop(
+    bridge_port: int,
+    *,
+    timeout_s: float | None = None,
+    poll_interval_s: float | None = None,
+) -> bool:
+    """Poll probe_bridge until the desktop bridge stops responding or the deadline expires."""
+    deadline = time.monotonic() + (RECALL_WAIT_TIMEOUT_S if timeout_s is None else timeout_s)
+    interval = RECALL_POLL_INTERVAL_S if poll_interval_s is None else poll_interval_s
+    while True:
+        if probe_bridge(bridge_port) is None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(interval, remaining))
 
 
 class _AssetTooLargeError(ValueError):
@@ -94,7 +115,21 @@ class _SidecarContext:
     theme_file: Path | None = None
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
-    last_launch_mono: float | None = None
+    launch_deadline_mono: float | None = None
+
+    def is_launching(self, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        with self.launch_lock:
+            if self.launch_deadline_mono is None:
+                return False
+            if current < self.launch_deadline_mono:
+                return True
+            self.launch_deadline_mono = None
+            return False
+
+    def clear_launching(self) -> None:
+        with self.launch_lock:
+            self.launch_deadline_mono = None
 
     def safe_discover_pets(self) -> tuple[dict, str | None]:
         try:
@@ -177,6 +212,12 @@ class SidecarHandler(JsonHTTPHandler):
             packs, error = self.ctx.safe_discover_pets()
             snap = load_state_snapshot(self.ctx.state_file)
             health = probe_bridge(self.ctx.bridge_port)
+            desktop_running = health is not None
+            if desktop_running:
+                self.ctx.clear_launching()
+                desktop_launching = False
+            else:
+                desktop_launching = self.ctx.is_launching()
             snap_dict = (
                 snap.to_dict()
                 if snap
@@ -198,7 +239,8 @@ class SidecarHandler(JsonHTTPHandler):
                     snap_dict["agentBusy"] = bool(health["agentBusy"])
 
             payload: dict = {
-                "desktopRunning": health is not None,
+                "desktopRunning": desktop_running,
+                "desktopLaunching": desktop_launching,
                 "snapshot": snap_dict,
                 "theme": load_ide_theme(self.ctx.theme_file).to_dict(),
                 "pets": [
@@ -376,9 +418,12 @@ class SidecarHandler(JsonHTTPHandler):
             if data is None:
                 return
             recalled = post_bridge(self.ctx.bridge_port, "/shutdown", {})
-            with self.ctx.launch_lock:
-                self.ctx.last_launch_mono = None
-            self._send_json(200, {"ok": True, "recalled": recalled})
+            self.ctx.clear_launching()
+            if recalled:
+                stopped = _wait_for_bridge_stop(self.ctx.bridge_port)
+            else:
+                stopped = probe_bridge(self.ctx.bridge_port) is None
+            self._send_json(200, {"ok": True, "recalled": recalled, "stopped": stopped})
             return
 
         if not self._verify_loopback_request():
@@ -390,6 +435,7 @@ class SidecarHandler(JsonHTTPHandler):
         if data is None:
             return
         if probe_bridge(self.ctx.bridge_port) is not None:
+            self.ctx.clear_launching()
             self._send_json(200, {"ok": True, "alreadyRunning": True})
             return
         packs, error = self.ctx.safe_discover_pets()
@@ -399,14 +445,14 @@ class SidecarHandler(JsonHTTPHandler):
 
         with self.ctx.launch_lock:
             if probe_bridge(self.ctx.bridge_port) is not None:
+                self.ctx.launch_deadline_mono = None
                 self._send_json(200, {"ok": True, "alreadyRunning": True})
                 return
-            if (
-                self.ctx.last_launch_mono is not None
-                and time.monotonic() - self.ctx.last_launch_mono < 3.0
-            ):
+            now = time.monotonic()
+            if self.ctx.launch_deadline_mono is not None and now < self.ctx.launch_deadline_mono:
                 self._send_json(200, {"ok": True, "launching": True})
                 return
+            self.ctx.launch_deadline_mono = None
 
             snap = load_state_snapshot(self.ctx.state_file)
             candidate = snap.pet_id if snap else DEFAULT_PET_ID
@@ -436,7 +482,7 @@ class SidecarHandler(JsonHTTPHandler):
             try:
                 # cmd uses resolved Python executable and validated --pet=/--pets-dir= args
                 subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
-                self.ctx.last_launch_mono = time.monotonic()
+                self.ctx.launch_deadline_mono = time.monotonic() + LAUNCH_WINDOW_S
             except OSError as exc:
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to launch deskpet"})

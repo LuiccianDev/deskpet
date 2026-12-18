@@ -10,7 +10,12 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from deskpet.behavior import PetController
-from deskpet.bridge import BridgeCallbacks, BridgeServer
+from deskpet.bridge import (
+    BridgeCallbacks,
+    BridgeServer,
+    is_deskpet_bridge_health,
+    probe_bridge,
+)
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
     default_state_file,
@@ -19,6 +24,10 @@ from deskpet.hooks import (
 )
 from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
 from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
+
+
+class BridgeAlreadyRunningError(RuntimeError):
+    """Raised when another deskpet instance already owns the configured bridge port."""
 
 
 class _BridgeSignals(QObject):
@@ -88,6 +97,10 @@ class PetWindow(QWidget):
             server = BridgeServer(callbacks, port=hook_port)
             if server.start():
                 self._bridge = server
+            elif is_deskpet_bridge_health(probe_bridge(hook_port)):
+                raise BridgeAlreadyRunningError(
+                    f"Another deskpet instance already owns bridge port {hook_port}"
+                )
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._advance_frame)
@@ -356,14 +369,19 @@ def run_app(
     enable_bridge: bool = True,
 ) -> int:
     """Start the Qt application event loop for the selected pet pack."""
+    if enable_bridge and is_deskpet_bridge_health(probe_bridge(hook_port)):
+        return 0
     app = QApplication(sys.argv[:1])
-    window = PetWindow(
-        packs,
-        initial_pet_id,
-        auto_life=auto_life,
-        hook_port=hook_port,
-        enable_bridge=enable_bridge,
-    )
+    try:
+        window = PetWindow(
+            packs,
+            initial_pet_id,
+            auto_life=auto_life,
+            hook_port=hook_port,
+            enable_bridge=enable_bridge,
+        )
+    except BridgeAlreadyRunningError:
+        return 0
     app.aboutToQuit.connect(window.stop_bridge)
     window.show()
     try:
