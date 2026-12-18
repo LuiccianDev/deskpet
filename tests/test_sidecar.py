@@ -1106,6 +1106,10 @@ def test_sidecar_index_renders_focus_ui_controls(tmp_path: Path):
                 'id="task-form"',
                 'id="state-buttons"',
                 'id="msg-form"',
+                'id="cmd-menu"',
+                'id="reminder-bar"',
+                "function handleCommandInput(",
+                "function scheduleReminder(",
                 'id="depth-pct"',
                 "uniform float u_mode;",
             ):

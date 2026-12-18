@@ -703,6 +703,128 @@
     background: var(--surface-hover);
   }
 
+  .cmd-wrap {
+    position: relative;
+    display: grid;
+    gap: 6px;
+  }
+
+  .reminder-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+    font-size: 10.5px;
+    line-height: 1.25;
+  }
+
+  .reminder-bar[hidden] {
+    display: none;
+  }
+
+  .reminder-time {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .reminder-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+  }
+
+  .reminder-count {
+    font-size: 9.5px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .reminder-cancel {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .reminder-cancel:hover {
+    color: var(--ink);
+    background: transparent;
+  }
+
+  .cmd-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 4px);
+    z-index: 20;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px;
+    display: grid;
+    gap: 2px;
+    max-height: 168px;
+    overflow-y: auto;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  }
+
+  .cmd-menu[hidden] {
+    display: none;
+  }
+
+  .cmd-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .cmd-item:hover,
+  .cmd-item.selected {
+    background: var(--surface-hover);
+  }
+
+  .cmd-name {
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+
+  .cmd-item.selected .cmd-name {
+    color: var(--accent);
+  }
+
+  .cmd-desc {
+    color: var(--muted);
+    font-size: 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .backdrop-row {
     display: grid;
     grid-template-columns: 1fr 1fr 1fr auto;
@@ -970,10 +1092,19 @@
         </div>
       </div>
 
-      <form id="msg-form" class="msg-form">
-        <input id="msg-input" type="text" maxlength="48" placeholder="Send bubble message..." autocomplete="off">
-        <button type="submit" title="Send">↵</button>
-      </form>
+      <div class="cmd-wrap">
+        <div id="reminder-bar" class="reminder-bar" hidden>
+          <span id="reminder-time" class="reminder-time">00:00</span>
+          <span id="reminder-text" class="reminder-text"></span>
+          <span id="reminder-count" class="reminder-count" hidden></span>
+          <button id="reminder-cancel" class="reminder-cancel" type="button" title="Cancel reminder" aria-label="Cancel reminder">×</button>
+        </div>
+        <div id="cmd-menu" class="cmd-menu" role="listbox" aria-label="Quick commands" hidden></div>
+        <form id="msg-form" class="msg-form">
+          <input id="msg-input" type="text" maxlength="80" placeholder="Type /cmd, 15m reminder, or bubble..." autocomplete="off">
+          <button type="submit" title="Run or send">↵</button>
+        </form>
+      </div>
     </div>
 
     <div id="panel-appearance" class="tab-panel" role="tabpanel" hidden>
@@ -1073,6 +1204,12 @@ const launchBtn = document.getElementById('launch-btn');
 const roamingNote = document.getElementById('roaming-note');
 const msgForm = document.getElementById('msg-form');
 const msgInput = document.getElementById('msg-input');
+const cmdMenu = document.getElementById('cmd-menu');
+const reminderBar = document.getElementById('reminder-bar');
+const reminderTimeEl = document.getElementById('reminder-time');
+const reminderTextEl = document.getElementById('reminder-text');
+const reminderCountEl = document.getElementById('reminder-count');
+const reminderCancelBtn = document.getElementById('reminder-cancel');
 const focusTimeEl = document.getElementById('focus-time');
 const focusToggleBtn = document.getElementById('focus-toggle');
 const focusResetBtn = document.getElementById('focus-reset');
@@ -1876,8 +2013,9 @@ msgForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = msgInput.value.trim();
   if (!text) return;
+  closeCmdMenu();
   msgInput.value = '';
-  await postMutation('/api/state', {state: currentState, message: text});
+  await handleCommandInput(text);
 });
 
 launchBtn.addEventListener('click', () =>
@@ -2283,16 +2421,21 @@ function renderTasks() {
   }
 }
 
-taskForm.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = taskInput.value.trim().slice(0, 64);
-  if (!text) return;
-  taskInput.value = '';
+function addQuickTask(rawText) {
+  const text = String(rawText || '').trim().slice(0, 64);
+  if (!text) return false;
   quickTasks.push({id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text, done: false});
   if (quickTasks.length > 30) quickTasks = quickTasks.slice(-30);
   saveTasks();
   renderTasks();
   taskListEl.scrollTop = taskListEl.scrollHeight;
+  return true;
+}
+
+taskForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!addQuickTask(taskInput.value)) return;
+  taskInput.value = '';
 });
 
 tasksClearBtn.addEventListener('click', () => {
@@ -2301,9 +2444,357 @@ tasksClearBtn.addEventListener('click', () => {
   renderTasks();
 });
 
+const REMINDERS_KEY = 'deskpet.reminders.v1';
+
+function loadReminders() {
+  try {
+    const raw = localStorage.getItem(REMINDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((r) => r && typeof r.text === 'string' && r.text.trim() && Number.isFinite(r.dueAt))
+      .slice(0, 10)
+      .map((r, i) => ({
+        id: String(r.id || `r-${i}`),
+        text: r.text.trim().slice(0, 44),
+        dueAt: Number(r.dueAt),
+      }))
+      .sort((a, b) => a.dueAt - b.dueAt);
+  } catch {
+    return [];
+  }
+}
+
+let reminders = loadReminders();
+
+function saveReminders() {
+  try {
+    localStorage.setItem(REMINDERS_KEY, JSON.stringify(reminders));
+  } catch {
+  }
+}
+
+function parseDurationMs(token) {
+  const m = /^(\d+)([smh])$/i.exec(String(token || '').trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult = unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000;
+  return Math.min(86400000, Math.max(1000, n * mult));
+}
+
+function renderReminderBar() {
+  if (reminders.length === 0) {
+    reminderBar.hidden = true;
+    return;
+  }
+  const next = reminders[0];
+  const left = Math.max(0, next.dueAt - Date.now());
+  reminderTimeEl.textContent = formatClock(left);
+  reminderTextEl.textContent = next.text;
+  reminderTextEl.title = next.text;
+  if (reminders.length > 1) {
+    reminderCountEl.textContent = `+${reminders.length - 1}`;
+    reminderCountEl.hidden = false;
+  } else {
+    reminderCountEl.hidden = true;
+  }
+  reminderBar.hidden = false;
+}
+
+function scheduleReminder(delayMs, rawText) {
+  const text = String(rawText || '').trim().slice(0, 44) || 'Reminder!';
+  reminders.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text,
+    dueAt: Date.now() + delayMs,
+  });
+  reminders.sort((a, b) => a.dueAt - b.dueAt);
+  if (reminders.length > 10) reminders = reminders.slice(0, 10);
+  saveReminders();
+  renderReminderBar();
+  return text;
+}
+
+function tickReminders() {
+  if (reminders.length === 0) return;
+  const now = Date.now();
+  const due = [];
+  while (reminders.length > 0 && reminders[0].dueAt <= now) {
+    due.push(reminders.shift());
+  }
+  if (due.length > 0) {
+    saveReminders();
+    renderReminderBar();
+    playFocusChime();
+    const last = due[due.length - 1];
+    postMutation('/api/state', {state: 'waving', message: `⏰ ${last.text}`.slice(0, 48)});
+    return;
+  }
+  renderReminderBar();
+}
+
+reminderCancelBtn.addEventListener('click', () => {
+  if (reminders.length === 0) return;
+  reminders.shift();
+  saveReminders();
+  renderReminderBar();
+});
+
+const SLASH_COMMANDS = [
+  {name: '/25', desc: 'Start 25m focus', autoRun: true},
+  {name: '/50', desc: 'Start 50m focus', autoRun: true},
+  {name: '/break', desc: 'Start 5m break', autoRun: true},
+  {name: '/pause', desc: 'Pause timer', autoRun: true},
+  {name: '/reset', desc: 'Reset timer', autoRun: true},
+  {name: '/add', insert: '/add ', desc: 'Add quick task', autoRun: false},
+  {name: '/remind', insert: '/remind ', desc: 'Timer (e.g. 15m water)', autoRun: false},
+  {name: '/pet', insert: '/pet ', desc: 'Switch companion', autoRun: false},
+  {name: '/coding', desc: 'Coding state', autoRun: true},
+  {name: '/idle', desc: 'Idle state', autoRun: true},
+  {name: '/review', desc: 'Review state', autoRun: true},
+  {name: '/resting', desc: 'Resting state', autoRun: true},
+  {name: '/scared', desc: 'Scared state', autoRun: true},
+  {name: '/wave', desc: 'Wave hello', autoRun: true},
+  {name: '/happy', desc: 'Happy jump', autoRun: true},
+  {name: '/desktop', desc: 'Release to desktop', autoRun: true},
+  {name: '/dock', desc: 'Return to sidebar', autoRun: true},
+  {name: '/help', desc: 'Show shortcuts', autoRun: true},
+];
+
+const STATE_ALIASES = {
+  idle: 'idle',
+  coding: 'coding',
+  review: 'review',
+  resting: 'waiting',
+  waiting: 'waiting',
+  scared: 'failed',
+  failed: 'failed',
+  wave: 'waving',
+  waving: 'waving',
+  happy: 'jumping',
+  jump: 'jumping',
+  jumping: 'jumping',
+  left: 'running_left',
+  right: 'running_right',
+};
+
+let cmdMatches = [];
+let cmdSelectedIdx = 0;
+
+function closeCmdMenu() {
+  cmdMatches = [];
+  cmdSelectedIdx = 0;
+  cmdMenu.hidden = true;
+  cmdMenu.innerHTML = '';
+}
+
+function applyCmdSelection(item) {
+  if (!item) return;
+  closeCmdMenu();
+  if (item.autoRun) {
+    msgInput.value = '';
+    handleCommandInput(item.name);
+  } else {
+    msgInput.value = item.insert || `${item.name} `;
+    msgInput.focus();
+  }
+}
+
+function renderCmdMenu() {
+  const val = msgInput.value;
+  if (!val.startsWith('/') || val.includes(' ')) {
+    closeCmdMenu();
+    return;
+  }
+  const q = val.toLowerCase();
+  cmdMatches = SLASH_COMMANDS.filter((c) => c.name.startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)));
+  if (cmdMatches.length === 0) {
+    closeCmdMenu();
+    return;
+  }
+  cmdSelectedIdx = Math.min(cmdSelectedIdx, cmdMatches.length - 1);
+  cmdMenu.innerHTML = '';
+  cmdMatches.forEach((item, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cmd-item${idx === cmdSelectedIdx ? ' selected' : ''}`;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(idx === cmdSelectedIdx));
+    const nameEl = document.createElement('span');
+    nameEl.className = 'cmd-name';
+    nameEl.textContent = item.name;
+    const descEl = document.createElement('span');
+    descEl.className = 'cmd-desc';
+    descEl.textContent = item.desc;
+    btn.append(nameEl, descEl);
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      applyCmdSelection(item);
+    });
+    cmdMenu.appendChild(btn);
+  });
+  cmdMenu.hidden = false;
+}
+
+msgInput.addEventListener('input', () => {
+  cmdSelectedIdx = 0;
+  renderCmdMenu();
+});
+
+msgInput.addEventListener('keydown', (e) => {
+  if (cmdMenu.hidden || cmdMatches.length === 0) return;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdMatches.length;
+    renderCmdMenu();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    cmdSelectedIdx = (cmdSelectedIdx - 1 + cmdMatches.length) % cmdMatches.length;
+    renderCmdMenu();
+  } else if (e.key === 'Tab') {
+    e.preventDefault();
+    const item = cmdMatches[cmdSelectedIdx];
+    msgInput.value = item.insert || item.name;
+    if (!item.autoRun) closeCmdMenu();
+    else renderCmdMenu();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeCmdMenu();
+  } else if (e.key === 'Enter') {
+    const item = cmdMatches[cmdSelectedIdx];
+    if (item && !item.autoRun && msgInput.value.trim().toLowerCase() !== item.name) {
+      e.preventDefault();
+      applyCmdSelection(item);
+    } else if (item && item.autoRun && msgInput.value.trim().toLowerCase() !== item.name) {
+      e.preventDefault();
+      applyCmdSelection(item);
+    }
+  }
+});
+
+msgInput.addEventListener('blur', () => {
+  setTimeout(closeCmdMenu, 120);
+});
+
+function startFocusPreset(presetKey) {
+  if (!(presetKey in FOCUS_PRESETS)) return;
+  const meta = FOCUS_PRESETS[presetKey];
+  focusState.preset = presetKey;
+  focusState.durationMs = meta.ms;
+  focusState.remainingMs = meta.ms;
+  focusState.running = true;
+  focusState.endTime = Date.now() + meta.ms;
+  saveFocusState();
+  renderFocusUI();
+  if (meta.isBreak) {
+    postMutation('/api/state', {state: 'waiting', message: 'Taking a 5m break~'});
+  } else {
+    postMutation('/api/state', {state: 'coding', message: `Focus ${meta.label}!`});
+  }
+}
+
+async function handleCommandInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return;
+
+  const quickRem = /^(\d+[smh])(?:\s+(.*))?$/i.exec(trimmed);
+  if (quickRem) {
+    const ms = parseDurationMs(quickRem[1]);
+    if (ms) {
+      const label = scheduleReminder(ms, quickRem[2] || 'Reminder!');
+      await postMutation('/api/state', {state: currentState, message: `⏱ ${quickRem[1]}: ${label}`.slice(0, 48)});
+      return;
+    }
+  }
+
+  if (!trimmed.startsWith('/')) {
+    await postMutation('/api/state', {state: currentState, message: trimmed.slice(0, 48)});
+    return;
+  }
+
+  const parts = trimmed.slice(1).split(/\s+/);
+  const cmd = (parts[0] || '').toLowerCase();
+  const arg = trimmed.slice(1 + cmd.length).trim();
+
+  if (cmd === '25') { startFocusPreset('focus25'); return; }
+  if (cmd === '50') { startFocusPreset('focus50'); return; }
+  if (cmd === 'break') { startFocusPreset('break5'); return; }
+  if (cmd === 'pause' || cmd === 'stop') {
+    if (focusState.running) {
+      focusState.remainingMs = focusState.endTime ? Math.max(0, focusState.endTime - Date.now()) : focusState.remainingMs;
+      focusState.running = false;
+      focusState.endTime = null;
+      saveFocusState();
+      renderFocusUI();
+    }
+    return;
+  }
+  if (cmd === 'reset') {
+    focusState.running = false;
+    focusState.endTime = null;
+    focusState.remainingMs = focusState.durationMs;
+    saveFocusState();
+    renderFocusUI();
+    return;
+  }
+  if (cmd === 'add') {
+    if (addQuickTask(arg)) {
+      await postMutation('/api/state', {state: currentState, message: `Added: ${arg}`.slice(0, 48)});
+    }
+    return;
+  }
+  if (cmd === 'remind' || cmd === 'r') {
+    const remMatch = /^(\d+[smh])(?:\s+(.*))?$/i.exec(arg);
+    const ms = remMatch ? parseDurationMs(remMatch[1]) : null;
+    if (ms) {
+      const label = scheduleReminder(ms, remMatch[2] || 'Reminder!');
+      await postMutation('/api/state', {state: currentState, message: `⏱ ${remMatch[1]}: ${label}`.slice(0, 48)});
+    } else {
+      await postMutation('/api/state', {state: currentState, message: 'Usage: /remind 15m text'});
+    }
+    return;
+  }
+  if (cmd === 'pet') {
+    const q = arg.toLowerCase();
+    if (q) {
+      const match = [...petsById.values()].find(
+        (p) => p.id.toLowerCase() === q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)
+      );
+      if (match) {
+        selectPet(match.id);
+        return;
+      }
+    }
+    await postMutation('/api/state', {state: currentState, message: 'Pet not found'});
+    return;
+  }
+  if (cmd === 'desktop' || cmd === 'release') {
+    await postMutation('/api/launch', {});
+    return;
+  }
+  if (cmd === 'dock' || cmd === 'recall') {
+    await postMutation('/api/recall', {});
+    return;
+  }
+  if (cmd === 'help') {
+    await postMutation('/api/state', {state: currentState, message: '/25 /add /remind /pet /wave'});
+    return;
+  }
+  const mappedState = STATE_ALIASES[cmd] || (config?.states?.[cmd] ? cmd : null);
+  if (mappedState) {
+    await postMutation('/api/state', {state: mappedState, message: arg ? arg.slice(0, 48) : undefined});
+    return;
+  }
+  await postMutation('/api/state', {state: currentState, message: `Unknown: /${cmd}`.slice(0, 48)});
+}
+
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     tickFocus();
+    tickReminders();
   }
 });
 
@@ -2345,7 +2836,11 @@ for (const btn of widgetStack.querySelectorAll('.widget-swap')) {
 applyWidgetOrder();
 renderFocusUI();
 renderTasks();
-setInterval(tickFocus, 250);
+renderReminderBar();
+setInterval(() => {
+  tickFocus();
+  tickReminders();
+}, 250);
 
 loadConfig().then(() => pollStatus(true));
 setInterval(() => pollStatus(false), 800);
