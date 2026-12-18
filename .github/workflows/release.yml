@@ -50,10 +50,8 @@ jobs:
           print(f"Verified version parity: {tag_ver}")
           '
 
-      - name: Install dev dependencies
-        run: |
-          uv venv --clear --python 3.12 .venv
-          uv pip install --python .venv -e ".[dev]"
+      - name: Install locked dev dependencies
+        run: uv sync --locked --python 3.12 --extra dev
 
       - name: Run verification suite
         run: |
