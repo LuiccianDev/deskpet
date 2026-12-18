@@ -1216,3 +1216,338 @@ def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: 
         with pytest.raises(ValueError, match="regular file"):
             mod._read_bounded_regular_file(fifo, max_bytes=16)
         assert time.monotonic() - start < 1.0
+
+
+def _write_minimal_pack(
+    pets_dir: Path,
+    pet_id: str,
+    *,
+    display_name: str = "Amber",
+    with_variant: bool = False,
+) -> Path:
+    pack_dir = pets_dir / pet_id
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (1536, 2288), (10, 20, 30, 255)).save(
+        pack_dir / "spritesheet.webp", format="WEBP"
+    )
+    manifest: dict = {
+        "id": pet_id,
+        "displayName": display_name,
+        "description": f"{display_name} desc",
+        "spriteVersionNumber": 2,
+        "spritesheetPath": "spritesheet.webp",
+    }
+    if with_variant:
+        (pack_dir / "variants").mkdir(exist_ok=True)
+        Image.new("RGBA", (1152, 208), (40, 50, 60, 255)).save(
+            pack_dir / "variants" / "coding_v2.webp", format="WEBP"
+        )
+        manifest["variants"] = {
+            "coding": [
+                {
+                    "id": "v2",
+                    "path": "variants/coding_v2.webp",
+                    "frames": 6,
+                    "triggers": ["PreToolUse:run_command"],
+                }
+            ]
+        }
+    (pack_dir / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return pack_dir
+
+
+def test_sidecar_pack_discovery_cache_hits_and_invalidates_on_disk_changes(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    import shutil
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber_dir = _write_minimal_pack(pets_dir, "amber", display_name="Amber")
+
+    discover_calls = 0
+    validate_calls = 0
+    real_discover = mod.discover_pets
+    real_validate = mod.validate_pack
+
+    def counting_discover(path):
+        nonlocal discover_calls
+        discover_calls += 1
+        return real_discover(path)
+
+    def counting_validate(pack, *, check_dimensions=True):
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(pack, check_dimensions=check_dimensions)
+
+    monkeypatch.setattr(mod, "discover_pets", counting_discover)
+    monkeypatch.setattr(mod, "validate_pack", counting_validate)
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for _ in range(3):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Cache-Control"] == "no-store"
+                data = json.loads(resp.read().decode("utf-8"))
+            assert [p["displayName"] for p in data["pets"]] == ["Amber"]
+
+        assert discover_calls == 1
+        assert validate_calls == 1
+
+        # Edit pet.json in place and bump mtime explicitly for coarse filesystems.
+        manifest_path = amber_dir / "pet.json"
+        updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+        updated["displayName"] = "Amber Prime"
+        manifest_path.write_text(json.dumps(updated), encoding="utf-8")
+        st = manifest_path.stat()
+        os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert [p["displayName"] for p in data["pets"]] == ["Amber Prime"]
+        assert discover_calls == 2
+        assert validate_calls == 2
+
+        # Add a second pack -> cache invalidates and picks up the new pack.
+        _write_minimal_pack(pets_dir, "kitsune", display_name="Kitsune")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert [p["id"] for p in data["pets"]] == ["amber", "kitsune"]
+        assert discover_calls == 3
+
+        # Remove the second pack -> cache invalidates and drops it.
+        shutil.rmtree(pets_dir / "kitsune")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert [p["id"] for p in data["pets"]] == ["amber"]
+        assert discover_calls == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_bridge_probe_ttl_and_mutation_invalidation(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    _write_minimal_pack(pets_dir, "amber", display_name="Amber")
+
+    now = [100.0]
+    probe_calls = 0
+    bridge_state: list[dict | None] = [None]
+
+    def fake_probe(_port: int) -> dict | None:
+        nonlocal probe_calls
+        probe_calls += 1
+        return bridge_state[0]
+
+    monkeypatch.setattr(mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(mod, "probe_bridge", fake_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda *_a, **_kw: True)
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *_a, **_kw: object())
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47890,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        # Repeated /api/status calls within TTL invoke probe_bridge at most once.
+        for _ in range(4):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            assert data["desktopRunning"] is False
+        assert probe_calls == 1
+
+        # Advancing clock past TTL triggers a fresh probe.
+        now[0] += mod.DEFAULT_BRIDGE_PROBE_TTL_S + 0.1
+        bridge_state[0] = {"ok": True, "petId": "amber", "state": "coding", "agentBusy": True}
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["desktopRunning"] is True
+        assert data["snapshot"]["state"] == "coding"
+        assert probe_calls == 2
+
+        # POST /api/recall immediately invalidates cached probe without waiting for TTL.
+        bridge_state[0] = None
+        recall_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(recall_req, timeout=2) as resp:
+            assert resp.status == 200
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["desktopRunning"] is False
+        assert probe_calls == 3
+
+        # POST /api/launch invalidates cached probe immediately.
+        launch_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(launch_req, timeout=2) as resp:
+            assert resp.status == 200
+        bridge_state[0] = {"ok": True, "petId": "amber", "state": "idle", "agentBusy": False}
+        probes_before_status = probe_calls
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["desktopRunning"] is True
+        assert probe_calls == probes_before_status + 1
+
+        # POST /api/character and /api/state also invalidate the bridge probe cache.
+        for endpoint, body in (
+            ("/api/character", {"petId": "amber"}),
+            ("/api/state", {"state": "review", "message": "ok"}),
+        ):
+            before = probe_calls
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{endpoint}",
+                data=json.dumps(body).encode("utf-8"),
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+                assert resp.status == 200
+            assert probe_calls == before + 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_sprite_and_variant_etag_304_and_cache_control(tmp_path: Path, monkeypatch):
+    import os
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber_dir = _write_minimal_pack(pets_dir, "amber", display_name="Amber", with_variant=True)
+
+    read_calls = 0
+    real_read = mod._read_bounded_regular_file
+
+    def counting_read(path, max_bytes=mod.MAX_SPRITE_BYTES):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(mod, "_read_bounded_regular_file", counting_read)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # /api/config and /api/status must preserve Cache-Control: no-store.
+        for api_path in ("/api/config", "/api/status"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{api_path}", timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Cache-Control"] == "no-store"
+
+        # Test both /api/sprite/<id> and /api/variant/<id>/<state>/<var>.
+        for url_path, asset_file in (
+            ("/api/sprite/amber", amber_dir / "spritesheet.webp"),
+            ("/api/variant/amber/coding/v2", amber_dir / "variants" / "coding_v2.webp"),
+        ):
+            reads_before = read_calls
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{url_path}", timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Cache-Control"] == "private, no-cache"
+                etag = resp.headers["ETag"]
+                assert etag is not None and etag.startswith('"') and etag.endswith('"')
+                body = resp.read()
+                assert len(body) > 0
+            assert read_calls == reads_before + 1
+
+            # Follow-up with matching If-None-Match returns 304 without reading file bytes.
+            for inm in (etag, f"W/{etag}", f'"other-tag", {etag}'):
+                cond_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{url_path}",
+                    headers={"If-None-Match": inm},
+                )
+                try:
+                    urllib.request.urlopen(cond_req, timeout=2)
+                    raise AssertionError(f"expected 304 for {url_path} with If-None-Match={inm}")
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 304
+                    assert exc.headers["ETag"] == etag
+                    assert exc.headers["Cache-Control"] == "private, no-cache"
+                    assert exc.read() == b""
+            assert read_calls == reads_before + 1
+
+            # Updating the file on disk invalidates the ETag and returns 200 with new bytes.
+            Image.new("RGBA", (64, 64), (255, 0, 128, 255)).save(asset_file, format="WEBP")
+            st = asset_file.stat()
+            os.utime(asset_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            stale_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{url_path}",
+                headers={"If-None-Match": etag},
+            )
+            with urllib.request.urlopen(stale_req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["ETag"] != etag
+                assert len(resp.read()) > 0
+            assert read_calls == reads_before + 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Cache-Control"] == "no-store"
+            html = resp.read().decode("utf-8")
+        assert "setInterval(() => pollStatus(false), 800)" not in html
+        assert "function stopStatusPolling(" in html
+        assert "function scheduleNextPoll(" in html
+        assert "function computePollDelayMs(" in html
+        assert "if (document.hidden)" in html
+        assert "pollStatus(true);" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

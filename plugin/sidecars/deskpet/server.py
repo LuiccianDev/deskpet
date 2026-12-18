@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -40,6 +41,95 @@ from deskpet.theme import load_ide_theme
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 DEFAULT_SIDECAR_PORT = 47910
+DEFAULT_BRIDGE_PROBE_TTL_S = 1.5
+_ASSET_CACHE_CONTROL = "private, no-cache"
+
+
+def _format_etag(st: os.stat_result) -> str:
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for raw_tag in if_none_match.split(","):
+        tag = raw_tag.strip()
+        if tag == "*":
+            return True
+        if tag.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
+def _serialize_pets_catalog(packs: dict) -> list[dict]:
+    return [
+        {
+            "id": pid,
+            "displayName": pack.manifest.display_name,
+            "description": pack.manifest.description,
+            "author": pack.manifest.author or "",
+            "variants": {
+                s_key: [
+                    {
+                        "id": var.id,
+                        "frames": var.frames,
+                        "triggers": list(var.triggers),
+                    }
+                    for var in v_list
+                ]
+                for s_key, v_list in pack.manifest.variants.items()
+            },
+        }
+        for pid, pack in packs.items()
+    ]
+
+
+def _pets_dir_fingerprint(pets_dir: Path) -> tuple | None:
+    try:
+        dir_st = pets_dir.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return (dir_st.st_mode, dir_st.st_mtime_ns, dir_st.st_size)
+
+    entries: list[tuple] = []
+    try:
+        with os.scandir(pets_dir) as it:
+            for entry in it:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    manifest_path = Path(entry.path) / "pet.json"
+                    try:
+                        jst = manifest_path.lstat()
+                        manifest_fp: tuple | None = (
+                            jst.st_mode,
+                            jst.st_mtime_ns,
+                            jst.st_size,
+                        )
+                    except OSError:
+                        manifest_fp = None
+                    entries.append(
+                        (entry.name, est.st_mode, est.st_mtime_ns, est.st_size, manifest_fp)
+                    )
+                else:
+                    entries.append((entry.name, est.st_mode, est.st_mtime_ns, est.st_size, None))
+    except OSError:
+        return None
+
+    entries.sort(key=lambda item: item[0].lower())
+    return (dir_st.st_mode, dir_st.st_mtime_ns, dir_st.st_size, tuple(entries))
+
+
+@dataclass(frozen=True)
+class _PackCacheEntry:
+    fingerprint: tuple | None
+    packs: dict
+    catalog: list[dict]
+    error: str | None
 
 
 class _AssetTooLargeError(ValueError):
@@ -95,19 +185,78 @@ class _SidecarContext:
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
     last_launch_mono: float | None = None
+    bridge_probe_ttl_s: float = DEFAULT_BRIDGE_PROBE_TTL_S
+    _pack_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    _pack_cache: _PackCacheEntry | None = None
+    _bridge_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    _bridge_cache_mono: float | None = None
+    _bridge_cache_value: dict | None = None
+    _bridge_cache_gen: int = 0
+
+    def _get_pack_cache(self) -> _PackCacheEntry:
+        fingerprint = _pets_dir_fingerprint(self.pets_dir)
+        with self._pack_cache_lock:
+            cached = self._pack_cache
+            if cached is not None and cached.fingerprint == fingerprint:
+                return cached
+            try:
+                packs = discover_pets(self.pets_dir)
+            except ManifestError as exc:
+                print(f"deskpet sidecar: failed to discover pets: {exc}", file=sys.stderr)
+                entry = _PackCacheEntry(
+                    fingerprint=fingerprint,
+                    packs={},
+                    catalog=[],
+                    error="Failed to load pet packs",
+                )
+            else:
+                valid_packs = {
+                    pid: pack
+                    for pid, pack in packs.items()
+                    if not validate_pack(pack, check_dimensions=False)
+                }
+                entry = _PackCacheEntry(
+                    fingerprint=fingerprint,
+                    packs=valid_packs,
+                    catalog=_serialize_pets_catalog(valid_packs),
+                    error=None,
+                )
+            self._pack_cache = entry
+            return entry
 
     def safe_discover_pets(self) -> tuple[dict, str | None]:
-        try:
-            packs = discover_pets(self.pets_dir)
-        except ManifestError as exc:
-            print(f"deskpet sidecar: failed to discover pets: {exc}", file=sys.stderr)
-            return {}, "Failed to load pet packs"
-        valid_packs = {
-            pid: pack
-            for pid, pack in packs.items()
-            if not validate_pack(pack, check_dimensions=False)
-        }
-        return valid_packs, None
+        entry = self._get_pack_cache()
+        return entry.packs, entry.error
+
+    def get_pet_catalog(self) -> tuple[dict, list[dict], str | None]:
+        entry = self._get_pack_cache()
+        return entry.packs, entry.catalog, entry.error
+
+    def probe_bridge_cached(self) -> dict | None:
+        now = time.monotonic()
+        with self._bridge_cache_lock:
+            if (
+                self._bridge_cache_mono is not None
+                and now - self._bridge_cache_mono < self.bridge_probe_ttl_s
+            ):
+                return (
+                    dict(self._bridge_cache_value) if self._bridge_cache_value is not None else None
+                )
+            gen = self._bridge_cache_gen
+
+        result = probe_bridge(self.bridge_port)
+        fetched_at = time.monotonic()
+        with self._bridge_cache_lock:
+            if self._bridge_cache_gen == gen:
+                self._bridge_cache_mono = fetched_at
+                self._bridge_cache_value = dict(result) if result is not None else None
+        return result
+
+    def invalidate_bridge_probe(self) -> None:
+        with self._bridge_cache_lock:
+            self._bridge_cache_gen += 1
+            self._bridge_cache_mono = None
+            self._bridge_cache_value = None
 
     def build_config_payload(self) -> dict:
         return {
@@ -174,9 +323,9 @@ class SidecarHandler(JsonHTTPHandler):
             return
 
         if path == "/api/status":
-            packs, error = self.ctx.safe_discover_pets()
+            _packs, catalog, error = self.ctx.get_pet_catalog()
             snap = load_state_snapshot(self.ctx.state_file)
-            health = probe_bridge(self.ctx.bridge_port)
+            health = self.ctx.probe_bridge_cached()
             snap_dict = (
                 snap.to_dict()
                 if snap
@@ -201,26 +350,7 @@ class SidecarHandler(JsonHTTPHandler):
                 "desktopRunning": health is not None,
                 "snapshot": snap_dict,
                 "theme": load_ide_theme(self.ctx.theme_file).to_dict(),
-                "pets": [
-                    {
-                        "id": pid,
-                        "displayName": pack.manifest.display_name,
-                        "description": pack.manifest.description,
-                        "author": pack.manifest.author or "",
-                        "variants": {
-                            s_key: [
-                                {
-                                    "id": var.id,
-                                    "frames": var.frames,
-                                    "triggers": list(var.triggers),
-                                }
-                                for var in v_list
-                            ]
-                            for s_key, v_list in pack.manifest.variants.items()
-                        },
-                    }
-                    for pid, pack in packs.items()
-                ],
+                "pets": catalog,
             }
             if error:
                 payload["error"] = error
@@ -234,26 +364,18 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet sprite"})
                 return
-            raw_sprite = pack.root_dir.resolve() / pack.manifest.spritesheet_path
-            try:
-                sprite_bytes = _read_bounded_regular_file(raw_sprite, MAX_SPRITE_BYTES)
-            except _AssetTooLargeError as exc:
-                self._send_json(413, {"error": str(exc)})
-                return
-            except ValueError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            except OSError as exc:
-                print(
-                    f"deskpet sidecar: failed to read sprite for {pet_id}: {exc}",
-                    file=sys.stderr,
-                )
-                self._send_json(500, {"error": "Failed to read sprite"})
-                return
-            self._send_bytes(200, "image/webp", sprite_bytes)
+            root = pack.root_dir.resolve()
+            raw_sprite = root / pack.manifest.spritesheet_path
+            self._serve_webp_asset(
+                raw_sprite,
+                root,
+                not_found_error="Unknown or invalid pet sprite",
+                read_error_context=f"sprite for {pet_id}",
+                read_error_kind="sprite",
+            )
             return
 
         if path.startswith("/api/variant/"):
@@ -267,7 +389,7 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet pack"})
                 return
             var = next(
@@ -279,34 +401,75 @@ class SidecarHandler(JsonHTTPHandler):
                 return
             root = pack.root_dir.resolve()
             raw_vfile = root / var.path
-            vfile = raw_vfile.resolve()
-            if (
-                is_symlink_or_junction(raw_vfile)
-                or not vfile.is_relative_to(root)
-                or not vfile.is_file()
-            ):
-                self._send_json(404, {"error": "Variant file not found"})
-                return
-            try:
-                variant_bytes = _read_bounded_regular_file(raw_vfile, MAX_SPRITE_BYTES)
-            except _AssetTooLargeError as exc:
-                self._send_json(413, {"error": str(exc)})
-                return
-            except ValueError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            except OSError as exc:
-                print(
-                    f"deskpet sidecar: failed to read variant "
-                    f"{pet_id}/{state_key}/{variant_id}: {exc}",
-                    file=sys.stderr,
-                )
-                self._send_json(500, {"error": "Failed to read variant"})
-                return
-            self._send_bytes(200, "image/webp", variant_bytes)
+            self._serve_webp_asset(
+                raw_vfile,
+                root,
+                not_found_error="Variant file not found",
+                read_error_context=f"variant {pet_id}/{state_key}/{variant_id}",
+                read_error_kind="variant",
+            )
             return
 
         self._send_json(404, {"error": "Not found"})
+
+    def _serve_webp_asset(
+        self,
+        raw_path: Path,
+        root: Path,
+        *,
+        not_found_error: str,
+        read_error_context: str,
+        read_error_kind: str,
+    ) -> None:
+        resolved = raw_path.resolve()
+        if is_symlink_or_junction(raw_path) or not resolved.is_relative_to(root):
+            self._send_json(404, {"error": not_found_error})
+            return
+        try:
+            st = raw_path.lstat()
+        except OSError:
+            self._send_json(404, {"error": not_found_error})
+            return
+        if not stat.S_ISREG(st.st_mode):
+            self._send_json(404, {"error": "Asset must be a regular file"})
+            return
+        if st.st_size > MAX_SPRITE_BYTES:
+            self._send_json(413, {"error": f"Asset exceeds {MAX_SPRITE_BYTES} byte limit"})
+            return
+
+        etag = _format_etag(st)
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self._send_bytes(
+                304,
+                "image/webp",
+                b"",
+                cache_control=_ASSET_CACHE_CONTROL,
+                etag=etag,
+            )
+            return
+
+        try:
+            asset_bytes = _read_bounded_regular_file(raw_path, MAX_SPRITE_BYTES)
+        except _AssetTooLargeError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(404, {"error": str(exc)})
+            return
+        except OSError as exc:
+            print(
+                f"deskpet sidecar: failed to read {read_error_context}: {exc}",
+                file=sys.stderr,
+            )
+            self._send_json(500, {"error": f"Failed to read {read_error_kind}"})
+            return
+        self._send_bytes(
+            200,
+            "image/webp",
+            asset_bytes,
+            cache_control=_ASSET_CACHE_CONTROL,
+            etag=etag,
+        )
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
@@ -334,6 +497,7 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": "Failed to persist state"})
                 return
             post_bridge(self.ctx.bridge_port, "/character", {"petId": pet_id})
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "petId": pet_id})
             return
 
@@ -364,6 +528,7 @@ class SidecarHandler(JsonHTTPHandler):
                 "/event",
                 {"state": state.value, "message": message, "agentBusy": False},
             )
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "state": state.value})
             return
 
@@ -378,6 +543,7 @@ class SidecarHandler(JsonHTTPHandler):
             recalled = post_bridge(self.ctx.bridge_port, "/shutdown", {})
             with self.ctx.launch_lock:
                 self.ctx.last_launch_mono = None
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "recalled": recalled})
             return
 
@@ -389,6 +555,7 @@ class SidecarHandler(JsonHTTPHandler):
         data = self._read_json_object(bearer_token=self.ctx.session_token)
         if data is None:
             return
+        self.ctx.invalidate_bridge_probe()
         if probe_bridge(self.ctx.bridge_port) is not None:
             self._send_json(200, {"ok": True, "alreadyRunning": True})
             return
@@ -399,6 +566,7 @@ class SidecarHandler(JsonHTTPHandler):
 
         with self.ctx.launch_lock:
             if probe_bridge(self.ctx.bridge_port) is not None:
+                self.ctx.invalidate_bridge_probe()
                 self._send_json(200, {"ok": True, "alreadyRunning": True})
                 return
             if (
@@ -441,6 +609,7 @@ class SidecarHandler(JsonHTTPHandler):
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)
                 self._send_json(500, {"error": "Failed to launch deskpet"})
                 return
+        self.ctx.invalidate_bridge_probe()
         self._send_json(200, {"ok": True, "launched": True})
 
 

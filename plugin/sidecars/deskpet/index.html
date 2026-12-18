@@ -1344,6 +1344,15 @@ let prevCell = null;
 let lastPetKey = '';
 let mutating = false;
 let clickTimer = null;
+const POLL_ACTIVE_MS = 800;
+const POLL_UNCHANGED_MS = 2000;
+const POLL_DESKTOP_MS = 2500;
+const POLL_ERROR_MS = 3000;
+let pollTimer = null;
+let pollInFlight = false;
+let pollSeq = 0;
+let lastStatusFingerprint = '';
+let unchangedPollCount = 0;
 
 function hexToRgb01(hex) {
   const clean = hex.replace('#', '');
@@ -1824,8 +1833,33 @@ async function loadConfig() {
   syncActiveButtons();
 }
 
+function stopStatusPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function computePollDelayMs(ok) {
+  if (!ok) return POLL_ERROR_MS;
+  if (desktopRunning) return POLL_DESKTOP_MS;
+  if (agentBusy) return POLL_ACTIVE_MS;
+  if (unchangedPollCount >= 3) return POLL_UNCHANGED_MS;
+  return POLL_ACTIVE_MS;
+}
+
+function scheduleNextPoll(delayMs) {
+  stopStatusPolling();
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollStatus(false);
+  }, delayMs);
+}
+
 async function postMutation(url, payload) {
   mutating = true;
+  unchangedPollCount = 0;
   try {
     const headers = {'Content-Type': 'application/json'};
     if (SIDECAR_TOKEN) {
@@ -1844,16 +1878,31 @@ async function postMutation(url, payload) {
     return false;
   } finally {
     mutating = false;
+    if (!document.hidden && pollTimer === null && !pollInFlight) {
+      scheduleNextPoll(POLL_ACTIVE_MS);
+    }
   }
 }
 
 async function pollStatus(force = false) {
-  if (mutating && !force) return;
+  if (document.hidden && !force) {
+    stopStatusPolling();
+    return;
+  }
+  if ((mutating || pollInFlight) && !force) return;
+  stopStatusPolling();
+  const seq = ++pollSeq;
+  pollInFlight = true;
+  if (force) {
+    unchangedPollCount = 0;
+  }
+  let ok = false;
   try {
     const res = await fetch('/api/status');
     if (!res.ok) return;
     const data = await res.json();
-    if (mutating && !force) return;
+    if (seq !== pollSeq || (mutating && !force)) return;
+    ok = true;
 
     if (data.theme && typeof data.theme.background === 'string') {
       const themeKey = `${data.theme.background}|${data.theme.foreground}|${data.theme.accent}|${data.theme.preset || ''}`;
@@ -1912,7 +1961,32 @@ async function pollStatus(force = false) {
     } else {
       bubble.hidden = true;
     }
+
+    const statusFingerprint = JSON.stringify([
+      desktopRunning,
+      agentBusy,
+      activePet,
+      currentState,
+      snap.message || '',
+      snap.trigger || '',
+      snap.updatedAt || '',
+      lastThemeKey,
+      lastPetKey,
+    ]);
+    if (statusFingerprint === lastStatusFingerprint) {
+      unchangedPollCount += 1;
+    } else {
+      lastStatusFingerprint = statusFingerprint;
+      unchangedPollCount = 0;
+    }
   } catch {
+  } finally {
+    if (seq === pollSeq) {
+      pollInFlight = false;
+      if (!document.hidden) {
+        scheduleNextPoll(computePollDelayMs(ok));
+      }
+    }
   }
 }
 
@@ -2792,9 +2866,14 @@ async function handleCommandInput(raw) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
+  if (document.hidden) {
+    stopStatusPolling();
+  } else {
+    prevTime = null;
+    unchangedPollCount = 0;
     tickFocus();
     tickReminders();
+    pollStatus(true);
   }
 });
 
@@ -2842,8 +2921,11 @@ setInterval(() => {
   tickReminders();
 }, 250);
 
-loadConfig().then(() => pollStatus(true));
-setInterval(() => pollStatus(false), 800);
+loadConfig().then(() => {
+  if (!document.hidden) {
+    pollStatus(true);
+  }
+});
 requestAnimationFrame(tick);
 </script>
 </body>
