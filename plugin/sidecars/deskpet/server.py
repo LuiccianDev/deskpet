@@ -44,6 +44,7 @@ SIDECAR_STATE_LOCK_TIMEOUT_S = 0.5
 LAUNCH_WINDOW_S = 15.0
 RECALL_WAIT_TIMEOUT_S = 2.0
 RECALL_POLL_INTERVAL_S = 0.05
+_SPRITE_CACHE_CONTROL = "private, max-age=300"
 
 
 def _wait_for_bridge_stop(
@@ -68,9 +69,26 @@ class _AssetTooLargeError(ValueError):
     """Raised when a sprite or variant asset exceeds MAX_SPRITE_BYTES."""
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> bytes:
+def _weak_etag(st: os.stat_result) -> str:
+    return f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/")
+    for raw_tag in if_none_match.split(","):
+        candidate = raw_tag.strip()
+        if candidate == "*" or candidate.removeprefix("W/") == target:
+            return True
+    return False
+
+
+def _read_bounded_regular_file_with_stat(
+    path: Path, max_bytes: int = MAX_SPRITE_BYTES
+) -> tuple[bytes, os.stat_result]:
     try:
-        data, _st = read_regular_file_bytes(path, max_bytes=max_bytes)
+        data, st = read_regular_file_bytes(path, max_bytes=max_bytes)
     except OSError as exc:
         if exc.errno == errno.EFBIG:
             raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit") from exc
@@ -79,6 +97,11 @@ def _read_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) ->
         ):
             raise ValueError("Asset must be a regular file") from exc
         raise
+    return data, st
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> bytes:
+    data, _st = _read_bounded_regular_file_with_stat(path, max_bytes=max_bytes)
     return data
 
 
@@ -286,7 +309,9 @@ class SidecarHandler(JsonHTTPHandler):
                 return
             raw_sprite = pack.root_dir.resolve() / pack.manifest.spritesheet_path
             try:
-                sprite_bytes = _read_bounded_regular_file(raw_sprite, MAX_SPRITE_BYTES)
+                sprite_bytes, st = _read_bounded_regular_file_with_stat(
+                    raw_sprite, MAX_SPRITE_BYTES
+                )
             except _AssetTooLargeError as exc:
                 self._send_json(413, {"error": str(exc)})
                 return
@@ -300,7 +325,23 @@ class SidecarHandler(JsonHTTPHandler):
                 )
                 self._send_json(500, {"error": "Failed to read sprite"})
                 return
-            self._send_bytes(200, "image/webp", sprite_bytes)
+            etag = _weak_etag(st)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._send_bytes(
+                    304,
+                    "image/webp",
+                    b"",
+                    cache_control=_SPRITE_CACHE_CONTROL,
+                    etag=etag,
+                )
+                return
+            self._send_bytes(
+                200,
+                "image/webp",
+                sprite_bytes,
+                cache_control=_SPRITE_CACHE_CONTROL,
+                etag=etag,
+            )
             return
 
         if path.startswith("/api/variant/"):
@@ -335,7 +376,9 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(404, {"error": "Variant file not found"})
                 return
             try:
-                variant_bytes = _read_bounded_regular_file(raw_vfile, MAX_SPRITE_BYTES)
+                variant_bytes, st = _read_bounded_regular_file_with_stat(
+                    raw_vfile, MAX_SPRITE_BYTES
+                )
             except _AssetTooLargeError as exc:
                 self._send_json(413, {"error": str(exc)})
                 return
@@ -350,7 +393,23 @@ class SidecarHandler(JsonHTTPHandler):
                 )
                 self._send_json(500, {"error": "Failed to read variant"})
                 return
-            self._send_bytes(200, "image/webp", variant_bytes)
+            etag = _weak_etag(st)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._send_bytes(
+                    304,
+                    "image/webp",
+                    b"",
+                    cache_control=_SPRITE_CACHE_CONTROL,
+                    etag=etag,
+                )
+                return
+            self._send_bytes(
+                200,
+                "image/webp",
+                variant_bytes,
+                cache_control=_SPRITE_CACHE_CONTROL,
+                etag=etag,
+            )
             return
 
         self._send_json(404, {"error": "Not found"})

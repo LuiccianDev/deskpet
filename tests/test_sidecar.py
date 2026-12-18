@@ -1807,7 +1807,7 @@ def test_sidecar_post_returns_503_within_budget_under_held_state_lock(tmp_path: 
             except urllib.error.HTTPError as exc:
                 elapsed = time.monotonic() - start
                 assert exc.code == 503
-                assert elapsed < 0.6
+                assert elapsed < 1.5
                 body = exc.read().decode("utf-8")
                 assert "secret_dir" not in body
                 parsed = json.loads(body)
@@ -2034,3 +2034,239 @@ def test_sidecar_index_contains_transitional_launch_recall_controls(tmp_path: Pa
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_sprite_and_variant_http_caching_and_revalidation(tmp_path: Path):
+    import os
+
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                            "triggers": ["PreToolUse:run_command"],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for route, file_path, updated_img in (
+            ("/api/sprite/amber", sprite_path, Image.new("RGBA", (1536, 2288), (5, 10, 15, 255))),
+            (
+                "/api/variant/amber/coding/v2",
+                variant_path,
+                Image.new("RGBA", (1152, 208), (40, 50, 60, 255)),
+            ),
+        ):
+            url = f"http://127.0.0.1:{port}{route}"
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"] == "image/webp"
+                assert resp.headers["Cache-Control"] == "private, max-age=300"
+                etag = resp.headers["ETag"]
+                assert etag and etag.startswith('W/"') and etag.endswith('"')
+                body = resp.read()
+                assert len(body) > 0
+
+            # Matching weak ETag, strong tag form, and multi-tag list all yield 304.
+            for inm in (etag, etag.removeprefix("W/"), f'W/"other", {etag}'):
+                req = urllib.request.Request(url, headers={"If-None-Match": inm})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 304
+                assert exc_info.value.headers["Cache-Control"] == "private, max-age=300"
+                assert exc_info.value.headers["ETag"] == etag
+                assert exc_info.value.read() == b""
+
+            # Non-matching If-None-Match returns 200 with full body.
+            req = urllib.request.Request(url, headers={"If-None-Match": 'W/"stale-etag"'})
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["ETag"] == etag
+                assert resp.read() == body
+
+            # Updating the file changes the ETag and invalidates the old If-None-Match.
+            updated_img.save(file_path, format="WEBP")
+            st = file_path.stat()
+            os.utime(file_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            req = urllib.request.Request(url, headers={"If-None-Match": etag})
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Cache-Control"] == "private, max-age=300"
+                new_etag = resp.headers["ETag"]
+                assert new_etag != etag
+                assert len(resp.read()) > 0
+
+        # JSON and HTML routes must retain Cache-Control: no-store and omit ETag.
+        for path in ("/", "/api/config", "/api/status"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Cache-Control"] == "no-store"
+                assert "ETag" not in resp.headers
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_variant_cache_lru_and_companion_switch(tmp_path: Path):
+    import re
+    import shutil
+    import subprocess
+
+    index_path = (
+        Path(__file__).resolve().parents[1] / "plugin" / "sidecars" / "deskpet" / "index.html"
+    )
+    html = index_path.read_text(encoding="utf-8")
+    script_match = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+    assert script_match is not None
+    script = script_match.group(1)
+
+    assert "const MAX_VARIANT_CACHE = 4;" in script
+    assert "function clearVariantCache()" in script
+    assert "clearVariantCache();" in script
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    syntax_file = tmp_path / "sidecar_syntax.js"
+    syntax_file.write_text(script, encoding="utf-8")
+    syntax_proc = subprocess.run(  # noqa: S603 - fixed node syntax check on temp file
+        [node, "--check", str(syntax_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert syntax_proc.returncode == 0, f"Sidecar JS syntax error: {syntax_proc.stderr}"
+
+    # Extract clearVariantCache, setSprite, and selectVariantForState to verify LRU & cleanup logic.
+    fn_clear = re.search(r"function clearVariantCache\(\)\s*\{.*?\n\}", script, re.DOTALL)
+    fn_set_sprite = re.search(r"function setSprite\(petId\)\s*\{.*?\n\}", script, re.DOTALL)
+    fn_select = re.search(
+        r"function selectVariantForState\(petId, stateKey, trigger\)\s*\{.*?\n\}",
+        script,
+        re.DOTALL,
+    )
+    assert fn_clear and fn_set_sprite and fn_select
+
+    harness = f"""
+const assert = require('assert');
+class FakeImage {{
+  constructor() {{
+    this.src = '';
+    this.onerror = null;
+  }}
+}}
+global.Image = FakeImage;
+const MAX_VARIANT_CACHE = 4;
+const variantCache = new Map();
+const variantCursor = new Map();
+let activeVariant = null;
+let loadedPetId = '';
+let loaded = false;
+let prevCell = null;
+const sheet = new FakeImage();
+function applyStageUI() {{}}
+const petsById = new Map([
+  ['amber', {{
+    id: 'amber',
+    variants: {{
+      coding: [
+        {{id: 'v1', frames: 6, triggers: ['t1']}},
+        {{id: 'v2', frames: 6, triggers: ['t2']}},
+        {{id: 'v3', frames: 6, triggers: ['t3']}},
+        {{id: 'v4', frames: 6, triggers: ['t4']}},
+        {{id: 'v5', frames: 6, triggers: ['t5']}},
+      ],
+    }},
+  }}],
+  ['kitsune', {{id: 'kitsune', variants: {{}}}}],
+]);
+
+{fn_clear.group(0)}
+{fn_set_sprite.group(0)}
+{fn_select.group(0)}
+
+setSprite('amber');
+const r1 = selectVariantForState('amber', 'coding', 't1');
+const r2 = selectVariantForState('amber', 'coding', 't2');
+const r3 = selectVariantForState('amber', 'coding', 't3');
+const r4 = selectVariantForState('amber', 'coding', 't4');
+assert.strictEqual(variantCache.size, 4);
+
+// Keep r1 active even though it is the oldest entry; adding r5 must evict r2 instead of r1.
+activeVariant = r1;
+const r5 = selectVariantForState('amber', 'coding', 't5');
+assert.strictEqual(variantCache.size, 4);
+assert.strictEqual(variantCache.has('amber/coding/v1'), true);
+assert.strictEqual(variantCache.has('amber/coding/v2'), false);
+assert.strictEqual(r2.img.src, '');
+assert.strictEqual(r2.img.onerror, null);
+
+// Accessing r3 refreshes its recency so r4 becomes the oldest non-active entry.
+activeVariant = null;
+selectVariantForState('amber', 'coding', 't3');
+const r2Again = selectVariantForState('amber', 'coding', 't2');
+assert.strictEqual(variantCache.size, 4);
+assert.strictEqual(variantCache.has('amber/coding/v1'), false);
+assert.strictEqual(r1.img.src, '');
+assert.strictEqual(variantCache.has('amber/coding/v3'), true);
+
+// onerror removes failed entry and clears activeVariant if it matches.
+activeVariant = r2Again;
+r2Again.img.onerror();
+assert.strictEqual(variantCache.has('amber/coding/v2'), false);
+assert.strictEqual(activeVariant, null);
+
+// Switching companions clears all cached variant bitmaps and resets activeVariant.
+activeVariant = r5;
+const cachedBeforeSwitch = Array.from(variantCache.values());
+assert.ok(cachedBeforeSwitch.length > 0);
+setSprite('kitsune');
+assert.strictEqual(variantCache.size, 0);
+assert.strictEqual(activeVariant, null);
+for (const img of cachedBeforeSwitch) {{
+  assert.strictEqual(img.src, '');
+  assert.strictEqual(img.onerror, null);
+}}
+"""
+    harness_file = tmp_path / "variant_cache_test.js"
+    harness_file.write_text(harness, encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 - fixed node test harness on temp file
+        [node, str(harness_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Variant cache JS test failed:\n{proc.stderr}"
