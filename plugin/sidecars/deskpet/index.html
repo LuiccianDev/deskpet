@@ -1010,6 +1010,12 @@
     filter: none;
     background: var(--surface-hover);
   }
+
+  button.primary:disabled {
+    opacity: 0.6;
+    cursor: default;
+    filter: none;
+  }
 </style>
 </head>
 <body>
@@ -1316,9 +1322,19 @@ function savePrefs() {
 
 const prefs = loadPrefs();
 const extractedPalettes = new Map();
+const MAX_VARIANT_CACHE = 4;
 const variantCache = new Map();
 const variantCursor = new Map();
 let activeVariant = null;
+
+function clearVariantCache() {
+  for (const img of variantCache.values()) {
+    img.onerror = null;
+    img.src = '';
+  }
+  variantCache.clear();
+  activeVariant = null;
+}
 let ideTheme = Object.assign({
   background: '#18191c',
   foreground: '#e4e6eb',
@@ -1335,6 +1351,8 @@ let activePetId = '';
 let loaded = false;
 let currentState = 'idle';
 let desktopRunning = false;
+let desktopLaunching = false;
+let transitionAction = null;
 let agentBusy = false;
 let petsById = new Map();
 const thumbCache = new Map();
@@ -1344,6 +1362,18 @@ let prevCell = null;
 let lastPetKey = '';
 let mutating = false;
 let clickTimer = null;
+let mutationError = '';
+const POLL_LAUNCH_MS = 180;
+const POLL_ACTIVE_MS = 800;
+const POLL_UNCHANGED_MS = 2000;
+const POLL_DESKTOP_MS = 2500;
+const POLL_ERROR_MS = 3000;
+let pollTimer = null;
+let pollInFlight = false;
+let pollSeq = 0;
+let lastStatusFingerprint = '';
+let unchangedPollCount = 0;
+let mutationErrorTimer = null;
 
 function hexToRgb01(hex) {
   const clean = hex.replace('#', '');
@@ -1761,6 +1791,7 @@ applyStageUI();
 
 function setSprite(petId) {
   if (!petId || petId === loadedPetId) return;
+  clearVariantCache();
   loadedPetId = petId;
   loaded = false;
   prevCell = null;
@@ -1824,8 +1855,96 @@ async function loadConfig() {
   syncActiveButtons();
 }
 
+function clearMutationError() {
+  mutationError = '';
+  if (mutationErrorTimer !== null) {
+    clearTimeout(mutationErrorTimer);
+    mutationErrorTimer = null;
+  }
+}
+
+function showMutationError(message) {
+  mutationError = message || 'Request failed';
+  bubble.textContent = mutationError;
+  bubble.hidden = false;
+  if (mutationErrorTimer !== null) {
+    clearTimeout(mutationErrorTimer);
+  }
+  mutationErrorTimer = setTimeout(() => {
+    mutationError = '';
+    mutationErrorTimer = null;
+    pollStatus(true);
+  }, 5000);
+}
+
+function syncDesktopControls() {
+  const isRecalling = transitionAction === 'recalling';
+  const isLaunching = !desktopRunning && (transitionAction === 'launching' || desktopLaunching);
+  const isBusy = isRecalling || isLaunching;
+
+  if (desktopRunning) {
+    badge.textContent = isRecalling ? 'Recalling...' : 'Desktop active';
+  } else if (isLaunching) {
+    badge.textContent = 'Launching...';
+  } else {
+    badge.textContent = 'Desktop offline';
+  }
+  badge.classList.toggle('on', desktopRunning && !isRecalling);
+
+  if (isRecalling) {
+    launchBtn.textContent = 'Recalling...';
+  } else if (isLaunching) {
+    launchBtn.textContent = 'Launching...';
+  } else {
+    launchBtn.textContent = desktopRunning ? 'Recall to Panel' : 'Release to Desktop';
+  }
+  launchBtn.disabled = isBusy;
+  launchBtn.classList.toggle('running', desktopRunning || isRecalling);
+  canvas.classList.toggle('hidden', desktopRunning);
+  roamingNote.hidden = !desktopRunning;
+}
+
+async function triggerDesktopTransition(action) {
+  if (transitionAction !== null) return false;
+  if (action === 'launching' && (desktopRunning || desktopLaunching)) return false;
+  if (action === 'recalling' && !desktopRunning && !desktopLaunching) return false;
+  transitionAction = action;
+  syncDesktopControls();
+  try {
+    return await postMutation(action === 'recalling' ? '/api/recall' : '/api/launch', {});
+  } finally {
+    transitionAction = null;
+    syncDesktopControls();
+  }
+}
+function stopStatusPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function computePollDelayMs(ok) {
+  if (!ok) return POLL_ERROR_MS;
+  if (desktopLaunching) return POLL_LAUNCH_MS;
+  if (desktopRunning) return POLL_DESKTOP_MS;
+  if (agentBusy) return POLL_ACTIVE_MS;
+  if (unchangedPollCount >= 3) return POLL_UNCHANGED_MS;
+  return POLL_ACTIVE_MS;
+}
+
+function scheduleNextPoll(delayMs) {
+  stopStatusPolling();
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollStatus(false);
+  }, delayMs);
+}
+
 async function postMutation(url, payload) {
   mutating = true;
+  unchangedPollCount = 0;
   try {
     const headers = {'Content-Type': 'application/json'};
     if (SIDECAR_TOKEN) {
@@ -1836,24 +1955,58 @@ async function postMutation(url, payload) {
       headers,
       body: JSON.stringify(payload),
     });
-    if (res.ok) {
-      await pollStatus(true);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
     }
-    return res.ok;
+    if (res.ok && (!data || data.ok !== false)) {
+      clearMutationError();
+      if (url === '/api/launch' && data && (data.launched || data.launching)) {
+        desktopLaunching = true;
+        syncDesktopControls();
+        return true;
+      }
+      await pollStatus(true);
+      return true;
+    }
+    const errMsg =
+      (data && typeof data.error === 'string' && data.error.trim()) ||
+      `Request failed (${res.status})`;
+    showMutationError(errMsg);
+    await pollStatus(true);
+    return false;
   } catch {
+    showMutationError('Sidecar request failed');
+    await pollStatus(true);
     return false;
   } finally {
     mutating = false;
+    if (!document.hidden && pollTimer === null && !pollInFlight) {
+      scheduleNextPoll(desktopLaunching ? POLL_LAUNCH_MS : POLL_ACTIVE_MS);
+    }
   }
 }
 
 async function pollStatus(force = false) {
-  if (mutating && !force) return;
+  if (document.hidden && !force) {
+    stopStatusPolling();
+    return;
+  }
+  if ((mutating || pollInFlight) && !force) return;
+  stopStatusPolling();
+  const seq = ++pollSeq;
+  pollInFlight = true;
+  if (force) {
+    unchangedPollCount = 0;
+  }
+  let ok = false;
   try {
     const res = await fetch('/api/status');
     if (!res.ok) return;
     const data = await res.json();
-    if (mutating && !force) return;
+    if (seq !== pollSeq || (mutating && !force)) return;
+    ok = true;
 
     if (data.theme && typeof data.theme.background === 'string') {
       const themeKey = `${data.theme.background}|${data.theme.foreground}|${data.theme.accent}|${data.theme.preset || ''}`;
@@ -1866,13 +2019,8 @@ async function pollStatus(force = false) {
 
     const wasRunning = desktopRunning;
     desktopRunning = Boolean(data.desktopRunning);
-    badge.textContent = desktopRunning ? 'Desktop active' : 'Desktop offline';
-    badge.classList.toggle('on', desktopRunning);
-
-    launchBtn.textContent = desktopRunning ? 'Recall to Panel' : 'Release to Desktop';
-    launchBtn.classList.toggle('running', desktopRunning);
-    canvas.classList.toggle('hidden', desktopRunning);
-    roamingNote.hidden = !desktopRunning;
+    desktopLaunching = !desktopRunning && Boolean(data.desktopLaunching);
+    syncDesktopControls();
     if (wasRunning && !desktopRunning) {
       prevCell = null;
     }
@@ -1906,13 +2054,42 @@ async function pollStatus(force = false) {
       syncActiveButtons();
     }
 
-    if (snap.message && !desktopRunning) {
+    if (mutationError) {
+      bubble.textContent = mutationError;
+      bubble.hidden = false;
+    } else if (snap.message && !desktopRunning) {
       bubble.textContent = snap.message;
       bubble.hidden = false;
     } else {
       bubble.hidden = true;
     }
+
+    const statusFingerprint = JSON.stringify([
+      desktopRunning,
+      desktopLaunching,
+      agentBusy,
+      activePet,
+      currentState,
+      snap.message || '',
+      snap.trigger || '',
+      snap.updatedAt || '',
+      lastThemeKey,
+      lastPetKey,
+    ]);
+    if (statusFingerprint === lastStatusFingerprint) {
+      unchangedPollCount += 1;
+    } else {
+      lastStatusFingerprint = statusFingerprint;
+      unchangedPollCount = 0;
+    }
   } catch {
+  } finally {
+    if (seq === pollSeq) {
+      pollInFlight = false;
+      if (!document.hidden) {
+        scheduleNextPoll(computePollDelayMs(ok));
+      }
+    }
   }
 }
 
@@ -2018,9 +2195,9 @@ msgForm.addEventListener('submit', async (e) => {
   await handleCommandInput(text);
 });
 
-launchBtn.addEventListener('click', () =>
-  postMutation(desktopRunning ? '/api/recall' : '/api/launch', {})
-);
+launchBtn.addEventListener('click', () => {
+  triggerDesktopTransition(desktopRunning ? 'recalling' : 'launching');
+});
 
 for (const btn of document.querySelectorAll('#palette-modes [data-palette]')) {
   btn.addEventListener('click', () => {
@@ -2105,10 +2282,32 @@ function selectVariantForState(petId, stateKey, trigger) {
   if (!chosen) return null;
   const cacheKey = `${petId}/${stateKey}/${chosen.id}`;
   let img = variantCache.get(cacheKey);
-  if (!img) {
-    img = new Image();
-    img.src = `/api/variant/${encodeURIComponent(petId)}/${encodeURIComponent(stateKey)}/${encodeURIComponent(chosen.id)}`;
+  if (img) {
+    variantCache.delete(cacheKey);
     variantCache.set(cacheKey, img);
+  } else {
+    img = new Image();
+    const createdImg = img;
+    createdImg.onerror = () => {
+      if (variantCache.get(cacheKey) === createdImg) {
+        variantCache.delete(cacheKey);
+      }
+      if (activeVariant && activeVariant.img === createdImg) {
+        activeVariant = null;
+      }
+    };
+    createdImg.src = `/api/variant/${encodeURIComponent(petId)}/${encodeURIComponent(stateKey)}/${encodeURIComponent(chosen.id)}`;
+    variantCache.set(cacheKey, createdImg);
+    if (variantCache.size > MAX_VARIANT_CACHE) {
+      const activeImg = activeVariant ? activeVariant.img : null;
+      for (const [oldKey, oldImg] of variantCache) {
+        if (oldKey === cacheKey || oldImg === activeImg) continue;
+        oldImg.onerror = null;
+        oldImg.src = '';
+        variantCache.delete(oldKey);
+        if (variantCache.size <= MAX_VARIANT_CACHE) break;
+      }
+    }
   }
   return {id: chosen.id, frames: chosen.frames, img};
 }
@@ -2772,11 +2971,11 @@ async function handleCommandInput(raw) {
     return;
   }
   if (cmd === 'desktop' || cmd === 'release') {
-    await postMutation('/api/launch', {});
+    await triggerDesktopTransition('launching');
     return;
   }
   if (cmd === 'dock' || cmd === 'recall') {
-    await postMutation('/api/recall', {});
+    await triggerDesktopTransition('recalling');
     return;
   }
   if (cmd === 'help') {
@@ -2792,9 +2991,14 @@ async function handleCommandInput(raw) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
+  if (document.hidden) {
+    stopStatusPolling();
+  } else {
+    prevTime = null;
+    unchangedPollCount = 0;
     tickFocus();
     tickReminders();
+    pollStatus(true);
   }
 });
 
@@ -2842,8 +3046,11 @@ setInterval(() => {
   tickReminders();
 }, 250);
 
-loadConfig().then(() => pollStatus(true));
-setInterval(() => pollStatus(false), 800);
+loadConfig().then(() => {
+  if (!document.hidden) {
+    pollStatus(true);
+  }
+});
 requestAnimationFrame(tick);
 </script>
 </body>

@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import errno
 import json
 import os
-import shlex
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -33,8 +28,6 @@ from deskpet.hooks import (
     read_bounded_utf8_stdin,
     resolve_bridge_port,
 )
-from deskpet.models import ManifestError
-from deskpet.registry import default_pets_dir, discover_pets, validate_pack
 from deskpet.uninstall import (
     _clear_readonly,
     _unlink_nested_symlinks,
@@ -91,11 +84,15 @@ def _validate_windows_command_arg(value: str, label: str) -> None:
 
 
 def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> str:
-    args = [python_exe, str(script_path), "--port", str(hook_port)]
+    args = [python_exe, "-S", str(script_path), "--port", str(hook_port)]
     if _is_windows():
+        import subprocess
+
         _validate_windows_command_arg(python_exe, "Python executable path")
         _validate_windows_command_arg(str(script_path), "plugin script path")
         return subprocess.list2cmdline(args)
+    import shlex
+
     return shlex.join(args)
 
 
@@ -284,6 +281,8 @@ def _remove_sidecar_dir(target_dir: Path, sidecar_dst: Path) -> None:
     elif hasattr(sidecar_dst, "is_junction") and sidecar_dst.is_junction():
         sidecar_dst.rmdir()
     elif sidecar_dst.is_dir():
+        import shutil
+
         resolved_root = target_dir.resolve()
         if not sidecar_dst.resolve().is_relative_to(resolved_root):
             raise OSError(
@@ -322,16 +321,28 @@ def _install_plugin(
         print(f"Error: Refusing to install into symlinked path: {exc}", file=sys.stderr)
         return 1
 
-    if target_dir.exists() and not target_dir.is_dir():
-        print(f"Error: Target path is not a directory: {target_dir}", file=sys.stderr)
+    try:
+        target_exists = target_dir.exists()
+    except OSError as exc:
+        print(f"Error: Failed to inspect target path {target_dir}: {exc}", file=sys.stderr)
         return 1
 
-    sidecar_dst = target_dir / "sidecars"
-    if not include_sidecar and (is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()):
-        refusal = verify_plugin_ownership(target_dir)
-        if refusal is not None:
-            print(f"Error: {refusal}", file=sys.stderr)
+    if target_exists:
+        if not target_dir.is_dir():
+            print(f"Error: Target path is not a directory: {target_dir}", file=sys.stderr)
             return 1
+        try:
+            has_entries = any(target_dir.iterdir())
+        except OSError as exc:
+            print(f"Error: Failed to inspect target directory {target_dir}: {exc}", file=sys.stderr)
+            return 1
+        if has_entries:
+            refusal = verify_plugin_ownership(target_dir)
+            if refusal is not None:
+                print(f"Error: {refusal}", file=sys.stderr)
+                return 1
+
+    sidecar_dst = target_dir / "sidecars"
 
     python_exe = _console_python_executable()
     scripts_dst = target_dir / "scripts"
@@ -341,11 +352,18 @@ def _install_plugin(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    resolved_pets_dir = (pets_dir if pets_dir is not None else default_pets_dir()).resolve()
+    import shutil
+
     staged_entries: list[tuple[Path, str | bytes]] = []
     managed_subdirs: list[Path] = [Path("scripts")]
 
     try:
+        if pets_dir is not None:
+            resolved_pets_dir = pets_dir.resolve()
+        else:
+            from deskpet.registry import default_pets_dir
+
+            resolved_pets_dir = default_pets_dir().resolve()
         plugin_json_src = src_dir / "plugin.json"
         if is_symlink_or_junction(plugin_json_src):
             raise OSError(errno.ELOOP, "Refusing symlinked source file", str(plugin_json_src))
@@ -392,10 +410,14 @@ def _install_plugin(
                         )
                     cfg["command"] = python_exe
                     cfg["args"] = [str(sidecar_dst / "deskpet" / "server.py")]
-                    cfg["env"] = {
+                    sidecar_env = {
                         "DESKPET_PORT": str(hook_port),
                         "DESKPET_PETS_DIR": str(resolved_pets_dir),
                     }
+                    raw_data_dir = os.environ.get("DESKPET_DATA_DIR", "").strip()
+                    if raw_data_dir:
+                        sidecar_env["DESKPET_DATA_DIR"] = raw_data_dir
+                    cfg["env"] = sidecar_env
                     staged_entries.append((rel_path, json.dumps(cfg, indent=2) + "\n"))
                 else:
                     raw_bytes, _ = read_regular_file_bytes(
@@ -417,6 +439,8 @@ def _install_plugin(
 
     stage_dir: Path | None = None
     try:
+        import tempfile
+
         ensure_private_dir(target_dir.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
         stage_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=".deskpet-stage-"))
         if os.name == "posix":
@@ -455,7 +479,7 @@ def _install_plugin(
                 is_symlink_or_junction(sidecar_dst) or sidecar_dst.exists()
             ):
                 _remove_sidecar_dir(target_dir, sidecar_dst)
-    except OSError as exc:
+    except (OSError, shutil.Error) as exc:
         print(f"Error: Failed to install plugin at {target_dir}: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -467,7 +491,25 @@ def _install_plugin(
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _parse_tolerance(value: str) -> int:
+    import argparse
+
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid tolerance value {value!r}: must be an integer between 0 and 255"
+        ) from exc
+    if not 0 <= parsed <= 255:
+        raise argparse.ArgumentTypeError(
+            f"invalid tolerance value {parsed}: must be between 0 and 255"
+        )
+    return parsed
+
+
+def _build_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="deskpet",
         description="Lightweight PySide6 desktop pet companion.",
@@ -509,8 +551,15 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument("input", type=Path, help="Input spritesheet path (.jpg, .png, .webp).")
     conv.add_argument("-o", "--out-dir", type=Path, default=Path("converted_webp"))
     conv.add_argument("--bg", choices=("auto", "black", "white", "none"), default="auto")
-    conv.add_argument("--tolerance", type=int, default=28)
+    conv.add_argument("--tolerance", type=_parse_tolerance, default=28)
     conv.add_argument("--no-upscale", action="store_true")
+    conv.add_argument(
+        "--webp-method",
+        type=int,
+        choices=range(7),
+        default=0,
+        help="WebP compression effort (0=fastest, 6=smallest; default: 0).",
+    )
 
     inst = sub.add_parser(
         "install-plugin",
@@ -548,21 +597,52 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_packs_or_error(pets_dir: Path) -> dict | None:
-    try:
-        packs = discover_pets(pets_dir)
-    except ManifestError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return None
-    if not packs:
+def _load_packs_or_error(
+    pets_dir: Path, *, emit_warnings: bool = True
+) -> tuple[dict, list[str]] | None:
+    from deskpet.registry import discover_pets_with_errors
+
+    packs, discovery_errors = discover_pets_with_errors(pets_dir)
+    if emit_warnings:
+        for err in discovery_errors:
+            print(f"Warning: {err}", file=sys.stderr)
+    if not packs and (emit_warnings or not discovery_errors):
         print(f"Error: No pets found in {pets_dir}", file=sys.stderr)
         return None
-    return packs
+    return packs, discovery_errors
+
+
+def _try_fast_hook_port(argv: list[str]) -> tuple[bool, int | None]:
+    """Match simple `deskpet [--hook-port N] hook` invocations without importing argparse."""
+    if not argv or argv[-1] != "hook":
+        return False, None
+    prefix = argv[:-1]
+    if not prefix:
+        return True, None
+    if len(prefix) == 1 and prefix[0].startswith("--hook-port="):
+        try:
+            return True, int(prefix[0][12:])
+        except ValueError:
+            return False, None
+    if len(prefix) == 2 and prefix[0] == "--hook-port":
+        try:
+            return True, int(prefix[1])
+        except ValueError:
+            return False, None
+    return False, None
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    is_fast_hook, fast_port = _try_fast_hook_port(raw_argv)
+    if is_fast_hook:
+        hook_port = resolve_bridge_port(fast_port)
+        with contextlib.suppress(Exception):
+            dispatch_hook_stdin(_read_utf8_stdin(), port=hook_port)
+        return 0
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     hook_port = resolve_bridge_port(args.hook_port)
 
     if args.command == "hook":
@@ -610,10 +690,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    from deskpet.registry import default_pets_dir, validate_pack
+
     pets_dir = args.pets_dir or default_pets_dir()
 
     if args.command == "convert":
         try:
+            from PIL import Image, UnidentifiedImageError
+
             from deskpet.spritesheet import convert_sheet
         except ImportError:
             print(
@@ -622,20 +706,26 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        written = convert_sheet(
-            args.input,
-            args.out_dir,
-            bg_mode=args.bg,
-            tolerance=args.tolerance,
-            no_upscale=args.no_upscale,
-        )
+        try:
+            written = convert_sheet(
+                args.input,
+                args.out_dir,
+                bg_mode=args.bg,
+                tolerance=args.tolerance,
+                no_upscale=args.no_upscale,
+                webp_method=args.webp_method,
+            )
+        except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         for path in written:
             print(f"Generated: {path}")
         return 0
 
-    packs = _load_packs_or_error(pets_dir)
-    if packs is None:
+    loaded = _load_packs_or_error(pets_dir, emit_warnings=args.command != "validate")
+    if loaded is None:
         return 1
+    packs, discovery_errors = loaded
 
     if args.command == "list":
         for pet_id, pack in packs.items():
@@ -643,7 +733,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "validate":
-        all_errors: list[str] = []
+        all_errors: list[str] = list(discovery_errors)
         for pet_id, pack in packs.items():
             errors = validate_pack(pack, check_dimensions=True)
             if errors:

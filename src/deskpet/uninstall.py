@@ -11,10 +11,32 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from deskpet.bridge import post_bridge
 from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_text
 from deskpet.hooks import default_bridge_token_file
 from deskpet.models import MAX_MANIFEST_BYTES
+
+
+def post_bridge(
+    port: int,
+    path: str,
+    payload: dict,
+    *,
+    timeout_s: float = 0.3,
+    token: str | None = None,
+    token_file: Path | None = None,
+) -> bool:
+    """Lazy proxy to deskpet.bridge.post_bridge to keep CLI startup fast."""
+    from deskpet.bridge import post_bridge as _post_bridge
+
+    return _post_bridge(
+        port,
+        path,
+        payload,
+        timeout_s=timeout_s,
+        token=token,
+        token_file=token_file,
+    )
+
 
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY_S = 0.1
@@ -83,10 +105,16 @@ def _add_owner_write_bit(path: Path | str) -> None:
         os.chmod(p, new_mode)
 
 
-def _clear_readonly(_func, path: str, exc: BaseException) -> None:
-    if isinstance(exc, PermissionError):
+def _clear_readonly(func, path: str, exc: BaseException) -> None:
+    if not isinstance(exc, PermissionError):
+        raise exc
+    with contextlib.suppress(OSError):
+        _add_owner_write_bit(path)
+    parent = os.path.dirname(path)
+    if parent:
         with contextlib.suppress(OSError):
-            _add_owner_write_bit(path)
+            _add_owner_write_bit(parent)
+    func(path)
 
 
 def _unlink_nested_symlinks(root: Path) -> None:
@@ -183,6 +211,12 @@ def _remove_tree_with_retry(
     skipped.append((path, str(last_exc)))
 
 
+def _is_ephemeral_state_entry(entry: Path) -> bool:
+    if entry.suffix != ".tmp" and entry.name != ".state.lock":
+        return False
+    return is_symlink_or_junction(entry) or entry.is_file()
+
+
 def _purge_state_dir(
     state_file: Path,
     removed: list[Path],
@@ -206,7 +240,7 @@ def _purge_state_dir(
     )
 
     entries = list(parent.iterdir())
-    if any(entry.suffix != ".tmp" and entry.name != ".state.lock" for entry in entries):
+    if any(not _is_ephemeral_state_entry(entry) for entry in entries):
         return
     for ephemeral_entry in entries:
         _remove_file_with_retry(ephemeral_entry, resolved_parent, removed, skipped)
@@ -238,11 +272,17 @@ def uninstall_plugin(
     if refusal is not None:
         return UninstallReport(target=target_dir, refused_reason=refusal)
 
-    bridge_stopped = post_bridge(bridge_port, "/shutdown", {})
+    bridge_stopped = post_bridge(
+        bridge_port,
+        "/shutdown",
+        {},
+        token_file=default_bridge_token_file(state_file),
+    )
     resolved_root = target_dir.resolve()
 
     # Remove hooks.json first so Antigravity stops firing hooks even if sidecars stay locked.
-    ordered_names = ("hooks.json", "scripts", "plugin.json", "sidecars")
+    # Keep plugin.json until all other items are removed so retries still pass ownership checks.
+    ordered_names = ("hooks.json", "scripts", "sidecars")
     for name in ordered_names:
         entry = target_dir / name
         if entry.is_dir() and not is_symlink_or_junction(entry):
@@ -252,10 +292,15 @@ def uninstall_plugin(
 
     if target_dir.is_dir():
         for leftover in sorted(target_dir.iterdir()):
+            if leftover.name == "plugin.json" or leftover.name in ordered_names:
+                continue
             if leftover.is_dir() and not is_symlink_or_junction(leftover):
                 _remove_tree_with_retry(leftover, resolved_root, removed, skipped)
             else:
                 _remove_file_with_retry(leftover, resolved_root, removed, skipped)
+
+        if not skipped:
+            _remove_file_with_retry(target_dir / "plugin.json", resolved_root, removed, skipped)
 
         if not any(target_dir.iterdir()):
             try:

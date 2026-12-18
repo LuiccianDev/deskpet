@@ -136,10 +136,12 @@ def blend_hex(hex_a: str, hex_b: str, weight_b: float) -> str:
 def _resolve_from_mapping(data: dict) -> IdeTheme:
     mode = str(data.get("theme-mode", "")).strip().lower()
     preset_key = "theme-preset-light" if mode == "light" else "theme-preset-dark"
-    raw_preset = (
-        data.get(preset_key) or data.get("theme-preset-dark") or data.get("theme-preset-light")
-    )
-    preset = raw_preset.strip() if isinstance(raw_preset, str) and raw_preset.strip() else "Default"
+    preset = "Default"
+    for key in (preset_key, "theme-preset-dark", "theme-preset-light"):
+        candidate = data.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            preset = candidate.strip()
+            break
 
     base_bg, base_fg, base_accent = PRESET_THEMES.get(
         preset.lower(),
@@ -165,9 +167,11 @@ def _resolve_from_mapping(data: dict) -> IdeTheme:
     fg = explicit_fg or base_fg
     accent = explicit_accent or base_accent
 
-    # Guard readable ink when a light surface color overrides a dark preset.
+    # Guard readable ink when a surface override clashes with the preset polarity.
     if _luminance(bg) > 0.60 and explicit_fg is None and _luminance(fg) > 0.50:
         fg = "#1f2328"
+    elif _luminance(bg) < 0.40 and explicit_fg is None and _luminance(fg) < 0.50:
+        fg = "#e4e6eb"
 
     return IdeTheme(background=bg, foreground=fg, accent=accent, preset=preset)
 

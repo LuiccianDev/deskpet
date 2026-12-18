@@ -172,3 +172,267 @@ def test_cli_uninstall_plugin_absent_target_exits_0(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "already removed" in out.lower()
+
+
+def _write_valid_pack(root: Path, pet_id: str) -> Path:
+    pet_dir = root / pet_id
+    pet_dir.mkdir(parents=True)
+    (pet_dir / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": pet_id,
+                "displayName": pet_id.title(),
+                "description": f"{pet_id} pet",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(pet_dir / "spritesheet.webp", format="WEBP")
+    return pet_dir
+
+
+def test_cli_list_isolates_corrupt_pack_and_warns(tmp_path: Path, capsys):
+    _write_valid_pack(tmp_path, "demo")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "list"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "demo" in captured.out
+    assert "warning:" in captured.err.lower()
+    assert "broken" in captured.err
+
+
+def test_cli_list_unreadable_pets_dir_exits_1(tmp_path: Path, monkeypatch, capsys):
+    orig_iterdir = Path.iterdir
+
+    def guarded_iterdir(self: Path):
+        if self == tmp_path:
+            raise PermissionError("Permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+
+    code = main(["--pets-dir", str(tmp_path), "list"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "no pets" in err.lower()
+    assert "permission denied" in err.lower()
+
+
+def test_cli_validate_reports_corrupt_and_duplicate_discovery_errors(tmp_path: Path, capsys):
+    _write_valid_pack(tmp_path, "alpha")
+    dup = _write_valid_pack(tmp_path, "beta")
+    data = json.loads((dup / "pet.json").read_text(encoding="utf-8"))
+    data["id"] = "alpha"
+    (dup / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "validate"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "OK: alpha" in captured.out
+    assert "ERROR:" in captured.err
+    assert "Duplicate pet id 'alpha'" in captured.err
+    assert "broken" in captured.err
+    assert "Warning:" not in captured.err
+
+
+def test_cli_validate_all_corrupt_exits_1_with_discovery_error(tmp_path: Path, capsys):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    code = main(["--pets-dir", str(tmp_path), "validate"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "ERROR:" in err
+    assert "broken" in err
+
+
+def test_cli_launch_isolates_corrupt_pack_and_launches_valid_pack(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _write_valid_pack(tmp_path, "demo")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pet.json").write_text("{corrupt", encoding="utf-8")
+
+    launched: dict = {}
+
+    def fake_run_app(valid_packs, selected, **_kwargs):
+        launched["packs"] = list(valid_packs.keys())
+        launched["selected"] = selected
+        return 0
+
+    import types
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+    code = main(["--pets-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 0
+    assert launched == {"packs": ["demo"], "selected": "demo"}
+    assert "warning:" in err.lower()
+    assert "broken" in err
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_method"),
+    [
+        ([], 0),
+        (["--webp-method", "4"], 4),
+    ],
+)
+def test_cli_convert_forwards_webp_method(
+    tmp_path: Path, monkeypatch, capsys, extra_args: list[str], expected_method: int
+):
+    import deskpet.spritesheet as spritesheet_mod
+
+    src = tmp_path / "sheet.png"
+    out_dir = tmp_path / "out"
+    captured: dict = {}
+
+    def fake_convert_sheet(input_path, target_dir, **kwargs):
+        captured["input_path"] = input_path
+        captured["out_dir"] = target_dir
+        captured.update(kwargs)
+        return [target_dir / "spritesheet.webp"]
+
+    monkeypatch.setattr(spritesheet_mod, "convert_sheet", fake_convert_sheet)
+
+    code = main(["convert", str(src), "-o", str(out_dir), *extra_args])
+    assert code == 0
+    assert captured["input_path"] == src
+    assert captured["out_dir"] == out_dir
+    assert captured["webp_method"] == expected_method
+    assert "spritesheet.webp" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_value", ["-1", "7"])
+def test_cli_convert_rejects_invalid_webp_method(tmp_path: Path, bad_value: str):
+    src = tmp_path / "sheet.png"
+    with pytest.raises(SystemExit) as exc:
+        main(["convert", str(src), "--webp-method", bad_value])
+    assert exc.value.code != 0
+
+
+@pytest.mark.parametrize("tolerance", ["0", "255"])
+def test_cli_convert_succeeds_with_valid_sheet_and_boundary_tolerance(
+    tmp_path: Path, capsys, tolerance: str
+):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / f"out_{tolerance}"
+    code = main(
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(out_dir),
+            "--bg",
+            "white",
+            "--tolerance",
+            tolerance,
+            "--no-upscale",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert "Generated:" in captured.out
+    assert (out_dir / "spritesheet.webp").is_file()
+
+
+def test_cli_convert_missing_input_exits_1_with_concise_stderr(tmp_path: Path, capsys):
+    out_dir = tmp_path / "out"
+    code = main(["convert", str(tmp_path / "missing.png"), "-o", str(out_dir)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.startswith("Error: ")
+    assert "Traceback" not in captured.err
+    assert not out_dir.exists()
+
+
+def test_cli_convert_corrupt_and_tiny_inputs_exit_1_with_concise_stderr(tmp_path: Path, capsys):
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not an image")
+    out_corrupt = tmp_path / "out_corrupt"
+    code = main(["convert", str(corrupt), "-o", str(out_corrupt)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not out_corrupt.exists()
+
+    tiny = tmp_path / "tiny.png"
+    Image.new("RGB", (4, 4), (255, 255, 255)).save(tiny, format="PNG")
+    out_tiny = tmp_path / "out_tiny"
+    code = main(["convert", str(tiny), "-o", str(out_tiny)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "8x11" in err
+    assert "Traceback" not in err
+    assert not out_tiny.exists()
+
+
+def test_cli_convert_out_dir_file_collision_exits_1(tmp_path: Path, capsys):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_file = tmp_path / "file_collision"
+    out_file.write_text("existing", encoding="utf-8")
+    code = main(["convert", str(src), "-o", str(out_file)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+
+
+def test_cli_convert_decompression_bomb_exits_1(tmp_path: Path, monkeypatch, capsys):
+    from deskpet import spritesheet
+
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(spritesheet, "MAX_SOURCE_IMAGE_PIXELS", 1000)
+
+    code = main(["convert", str(src), "-o", str(out_dir)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("bad_tolerance", ["-1", "256", "abc"])
+def test_cli_convert_rejects_invalid_tolerance_flag(tmp_path: Path, capsys, bad_tolerance: str):
+    src = tmp_path / "sheet.png"
+    with pytest.raises(SystemExit) as exc:
+        main(["convert", str(src), "--tolerance", bad_tolerance])
+    assert exc.value.code == 2
+    assert "tolerance" in capsys.readouterr().err.lower()
+
+
+def test_install_plugin_persists_deskpet_data_dir_in_sidecar_env(tmp_path: Path, monkeypatch):
+    custom_data_dir = tmp_path / "custom_data"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(custom_data_dir))
+    target_with_env = tmp_path / "plugin_with_env"
+    assert main(["install-plugin", "--target", str(target_with_env)]) == 0
+    sidecar_with_env = json.loads(
+        (target_with_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert sidecar_with_env["env"]["DESKPET_DATA_DIR"] == str(custom_data_dir)
+
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+    target_without_env = tmp_path / "plugin_without_env"
+    assert main(["install-plugin", "--target", str(target_without_env)]) == 0
+    sidecar_without_env = json.loads(
+        (target_without_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert "DESKPET_DATA_DIR" not in sidecar_without_env["env"]

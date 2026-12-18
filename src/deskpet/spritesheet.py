@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -63,35 +64,58 @@ ANIMATION_FILENAMES: dict[PetState, str] = {
 }
 
 
+def _flood_fill_exterior(is_bg: np.ndarray) -> np.ndarray:
+    """Return 4-connected exterior mask of background pixels reachable from array borders."""
+    mask = np.asarray(is_bg, dtype=bool)
+    h, w = mask.shape
+    if h == 0 or w == 0 or not mask.any():
+        return np.zeros((h, w), dtype=bool)
+    if mask.all():
+        return np.ones((h, w), dtype=bool)
+
+    reached = np.zeros((h, w), dtype=bool)
+    reached[0, :] = mask[0, :]
+    reached[-1, :] = mask[-1, :]
+    reached[:, 0] = mask[:, 0]
+    reached[:, -1] = mask[:, -1]
+    if not reached.any() or h <= 2 or w <= 2:
+        return reached
+
+    h_starts = mask.copy()
+    h_starts[:, 1:] &= ~mask[:, :-1]
+    h_run_id = np.cumsum(h_starts.ravel(), dtype=np.int32).reshape(h, w)
+    h_active = np.zeros(int(h_run_id[-1, -1]) + 1, dtype=bool)
+
+    v_starts = mask.copy()
+    v_starts[1:, :] &= ~mask[:-1, :]
+    v_run_id = np.cumsum(v_starts.T.ravel(), dtype=np.int32).reshape(w, h).T
+    v_active = np.zeros(int(v_run_id[-1, -1]) + 1, dtype=bool)
+
+    prev_count = int(reached.sum())
+    while True:
+        h_active[h_run_id[reached]] = True
+        reached = mask & h_active[h_run_id]
+
+        v_active[v_run_id[reached]] = True
+        reached = mask & v_active[v_run_id]
+
+        count = int(reached.sum())
+        if count == prev_count:
+            break
+        prev_count = count
+
+    return reached
+
+
 def remove_outer_bg(cell: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Image.Image:
     """Remove only exterior background connected to cell edges, softening 1px JPEG halo."""
     rgba = np.array(cell.convert("RGBA"))
-    h, w, _ = rgba.shape
     rgb = rgba[:, :, :3].astype(np.int16)
     dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
     is_bg = dist <= tolerance
 
-    visited = np.zeros((h, w), dtype=bool)
-    queue: deque[tuple[int, int]] = deque()
-
-    for x in range(w):
-        for y in (0, h - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-    for y in range(h):
-        for x in (0, w - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-
-    while queue:
-        cy, cx = queue.popleft()
-        rgba[cy, cx, 3] = 0
-        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg[ny, nx]:
-                visited[ny, nx] = True
-                queue.append((ny, nx))
+    exterior = _flood_fill_exterior(is_bg)
+    rgba[exterior, 3] = 0
 
     alpha = rgba[:, :, 3]
     transparent = alpha == 0
@@ -119,8 +143,58 @@ def detect_bg_color(img: Image.Image, mode: str) -> np.ndarray | None:
     if mode == "white":
         return np.array([255, 255, 255], dtype=np.uint8)
     if mode == "auto":
-        return np.array(img.convert("RGB"))[0, 0]
+        if img.mode in ("RGB", "RGBA"):
+            pixel = img.getpixel((0, 0))
+        else:
+            pixel = img.crop((0, 0, 1, 1)).convert("RGB").getpixel((0, 0))
+        return np.array(pixel[:3], dtype=np.uint8)
     raise ValueError(f"Unsupported bg_mode: {mode!r}")
+
+
+def _validate_webp_method(webp_method: int) -> int:
+    """Validate Pillow WebP compression method (integer 0..6)."""
+    if (
+        isinstance(webp_method, bool)
+        or not isinstance(webp_method, int)
+        or not 0 <= webp_method <= 6
+    ):
+        raise ValueError(f"Unsupported webp_method: {webp_method!r} (expected integer 0..6)")
+    return webp_method
+
+
+def _save_webp_image(img: Image.Image, path: Path, *, method: int) -> Path:
+    img.save(path, format="WEBP", lossless=True, method=method)
+    return path
+
+
+def _save_animated_webp(
+    frames: list[Image.Image],
+    path: Path,
+    *,
+    duration: list[int],
+    method: int,
+) -> Path:
+    frames[0].save(
+        path,
+        format="WEBP",
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration,
+        loop=0,
+        disposal=2,
+        lossless=True,
+        method=method,
+    )
+    return path
+
+
+def _run_save_jobs(jobs: list[Callable[[], Path]]) -> list[Path]:
+    """Execute WebP save jobs concurrently and return paths in submission order."""
+    if not jobs:
+        return []
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as executor:
+        futures = [executor.submit(job) for job in jobs]
+        return [future.result() for future in futures]
 
 
 def convert_sheet(
@@ -130,10 +204,26 @@ def convert_sheet(
     bg_mode: str = "auto",
     tolerance: int = 28,
     no_upscale: bool = False,
+    webp_method: int = 0,
 ) -> list[Path]:
     """Slice an 8x11 spritesheet into a 1536x2288 RGBA atlas and 9 animated WebP files."""
+    method = _validate_webp_method(webp_method)
+    if isinstance(tolerance, bool) or not isinstance(tolerance, int) or not (0 <= tolerance <= 255):
+        raise ValueError(f"tolerance must be an integer between 0 and 255, got {tolerance!r}")
+    if not input_path.exists():
+        raise ValueError(f"Input spritesheet not found: {input_path}")
+    if not input_path.is_file():
+        raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:
         img = source.convert("RGBA")
+
+    if img.width < GRID_COLS or img.height < GRID_ROWS:
+        raise ValueError(
+            f"Spritesheet {input_path} is too small ({img.width}x{img.height}); "
+            f"minimum supported size is {GRID_COLS}x{GRID_ROWS} pixels"
+        )
 
     bg_rgb = detect_bg_color(img, bg_mode)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -145,30 +235,37 @@ def convert_sheet(
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     native_cells: dict[tuple[int, int], Image.Image] = {}
 
-    for row in range(GRID_ROWS):
-        for col in range(GRID_COLS):
+    for spec in ANIMATIONS.values():
+        row = spec.row
+        y1 = round(row * img.height / GRID_ROWS)
+        y2 = round((row + 1) * img.height / GRID_ROWS)
+        for col in range(len(spec.frame_times_ms)):
             x1 = round(col * img.width / GRID_COLS)
             x2 = round((col + 1) * img.width / GRID_COLS)
-            y1 = round(row * img.height / GRID_ROWS)
-            y2 = round((row + 1) * img.height / GRID_ROWS)
             cell = img.crop((x1, y1, x2, y2))
             if bg_rgb is not None:
                 cell = remove_outer_bg(cell, bg_rgb, tolerance)
 
             if no_upscale:
-                native_cells[(row, col)] = cell.resize(
-                    (native_w, native_h), Image.Resampling.LANCZOS
+                native_cells[(row, col)] = (
+                    cell
+                    if cell.size == (native_w, native_h)
+                    else cell.resize((native_w, native_h), Image.Resampling.LANCZOS)
                 )
 
-            resized = cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+            resized = (
+                cell
+                if cell.size == (CELL_WIDTH, CELL_HEIGHT)
+                else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+            )
             if is_small_source:
                 resized = ImageEnhance.Sharpness(resized).enhance(1.25)
             atlas.paste(resized, (col * CELL_WIDTH, row * CELL_HEIGHT))
 
-    written: list[Path] = []
     atlas_path = out_dir / "spritesheet.webp"
-    atlas.save(atlas_path, format="WEBP", lossless=True)
-    written.append(atlas_path)
+    save_jobs: list[Callable[[], Path]] = [
+        partial(_save_webp_image, atlas, atlas_path, method=method)
+    ]
 
     for state, spec in ANIMATIONS.items():
         if no_upscale:
@@ -186,19 +283,17 @@ def convert_sheet(
                 for col in range(len(spec.frame_times_ms))
             ]
         anim_path = out_dir / f"{ANIMATION_FILENAMES[state]}.webp"
-        frames[0].save(
-            anim_path,
-            format="WEBP",
-            save_all=True,
-            append_images=frames[1:],
-            duration=list(spec.frame_times_ms),
-            loop=0,
-            disposal=2,
-            lossless=True,
+        save_jobs.append(
+            partial(
+                _save_animated_webp,
+                frames,
+                anim_path,
+                duration=list(spec.frame_times_ms),
+                method=method,
+            )
         )
-        written.append(anim_path)
 
-    return written
+    return _run_save_jobs(save_jobs)
 
 
 def despill_green(rgba: np.ndarray) -> np.ndarray:
@@ -229,7 +324,6 @@ def despill_green(rgba: np.ndarray) -> np.ndarray:
 
 def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Image.Image:
     rgba = np.array(img.convert("RGBA"))
-    h, w, _ = rgba.shape
     rgb = rgba[:, :, :3].astype(np.int16)
     dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
     chroma_bg = (bg_rgb[1] > int(bg_rgb[0]) + 60) and (bg_rgb[1] > int(bg_rgb[2]) + 60)
@@ -245,26 +339,8 @@ def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int
         is_green_bg = False
         is_bg = dist <= tolerance
 
-    visited = np.zeros((h, w), dtype=bool)
-    queue: deque[tuple[int, int]] = deque()
-    for x in range(w):
-        for y in (0, h - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-    for y in range(h):
-        for x in (0, w - 1):
-            if is_bg[y, x] and not visited[y, x]:
-                visited[y, x] = True
-                queue.append((y, x))
-
-    while queue:
-        cy, cx = queue.popleft()
-        rgba[cy, cx, 3] = 0
-        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg[ny, nx]:
-                visited[ny, nx] = True
-                queue.append((ny, nx))
+    exterior = _flood_fill_exterior(is_bg)
+    rgba[exterior, 3] = 0
 
     if isinstance(is_green_bg, np.ndarray):
         rgba[is_green_bg, 3] = 0
@@ -401,6 +477,10 @@ def _classify_strip(path: Path) -> tuple[PetState, str] | None:
 
 
 def _pick_uniform_frames(frames: list[Image.Image], target_count: int) -> list[Image.Image]:
+    if target_count <= 0 or not frames:
+        return []
+    if target_count == 1:
+        return [frames[0]]
     if len(frames) <= target_count:
         return frames
     return [frames[round(i * (len(frames) - 1) / (target_count - 1))] for i in range(target_count)]
@@ -414,8 +494,12 @@ def assemble_v2_pack(
     display_name: str,
     description: str,
     author: str = "",
+    webp_method: int = 0,
 ) -> list[Path]:
     """Assemble a v2 pet pack (1536x2288 WebP + variants + pet.json) from Flow strips."""
+    method = _validate_webp_method(webp_method)
+    if not ref_dir.is_dir():
+        raise ValueError(f"Reference strip directory not found or not a directory: {ref_dir}")
     grouped: dict[PetState, dict[str, Path]] = {}
     for file in sorted(ref_dir.iterdir()):
         if not file.is_file() or file.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -431,7 +515,9 @@ def assemble_v2_pack(
     for state, versions in grouped.items():
         for ver, src_path in sorted(versions.items()):
             with _open_source_image(src_path) as raw:
-                bg_rgb = np.array(raw.convert("RGB"))[0, 0]
+                bg_rgb = detect_bg_color(raw, "auto")
+                if bg_rgb is None:
+                    continue
                 frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
             if not frames:
                 continue
@@ -441,6 +527,11 @@ def assemble_v2_pack(
             if ver == "v1":
                 all_heights.extend(f.height for f in picked)
 
+    if not extracted:
+        raise ValueError(f"No valid animation strip frames found in {ref_dir}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+
     base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -448,7 +539,7 @@ def assemble_v2_pack(
     variants_dir.mkdir(exist_ok=True)
 
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
-    written: list[Path] = []
+    save_jobs: list[Callable[[], Path]] = []
     variants_meta: dict[str, list[dict]] = {}
 
     for state, spec in ANIMATIONS.items():
@@ -488,8 +579,7 @@ def assemble_v2_pack(
                 strip_img.paste(cell, (col * CELL_WIDTH, 0))
             rel_path = f"variants/{state.value}_{ver}.webp"
             out_variant = out_dir / rel_path
-            strip_img.save(out_variant, format="WEBP", lossless=True)
-            written.append(out_variant)
+            save_jobs.append(partial(_save_webp_image, strip_img, out_variant, method=method))
             triggers = list(_VARIANT_TRIGGERS.get((state, ver), ()))
             variants_meta.setdefault(state.value, []).append(
                 {
@@ -501,8 +591,8 @@ def assemble_v2_pack(
             )
 
     atlas_path = out_dir / "spritesheet.webp"
-    atlas.save(atlas_path, format="WEBP", lossless=True)
-    written.append(atlas_path)
+    save_jobs.append(partial(_save_webp_image, atlas, atlas_path, method=method))
+    written = _run_save_jobs(save_jobs)
 
     manifest_payload: dict = {
         "id": pet_id,

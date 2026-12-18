@@ -92,3 +92,39 @@ def test_run_hook_script_bounds_stdin_and_exits_zero(tmp_path: Path, monkeypatch
     assert snap.state == PetState.CODING
     assert snap.message == "Running..."
     assert snap.trigger == "PreToolUse:run_command"
+
+
+def test_cli_hook_and_run_hook_accept_post_tool_use_error_over_64kib(tmp_path: Path, monkeypatch):
+    large_payload = json.dumps(
+        {
+            "hookEventName": "PostToolUse",
+            "toolResponse": {
+                "isError": True,
+                "output": "x" * (128 * 1024),
+            },
+        }
+    ).encode("utf-8")
+    assert len(large_payload) > 65536
+
+    cli_data_dir = tmp_path / "cli"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(cli_data_dir))
+    monkeypatch.setattr("sys.stdin", _BinaryStdin(large_payload))
+    assert main(["--hook-port", "1", "hook"]) == 0
+    cli_snap = load_state_snapshot(cli_data_dir / "state.json")
+    assert cli_snap is not None
+    assert cli_snap.state == PetState.FAILED
+    assert cli_snap.message == "ERR!"
+    assert cli_snap.agent_busy is True
+    assert cli_snap.trigger == "PostToolUse:error"
+
+    mod = _load_run_hook_module()
+    script_data_dir = tmp_path / "script"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(script_data_dir))
+    monkeypatch.setattr("sys.stdin", _BinaryStdin(large_payload))
+    assert mod.main(["--port", "1"]) == 0
+    script_snap = load_state_snapshot(script_data_dir / "state.json")
+    assert script_snap is not None
+    assert script_snap.state == PetState.FAILED
+    assert script_snap.message == "ERR!"
+    assert script_snap.agent_busy is True
+    assert script_snap.trigger == "PostToolUse:error"

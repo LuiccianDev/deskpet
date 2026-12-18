@@ -3,27 +3,33 @@
 from __future__ import annotations
 
 import contextlib
-import http.client
 import json
 import os
 import re
+import socket
 import sys
-import urllib.request
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from deskpet.fs_safety import advisory_file_lock, atomic_write_text, read_regular_file_text
+from deskpet.fs_safety import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    advisory_file_lock,
+    atomic_write_text,
+    read_regular_file_text,
+)
 from deskpet.models import PetState
 
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
+MAX_HOOK_LOCK_TIMEOUT_S = 0.05
 DEFAULT_PET_ID = "ryu-chan"
-LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_STATE_FILE_BYTES = 64 * 1024
 MAX_BRIDGE_TOKEN_BYTES = 4096
+MAX_BRIDGE_RESPONSE_BYTES = 64 * 1024
 STATE_LOCK_FILENAME = ".state.lock"
-MAX_HOOK_STDIN_BYTES = 65536
+MAX_HOOK_STDIN_BYTES = 2 * 1024 * 1024
 MAX_TOOL_NAME_LEN = 128
 MAX_TRIGGER_LEN = 160
 MAX_MESSAGE_LEN = 160
@@ -281,10 +287,16 @@ def update_state_snapshot(
     pet_id: str | None = None,
     source: str,
     trigger: str | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> StateSnapshot:
     """Read-modify-write state.json under a cross-process lock, preserving unspecified fields."""
     lock_path = path.parent / STATE_LOCK_FILENAME
-    with advisory_file_lock(lock_path, dir_mode=0o700, file_mode=0o600):
+    with advisory_file_lock(
+        lock_path,
+        timeout_s=lock_timeout_s,
+        dir_mode=0o700,
+        file_mode=0o600,
+    ):
         prev = load_state_snapshot(path)
         raw_message = message if message is not None else (prev.message if prev else "")
         raw_trigger = trigger if trigger is not None else (prev.trigger if prev else "")
@@ -301,6 +313,41 @@ def update_state_snapshot(
         )
         save_state_snapshot(path, snapshot)
         return snapshot
+
+
+def _post_loopback_event(
+    port: int,
+    payload: dict,
+    *,
+    timeout_s: float = DEFAULT_HOOK_TIMEOUT_S,
+    token: str | None = None,
+) -> None:
+    """Best-effort raw-socket HTTP/1.1 POST /event to 127.0.0.1, draining the response."""
+    safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
+    body = json.dumps(payload).encode("utf-8")
+    header_lines = [
+        "POST /event HTTP/1.1",
+        f"Host: 127.0.0.1:{safe_port}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+    ]
+    if token and "\r" not in token and "\n" not in token:
+        header_lines.append(f"Authorization: Bearer {token}")
+    header_lines.append("Connection: close")
+    request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
+
+    try:
+        with socket.create_connection((b"127.0.0.1", safe_port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(request_bytes)
+            received = 0
+            while received < MAX_BRIDGE_RESPONSE_BYTES:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += len(chunk)
+    except (OSError, ValueError, OverflowError):
+        pass
 
 
 def dispatch_hook_stdin(
@@ -327,6 +374,10 @@ def dispatch_hook_stdin(
     if hook_event is None:
         return False
 
+    budget = max(0.0, timeout_s)
+    deadline = time.monotonic() + budget
+    lock_timeout_s = min(MAX_HOOK_LOCK_TIMEOUT_S, budget * 0.5)
+
     target_file = state_file or default_state_file()
     with contextlib.suppress(OSError):
         update_state_snapshot(
@@ -336,30 +387,22 @@ def dispatch_hook_stdin(
             agent_busy=hook_event.agent_busy,
             source=hook_event.source,
             trigger=hook_event.trigger,
+            lock_timeout_s=lock_timeout_s,
         )
 
-    safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
-    headers = {"Content-Type": "application/json"}
     token = read_bridge_token(default_bridge_token_file(target_file))
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{safe_port}/event",
-        data=json.dumps(
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        _post_loopback_event(
+            port,
             {
                 "state": hook_event.state.value,
                 "message": hook_event.message,
                 "agentBusy": hook_event.agent_busy,
                 "source": hook_event.source,
                 "trigger": hook_event.trigger,
-            }
-        ).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with LOOPBACK_OPENER.open(req, timeout=timeout_s):
-            pass
-    except (OSError, http.client.HTTPException, ValueError, OverflowError):
-        pass
+            },
+            timeout_s=remaining,
+            token=token,
+        )
     return True

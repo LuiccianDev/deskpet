@@ -1,12 +1,25 @@
+import importlib.util
+import io
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from deskpet.hooks import load_state_snapshot
 from deskpet.models import PetState
 
 RUN_HOOK_SCRIPT = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "run_hook.py"
+
+
+def _load_run_hook_module():
+    spec = importlib.util.spec_from_file_location("deskpet_run_hook_test", RUN_HOOK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def test_run_hook_has_no_repo_dir_or_sys_path_mutation():
@@ -82,3 +95,54 @@ def test_run_hook_fails_open_when_deskpet_unavailable(tmp_path: Path):
         check=False,
     )
     assert result.returncode == 0
+
+
+def test_run_hook_read_utf8_stdin_handles_none_zero_and_text_mode_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mod = _load_run_hook_module()
+
+    monkeypatch.setattr(mod.sys, "stdin", None)
+    assert mod._read_utf8_stdin() == ""
+
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO("hello"))
+    assert mod._read_utf8_stdin(max_bytes=0) == ""
+
+    # Text-mode fallback (no .buffer attribute): empty, oversized UTF-8, and valid text
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO(""))
+    assert mod._read_utf8_stdin() == ""
+
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO("é" * 6))
+    assert mod._read_utf8_stdin(max_bytes=10) == ""
+
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO('{"hook_event_name": "Stop"}'))
+    assert mod._read_utf8_stdin(max_bytes=64) == '{"hook_event_name": "Stop"}'
+
+
+def test_run_hook_main_suppresses_exceptions_and_dunder_main_exits_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet.hooks import load_state_snapshot
+    from deskpet.models import PetState
+
+    mod = _load_run_hook_module()
+
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO('{"hook_event_name": "Stop"}'))
+    monkeypatch.setattr(
+        mod,
+        "_read_utf8_stdin",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
+    )
+    assert mod.main(["--port", "1"]) == 0
+
+    data_dir = tmp_path / "hook_data"
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name": "Stop"}'))
+    monkeypatch.setattr(sys, "argv", [str(RUN_HOOK_SCRIPT), "--port", "1"])
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_path(str(RUN_HOOK_SCRIPT), run_name="__main__")
+    assert exc_info.value.code == 0
+    snap = load_state_snapshot(data_dir / "state.json")
+    assert snap is not None
+    assert snap.state == PetState.REVIEW
+    assert snap.agent_busy is False
