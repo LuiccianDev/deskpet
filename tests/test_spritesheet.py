@@ -184,3 +184,133 @@ def test_assemble_v2_pack_rejects_unsupported_oversized_and_bomb(tmp_path: Path,
             display_name="Test",
             description="Test pet",
         )
+
+
+def test_convert_sheet_rejects_missing_and_directory_input(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="not found"):
+        convert_sheet(tmp_path / "missing.png", out_dir)
+    assert not out_dir.exists()
+
+    input_dir = tmp_path / "as_dir"
+    input_dir.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        convert_sheet(input_dir, out_dir)
+    assert not out_dir.exists()
+
+
+def test_convert_sheet_rejects_corrupt_image_without_creating_out_dir(tmp_path: Path):
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not a valid png image")
+    out_dir = tmp_path / "out"
+    with pytest.raises(UnidentifiedImageError):
+        convert_sheet(corrupt, out_dir)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("size", [(7, 11), (8, 10), (1, 1)])
+def test_convert_sheet_rejects_tiny_dimensions_without_creating_out_dir(
+    tmp_path: Path, size: tuple[int, int]
+):
+    src = tmp_path / "tiny.png"
+    Image.new("RGB", size, (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="minimum supported size is 8x11"):
+        convert_sheet(src, out_dir, bg_mode="white")
+    assert not out_dir.exists()
+
+
+def test_convert_sheet_accepts_exact_minimum_8x11_dimensions(tmp_path: Path):
+    src = tmp_path / "min_sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    outputs = convert_sheet(src, out_dir, bg_mode="white", no_upscale=True)
+    assert len(outputs) == 10
+    with Image.open(out_dir / "spritesheet.webp") as atlas:
+        assert atlas.size == (1536, 2288)
+
+
+def test_convert_sheet_rejects_output_file_collision(tmp_path: Path):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+    out_file = tmp_path / "existing_file"
+    out_file.write_text("collision", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        convert_sheet(src, out_file, bg_mode="white")
+    assert out_file.read_text(encoding="utf-8") == "collision"
+
+
+@pytest.mark.parametrize("tolerance", [0, 255])
+def test_convert_sheet_accepts_boundary_tolerance(tmp_path: Path, tolerance: int):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / f"out_{tolerance}"
+    outputs = convert_sheet(src, out_dir, bg_mode="white", tolerance=tolerance, no_upscale=True)
+    assert len(outputs) == 10
+
+
+@pytest.mark.parametrize("tolerance", [-1, 256, True, False])
+def test_convert_sheet_rejects_invalid_tolerance(tmp_path: Path, tolerance: int | bool):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="tolerance"):
+        convert_sheet(src, out_dir, tolerance=tolerance)
+    assert not out_dir.exists()
+
+
+def test_pick_uniform_frames_edge_cases():
+    frames = [Image.new("RGBA", (4, 4), (i, 0, 0, 255)) for i in range(5)]
+    assert spritesheet._pick_uniform_frames(frames, 0) == []
+    assert spritesheet._pick_uniform_frames(frames, -2) == []
+    assert spritesheet._pick_uniform_frames([], 1) == []
+    assert spritesheet._pick_uniform_frames(frames, 1) == [frames[0]]
+    assert spritesheet._pick_uniform_frames(frames[:2], 5) == frames[:2]
+    assert spritesheet._pick_uniform_frames(frames, 3) == [frames[0], frames[2], frames[4]]
+
+
+def test_assemble_v2_pack_rejects_missing_ref_dir_empty_extraction_and_out_collision(
+    tmp_path: Path,
+):
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="not found or not a directory"):
+        assemble_v2_pack(
+            tmp_path / "missing_ref",
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert not out_dir.exists()
+
+    empty_ref = tmp_path / "empty_ref"
+    empty_ref.mkdir()
+    with pytest.raises(ValueError, match="No valid animation strip frames"):
+        assemble_v2_pack(
+            empty_ref,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert not out_dir.exists()
+
+    valid_ref = tmp_path / "valid_ref"
+    valid_ref.mkdir()
+    strip = Image.new("RGB", (200, 100), (0, 255, 0))
+    for y in range(20, 85):
+        for x in range(30, 90):
+            strip.putpixel((x, y), (220, 120, 90))
+    strip.save(valid_ref / "01_idle_abcdef.png", format="PNG")
+
+    out_file = tmp_path / "existing_out_file"
+    out_file.write_text("occupied", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        assemble_v2_pack(
+            valid_ref,
+            out_file,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert out_file.read_text(encoding="utf-8") == "occupied"

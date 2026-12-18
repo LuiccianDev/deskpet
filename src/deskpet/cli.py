@@ -467,6 +467,20 @@ def _install_plugin(
     return 0
 
 
+def _parse_tolerance(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid tolerance value {value!r}: must be an integer between 0 and 255"
+        ) from exc
+    if not 0 <= parsed <= 255:
+        raise argparse.ArgumentTypeError(
+            f"invalid tolerance value {parsed}: must be between 0 and 255"
+        )
+    return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deskpet",
@@ -509,7 +523,7 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument("input", type=Path, help="Input spritesheet path (.jpg, .png, .webp).")
     conv.add_argument("-o", "--out-dir", type=Path, default=Path("converted_webp"))
     conv.add_argument("--bg", choices=("auto", "black", "white", "none"), default="auto")
-    conv.add_argument("--tolerance", type=int, default=28)
+    conv.add_argument("--tolerance", type=_parse_tolerance, default=28)
     conv.add_argument("--no-upscale", action="store_true")
 
     inst = sub.add_parser(
@@ -614,6 +628,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "convert":
         try:
+            from PIL import Image, UnidentifiedImageError
+
             from deskpet.spritesheet import convert_sheet
         except ImportError:
             print(
@@ -622,13 +638,17 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        written = convert_sheet(
-            args.input,
-            args.out_dir,
-            bg_mode=args.bg,
-            tolerance=args.tolerance,
-            no_upscale=args.no_upscale,
-        )
+        try:
+            written = convert_sheet(
+                args.input,
+                args.out_dir,
+                bg_mode=args.bg,
+                tolerance=args.tolerance,
+                no_upscale=args.no_upscale,
+            )
+        except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         for path in written:
             print(f"Generated: {path}")
         return 0
