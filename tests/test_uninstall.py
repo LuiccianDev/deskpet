@@ -156,9 +156,10 @@ def test_uninstall_deletes_hooks_before_locked_sidecar(tmp_path: Path, monkeypat
     plugin_dir = tmp_path / "plugins" / "deskpet"
     _make_owned_plugin(plugin_dir)
     real_rmtree = shutil.rmtree
+    locked = {"sidecars": True}
 
     def locked_sidecar_rmtree(path, *args, **kwargs):
-        if Path(path).name == "sidecars":
+        if locked["sidecars"] and Path(path).name == "sidecars":
             raise PermissionError(32, "sidecar locked by Antigravity")
         return real_rmtree(path, *args, **kwargs)
 
@@ -174,9 +175,21 @@ def test_uninstall_deletes_hooks_before_locked_sidecar(tmp_path: Path, monkeypat
 
     assert not (plugin_dir / "hooks.json").exists()
     assert not (plugin_dir / "scripts").exists()
-    assert not (plugin_dir / "plugin.json").exists()
+    assert (plugin_dir / "plugin.json").is_file()
     assert report.exit_code == 2
     assert any(path.name == "sidecars" for path, _err in report.skipped)
+
+    locked["sidecars"] = False
+    retry_report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+    assert retry_report.refused_reason is None
+    assert retry_report.skipped == []
+    assert retry_report.exit_code == 0
+    assert not plugin_dir.exists()
 
 
 def test_uninstall_retries_locked_files_and_records_skipped(tmp_path: Path, monkeypatch):
@@ -280,8 +293,144 @@ def test_remove_file_with_retry_preserves_read_bits_on_failed_unlink(
     readonly2 = tmp_path / "readonly2.txt"
     readonly2.write_text("keep", encoding="utf-8")
     os.chmod(readonly2, 0o400)
-    _clear_readonly(os.unlink, str(readonly2), PermissionError(13, "Permission denied"))
+
+    def fail_func(_path: str) -> None:
+        raise PermissionError(13, "Still denied")
+
+    with pytest.raises(PermissionError, match="Still denied"):
+        _clear_readonly(fail_func, str(readonly2), PermissionError(13, "Permission denied"))
     assert stat.S_IMODE(readonly2.stat().st_mode) == 0o600
+
+    with pytest.raises(FileNotFoundError, match="missing"):
+        _clear_readonly(fail_func, str(readonly2), FileNotFoundError(2, "missing"))
+
+    _clear_readonly(os.unlink, str(readonly2), PermissionError(13, "Permission denied"))
+    assert not readonly2.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_uninstall_removes_readonly_nested_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    ro_subdir = plugin_dir / "sidecars" / "deskpet" / "readonly_sub"
+    ro_subdir.mkdir()
+    ro_file = ro_subdir / "locked.txt"
+    ro_file.write_text("readonly", encoding="utf-8")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_subdir, 0o555)  # noqa: S103
+
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=False,
+            bridge_port=47890,
+            state_file=tmp_path / ".deskpet" / "state.json",
+        )
+    finally:
+        if ro_subdir.exists():
+            os.chmod(ro_subdir, 0o700)
+        if ro_file.exists():
+            os.chmod(ro_file, 0o600)
+
+    assert report.refused_reason is None
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert not plugin_dir.exists()
+
+
+def test_uninstall_records_persistent_permission_error_from_clear_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    real_rmtree = shutil.rmtree
+
+    def rmtree_with_persistent_onexc(path, *args, onexc=None, **kwargs):
+        if Path(path).name == "sidecars":
+            assert onexc is not None
+            target_file = Path(path) / "deskpet" / "server.py"
+
+            def persistent_fail(_p: str) -> None:
+                raise PermissionError(13, "persistent lock")
+
+            onexc(persistent_fail, str(target_file), PermissionError(13, "initial lock"))
+            return None
+        return real_rmtree(path, *args, onexc=onexc, **kwargs)
+
+    monkeypatch.setattr("deskpet.uninstall.shutil.rmtree", rmtree_with_persistent_onexc)
+
+    report = uninstall_plugin(
+        plugin_dir,
+        purge_state=False,
+        bridge_port=47890,
+        state_file=tmp_path / ".deskpet" / "state.json",
+    )
+
+    assert report.exit_code == 2
+    assert any(path.name == "sidecars" and "persistent lock" in err for path, err in report.skipped)
+    assert (plugin_dir / "plugin.json").is_file()
+
+
+def test_purge_state_dir_preserves_tmp_directory_and_unlinks_tmp_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+
+    # 1) A real directory ending with .tmp must not be unlinked or cause exit code 2.
+    plugin_a = tmp_path / "p_dir" / "deskpet"
+    _make_owned_plugin(plugin_a)
+    state_dir_a = tmp_path / "dir_case" / ".deskpet"
+    state_dir_a.mkdir(parents=True)
+    state_file_a = state_dir_a / "state.json"
+    state_file_a.write_text("{}", encoding="utf-8")
+    stray_tmp_dir = state_dir_a / "stray.tmp"
+    stray_tmp_dir.mkdir()
+    (stray_tmp_dir / "keep.txt").write_text("keep", encoding="utf-8")
+
+    report_a = uninstall_plugin(
+        plugin_a,
+        purge_state=True,
+        bridge_port=47890,
+        state_file=state_file_a,
+    )
+    assert report_a.exit_code == 0
+    assert report_a.skipped == []
+    assert not state_file_a.exists()
+    assert stray_tmp_dir.is_dir()
+    assert (stray_tmp_dir / "keep.txt").is_file()
+
+    # 2) A symlink named *.tmp targeting a directory is unlinked without touching the target.
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "keep.txt"
+    outside_file.write_text("safe", encoding="utf-8")
+
+    state_dir_b = tmp_path / "sym_case" / ".deskpet"
+    state_dir_b.mkdir(parents=True)
+    state_file_b = state_dir_b / "state.json"
+    state_file_b.write_text("{}", encoding="utf-8")
+    link_tmp = state_dir_b / "link.tmp"
+    try:
+        os.symlink(outside_dir, link_tmp, target_is_directory=True)
+    except OSError:
+        return
+
+    removed: list[Path] = []
+    skipped: list[tuple[Path, str]] = []
+    _purge_state_dir(state_file_b, removed, skipped)
+
+    assert skipped == []
+    assert not state_dir_b.exists()
+    assert outside_file.is_file()
+    assert outside_file.read_text(encoding="utf-8") == "safe"
 
 
 def test_purge_state_dir_refuses_symlinked_or_unowned_parent(
