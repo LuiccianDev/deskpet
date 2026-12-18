@@ -360,3 +360,63 @@ def test_uninstall_authenticates_against_live_bridge_and_purges_token(tmp_path: 
         assert not (data_dir / "bridge.token").exists()
     finally:
         server.stop()
+
+
+def test_verify_plugin_ownership_rejects_oversized_fifo_symlink_and_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import time
+
+    from deskpet.models import MAX_MANIFEST_BYTES
+    from deskpet.uninstall import verify_plugin_ownership
+
+    # 1) Oversized plugin.json
+    oversized_dir = tmp_path / "oversized"
+    oversized_dir.mkdir()
+    (oversized_dir / "plugin.json").write_text(
+        '{"name": "deskpet", "pad": "' + ("a" * (MAX_MANIFEST_BYTES + 100)) + '"}',
+        encoding="utf-8",
+    )
+    reason = verify_plugin_ownership(oversized_dir)
+    assert reason is not None
+    assert "unreadable plugin.json" in reason
+
+    # 2) FIFO plugin.json fails promptly without blocking
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_plugin"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "plugin.json")
+        start = time.monotonic()
+        fifo_reason = verify_plugin_ownership(fifo_dir)
+        assert time.monotonic() - start < 1.0
+        assert fifo_reason is not None
+
+    # 3) Symlinked plugin.json and symlinked target_dir
+    valid_dir = tmp_path / "valid"
+    _make_owned_plugin(valid_dir)
+    sym_manifest_dir = tmp_path / "sym_manifest"
+    sym_manifest_dir.mkdir()
+    try:
+        os.symlink(valid_dir / "plugin.json", sym_manifest_dir / "plugin.json")
+        sym_target_dir = tmp_path / "sym_target"
+        os.symlink(valid_dir, sym_target_dir, target_is_directory=True)
+    except OSError:
+        sym_target_dir = None
+    if sym_target_dir is not None:
+        assert verify_plugin_ownership(sym_manifest_dir) is not None
+        target_reason = verify_plugin_ownership(sym_target_dir)
+        assert target_reason is not None
+        assert "symlinked directory" in target_reason
+
+    # 4) Mocked Windows junction target_dir
+    junction_dir = tmp_path / "junction_target"
+    _make_owned_plugin(junction_dir)
+    monkeypatch.setattr(
+        Path,
+        "is_junction",
+        lambda self: self == junction_dir,
+        raising=False,
+    )
+    junction_reason = verify_plugin_ownership(junction_dir)
+    assert junction_reason is not None
+    assert "symlinked directory" in junction_reason

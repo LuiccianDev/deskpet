@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
-import stat
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+
+from deskpet.fs_safety import read_regular_file_bytes
 
 CELL_WIDTH = 192
 CELL_HEIGHT = 208
@@ -164,32 +166,17 @@ def _require_safe_id(raw: dict, key: str, path: Path) -> str:
 def load_manifest(manifest_path: Path) -> PetManifest:
     """Load and validate a pet.json manifest at the boundary."""
     try:
-        st = manifest_path.lstat()
+        raw_bytes, _st = read_regular_file_bytes(manifest_path, max_bytes=MAX_MANIFEST_BYTES)
     except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ManifestError(
+                f"{manifest_path}: manifest exceeds {MAX_MANIFEST_BYTES} byte limit"
+            ) from exc
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR) or (
+            os.name == "nt" and exc.errno == errno.EACCES and manifest_path.is_dir()
+        ):
+            raise ManifestError(f"{manifest_path}: manifest must be a regular file") from exc
         raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
-
-    if not stat.S_ISREG(st.st_mode):
-        raise ManifestError(f"{manifest_path}: manifest must be a regular file")
-
-    if st.st_size > MAX_MANIFEST_BYTES:
-        raise ManifestError(
-            f"{manifest_path}: manifest exceeds {MAX_MANIFEST_BYTES} byte limit "
-            f"({st.st_size} bytes)"
-        )
-
-    try:
-        with manifest_path.open("rb") as fh:
-            fst = os.fstat(fh.fileno())
-            if not stat.S_ISREG(fst.st_mode):
-                raise ManifestError(f"{manifest_path}: manifest must be a regular file")
-            raw_bytes = fh.read(MAX_MANIFEST_BYTES + 1)
-    except ManifestError:
-        raise
-    except OSError as exc:
-        raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
-
-    if len(raw_bytes) > MAX_MANIFEST_BYTES:
-        raise ManifestError(f"{manifest_path}: manifest exceeds {MAX_MANIFEST_BYTES} byte limit")
 
     try:
         raw = json.loads(raw_bytes.decode("utf-8"))

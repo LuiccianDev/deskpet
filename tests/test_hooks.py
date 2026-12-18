@@ -469,3 +469,30 @@ def test_dispatch_hook_stdin_authenticates_with_bridge_token_and_fails_open(tmp_
         assert len(received) == 1
     finally:
         server.stop()
+
+
+def test_read_bridge_token_rejects_symlink_fifo_and_oversized(tmp_path: Path):
+    from deskpet.hooks import MAX_BRIDGE_TOKEN_BYTES, read_bridge_token
+
+    valid = tmp_path / "bridge.token"
+    valid.write_text("  valid-token-123  \n", encoding="utf-8")
+    assert read_bridge_token(valid) == "valid-token-123"
+
+    oversized = tmp_path / "oversized.token"
+    oversized.write_text("x" * (MAX_BRIDGE_TOKEN_BYTES + 1), encoding="utf-8")
+    assert read_bridge_token(oversized) is None
+
+    sym = tmp_path / "sym.token"
+    try:
+        os.symlink(valid, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        assert read_bridge_token(sym) is None
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "token.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        assert read_bridge_token(fifo) is None
+        assert time.monotonic() - start < 1.0

@@ -13,6 +13,7 @@ from deskpet.fs_safety import (
     advisory_file_lock,
     atomic_write_text,
     ensure_private_dir,
+    is_symlink_or_junction,
     read_regular_file_text,
 )
 
@@ -47,7 +48,7 @@ def test_ensure_private_dir_enforces_0o700_under_0o022_umask(tmp_path: Path):
 
 def test_ensure_private_dir_rejects_symlink_and_symlinked_ancestor(tmp_path: Path):
     real_dir = tmp_path / "real"
-    real_dir.mkdir()
+    (real_dir / "existing_nested").mkdir(parents=True)
     sym_dir = tmp_path / "sym"
     try:
         os.symlink(real_dir, sym_dir, target_is_directory=True)
@@ -59,6 +60,9 @@ def test_ensure_private_dir_rejects_symlink_and_symlinked_ancestor(tmp_path: Pat
 
     with pytest.raises(OSError):
         ensure_private_dir(sym_dir / "nested")
+
+    with pytest.raises(OSError):
+        ensure_private_dir(sym_dir / "existing_nested")
 
 
 def test_atomic_write_text_enforces_0o600_and_rejects_symlinks(tmp_path: Path):
@@ -160,3 +164,79 @@ def test_advisory_file_lock_times_out_when_lock_is_held(tmp_path: Path):
         release.set()
         holder.join(timeout=5.0)
         assert holder.exitcode == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
+def test_ensure_private_dir_tightens_existing_0o755_dir_without_altering_parent(tmp_path: Path):
+    parent = tmp_path / "outer"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)  # noqa: S103 - intentionally permissive before tightening check
+    target = parent / ".deskpet"
+    target.mkdir(mode=0o755)
+    os.chmod(target, 0o755)  # noqa: S103 - intentionally permissive before tightening check
+
+    ensure_private_dir(target, mode=0o700)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+
+
+def test_ensure_private_dir_and_atomic_write_reject_existing_child_under_symlink_or_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real_dir = tmp_path / "real"
+    existing_child = real_dir / "existing"
+    existing_child.mkdir(parents=True)
+
+    sym_parent = tmp_path / "sym_parent"
+    try:
+        os.symlink(real_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        sym_parent = None
+
+    if sym_parent is not None:
+        with pytest.raises(OSError) as exc_info:
+            ensure_private_dir(sym_parent / "existing")
+        assert exc_info.value.errno == errno.ELOOP
+
+        with pytest.raises(OSError) as write_exc:
+            atomic_write_text(sym_parent / "existing" / "state.json", "{}")
+        assert write_exc.value.errno == errno.ELOOP
+        assert not (existing_child / "state.json").exists()
+
+    # Mocked Windows junction detection on both target and ancestor
+    junction_dir = tmp_path / "junction_dir"
+    junction_child = junction_dir / "child"
+    junction_child.mkdir(parents=True)
+    monkeypatch.setattr(
+        Path,
+        "is_junction",
+        lambda self: self == junction_dir,
+        raising=False,
+    )
+    assert is_symlink_or_junction(junction_dir) is True
+    assert is_symlink_or_junction(real_dir) is False
+
+    with pytest.raises(OSError) as j_exc:
+        ensure_private_dir(junction_dir)
+    assert j_exc.value.errno == errno.ELOOP
+
+    with pytest.raises(OSError) as j_child_exc:
+        ensure_private_dir(junction_child)
+    assert j_child_exc.value.errno == errno.ELOOP
+
+
+def test_allowed_system_symlink_permits_macos_var(monkeypatch: pytest.MonkeyPatch):
+    from deskpet import fs_safety
+
+    monkeypatch.setattr(fs_safety.sys, "platform", "darwin")
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, *args, **kwargs) -> Path:
+        if self == Path("/var"):
+            return Path("/private/var")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    assert fs_safety._is_allowed_system_symlink(Path("/var")) is True
+    assert fs_safety._is_allowed_system_symlink(Path("/custom")) is False

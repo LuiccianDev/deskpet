@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from deskpet.bridge import post_bridge
+from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_text
 from deskpet.hooks import default_bridge_token_file
+from deskpet.models import MAX_MANIFEST_BYTES
 
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY_S = 0.1
@@ -39,15 +41,18 @@ class UninstallReport:
 
 def verify_plugin_ownership(target_dir: Path) -> str | None:
     """Return an error reason if ``target_dir`` is not a deskpet-owned plugin directory."""
-    if target_dir.is_symlink():
+    if is_symlink_or_junction(target_dir):
         return f"Refusing to remove symlinked directory: {target_dir}"
     if not target_dir.is_dir():
         return f"Target is not a directory: {target_dir}"
     manifest_path = target_dir / "plugin.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
+    if is_symlink_or_junction(manifest_path):
         return f"Refusing to remove {target_dir}: missing deskpet plugin.json"
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw_text, _st = read_regular_file_text(manifest_path, max_bytes=MAX_MANIFEST_BYTES)
+        data = json.loads(raw_text)
+    except FileNotFoundError:
+        return f"Refusing to remove {target_dir}: missing deskpet plugin.json"
     except (OSError, ValueError) as exc:
         return f"Refusing to remove {target_dir}: unreadable plugin.json ({exc})"
     if not isinstance(data, dict) or data.get("name") != "deskpet":
@@ -58,14 +63,24 @@ def verify_plugin_ownership(target_dir: Path) -> str | None:
 _verify_ownership = verify_plugin_ownership
 
 
+def _unlink_symlink_or_junction(path: Path) -> None:
+    if hasattr(path, "is_junction") and path.is_junction():
+        path.rmdir()
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _add_owner_write_bit(path: Path | str) -> None:
-    st = os.lstat(path)
+    p = Path(path)
+    if is_symlink_or_junction(p):
+        return
+    st = os.lstat(p)
     if stat.S_ISLNK(st.st_mode):
         return
     current_mode = stat.S_IMODE(st.st_mode)
     new_mode = current_mode | stat.S_IWUSR
     if new_mode != current_mode:
-        os.chmod(path, new_mode)
+        os.chmod(p, new_mode)
 
 
 def _clear_readonly(_func, path: str, exc: BaseException) -> None:
@@ -80,15 +95,15 @@ def _unlink_nested_symlinks(root: Path) -> None:
         kept_dirs: list[str] = []
         for dname in dirnames:
             candidate = current / dname
-            if candidate.is_symlink():
-                candidate.unlink(missing_ok=True)
+            if is_symlink_or_junction(candidate):
+                _unlink_symlink_or_junction(candidate)
             else:
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
         for fname in filenames:
             candidate = current / fname
-            if candidate.is_symlink():
-                candidate.unlink(missing_ok=True)
+            if is_symlink_or_junction(candidate):
+                _unlink_symlink_or_junction(candidate)
 
 
 def _remove_file_with_retry(
@@ -97,11 +112,11 @@ def _remove_file_with_retry(
     removed: list[Path],
     skipped: list[tuple[Path, str]],
 ) -> None:
-    if not path.exists() and not path.is_symlink():
+    if not path.exists() and not is_symlink_or_junction(path):
         return
-    if path.is_symlink():
+    if is_symlink_or_junction(path):
         try:
-            path.unlink()
+            _unlink_symlink_or_junction(path)
             removed.append(path)
         except OSError as exc:
             skipped.append((path, str(exc)))
@@ -141,11 +156,11 @@ def _remove_tree_with_retry(
     removed: list[Path],
     skipped: list[tuple[Path, str]],
 ) -> None:
-    if not path.exists() and not path.is_symlink():
+    if not path.exists() and not is_symlink_or_junction(path):
         return
-    if path.is_symlink():
+    if is_symlink_or_junction(path):
         try:
-            path.unlink()
+            _unlink_symlink_or_junction(path)
             removed.append(path)
         except OSError as exc:
             skipped.append((path, str(exc)))
@@ -174,7 +189,7 @@ def _purge_state_dir(
     skipped: list[tuple[Path, str]],
 ) -> None:
     parent = state_file.parent
-    if not parent.is_dir() or parent.is_symlink():
+    if not parent.is_dir() or is_symlink_or_junction(parent):
         return
 
     env_dir = os.environ.get("DESKPET_DATA_DIR", "").strip()
@@ -214,7 +229,7 @@ def uninstall_plugin(
     removed: list[Path] = []
     skipped: list[tuple[Path, str]] = []
 
-    if not target_dir.exists() and not target_dir.is_symlink():
+    if not target_dir.exists() and not is_symlink_or_junction(target_dir):
         if purge_state:
             _purge_state_dir(state_file, removed, skipped)
         return UninstallReport(target=target_dir, removed=removed, skipped=skipped)
@@ -230,14 +245,14 @@ def uninstall_plugin(
     ordered_names = ("hooks.json", "scripts", "plugin.json", "sidecars")
     for name in ordered_names:
         entry = target_dir / name
-        if entry.is_dir() and not entry.is_symlink():
+        if entry.is_dir() and not is_symlink_or_junction(entry):
             _remove_tree_with_retry(entry, resolved_root, removed, skipped)
         else:
             _remove_file_with_retry(entry, resolved_root, removed, skipped)
 
     if target_dir.is_dir():
         for leftover in sorted(target_dir.iterdir()):
-            if leftover.is_dir() and not leftover.is_symlink():
+            if leftover.is_dir() and not is_symlink_or_junction(leftover):
                 _remove_tree_with_retry(leftover, resolved_root, removed, skipped)
             else:
                 _remove_file_with_retry(leftover, resolved_root, removed, skipped)

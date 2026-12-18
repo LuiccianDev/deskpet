@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from deskpet.fs_safety import is_symlink_or_junction as _is_symlink_or_junction
 from deskpet.models import (
     ATLAS_HEIGHT,
     ATLAS_WIDTH,
@@ -33,10 +34,6 @@ def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
         yield
     finally:
         image_module.MAX_IMAGE_PIXELS = previous
-
-
-def _is_symlink_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def _has_symlink_component(root: Path, rel_path: Path) -> bool:
@@ -97,13 +94,10 @@ def _validate_asset_file(
 
 
 def default_pets_dir() -> Path:
-    """Resolve the pet packs directory from DESKPET_PETS_DIR or local checkout."""
+    """Resolve the pet packs directory from DESKPET_PETS_DIR, bundled assets, or checkout."""
     env_dir = os.environ.get("DESKPET_PETS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    cwd_pets = Path.cwd() / "pets"
-    if cwd_pets.is_dir():
-        return cwd_pets
     bundled_pets = Path(__file__).resolve().parent / "_bundled" / "pets"
     if bundled_pets.is_dir():
         return bundled_pets

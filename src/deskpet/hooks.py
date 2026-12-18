@@ -21,6 +21,7 @@ DEFAULT_HOOK_TIMEOUT_S = 0.2
 DEFAULT_PET_ID = "ryu-chan"
 LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_STATE_FILE_BYTES = 64 * 1024
+MAX_BRIDGE_TOKEN_BYTES = 4096
 STATE_LOCK_FILENAME = ".state.lock"
 MAX_HOOK_STDIN_BYTES = 65536
 MAX_TOOL_NAME_LEN = 128
@@ -102,11 +103,10 @@ def read_bridge_token(token_file: Path | None = None) -> str | None:
     """Read the active bridge bearer token, failing open (None) on missing/unreadable files."""
     path = token_file or default_bridge_token_file()
     try:
-        if path.is_symlink():
-            return None
-        token = path.read_text(encoding="utf-8").strip()
+        raw_text, _st = read_regular_file_text(path, max_bytes=MAX_BRIDGE_TOKEN_BYTES)
     except (OSError, UnicodeDecodeError):
         return None
+    token = raw_text.strip()
     return token or None
 
 

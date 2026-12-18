@@ -5,7 +5,7 @@
 | Module | Responsibility | External Dependencies |
 | :--- | :--- | :--- |
 | `models.py` | `PetState` enum, `ANIMATIONS` timing table, atlas geometry (`1536x2288`, `8x11` cells of `192x208`), and `load_manifest()` validation. | Standard library only |
-| `registry.py` | `discover_pets()`, `validate_pack()`, and `default_pets_dir()` (`DESKPET_PETS_DIR` > `./pets` > `_bundled/pets`) with duplicate-ID and path-traversal checks. | Standard library (lazy `Pillow` for dimension checks) |
+| `registry.py` | `discover_pets()`, `validate_pack()`, and `default_pets_dir()` (`DESKPET_PETS_DIR` > `_bundled/pets` > editable checkout `pets/`) with duplicate-ID and path-traversal checks. | Standard library (lazy `Pillow` for dimension checks) |
 | `behavior.py` | Pure Qt-free `PetController` state machine handling clicks, fast-drag startle/recovery, boundary-clamped walking, `agent_busy` gating, and weighted autonomous moods. | Standard library only |
 | `hooks.py` | `map_hook_payload()`, atomic `state.json` persistence, and non-blocking `dispatch_hook_stdin()`. | Standard library only |
 | `bridge.py` | `BridgeServer` running a `127.0.0.1`-only `ThreadingHTTPServer` (`/health`, `/event`, `/character`, `/shutdown`) with 16 KiB payload limits, IPv6 `[::1]` `Host` parsing, and exclusive port binding. | Standard library only |

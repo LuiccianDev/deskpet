@@ -1027,6 +1027,12 @@ def test_sidecar_index_allows_ide_embedding_while_keeping_api_strict(tmp_path: P
     port = srv.server_address[1]
     thread = mod.start_in_thread(srv)
     try:
+        expected_ancestors = (
+            "frame-ancestors 'self' "
+            "http://127.0.0.1:* http://localhost:* http://[::1]:* "
+            "https://127.0.0.1:* https://localhost:* https://[::1]:* "
+            "vscode-webview: vscode-file: antigravity:"
+        )
         for site in ("same-site", "cross-site"):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/",
@@ -1037,7 +1043,7 @@ def test_sidecar_index_allows_ide_embedding_while_keeping_api_strict(tmp_path: P
                 assert "X-Frame-Options" not in resp.headers
                 csp = resp.headers["Content-Security-Policy"]
                 assert "object-src 'none'" in csp
-                assert "frame-ancestors" not in csp
+                assert expected_ancestors in csp
 
             api_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/status",
@@ -1049,6 +1055,7 @@ def test_sidecar_index_allows_ide_embedding_while_keeping_api_strict(tmp_path: P
             except urllib.error.HTTPError as exc:
                 assert exc.code == 403
                 assert exc.headers["X-Frame-Options"] == "DENY"
+                assert "frame-ancestors 'none'" in exc.headers["Content-Security-Policy"]
 
         proxy_port = port + 1 if port < 65535 else port - 1
         proxied_status = urllib.request.Request(
@@ -1120,3 +1127,92 @@ def test_sidecar_index_renders_focus_ui_controls(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_frame_ancestors_env_appends_valid_and_rejects_malformed(
+    monkeypatch, capsys, tmp_path: Path
+):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        monkeypatch.setenv(
+            "DESKPET_FRAME_ANCESTORS",
+            "custom-ide: https://ide.local:8443 antigravity:",
+        )
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            assert resp.status == 200
+            csp = resp.headers["Content-Security-Policy"]
+            fa = csp.split("frame-ancestors ", 1)[1].split(";", 1)[0]
+            tokens = fa.split(" ")
+            assert "custom-ide:" in tokens
+            assert "https://ide.local:8443" in tokens
+            assert tokens.count("antigravity:") == 1
+
+        monkeypatch.setenv(
+            "DESKPET_FRAME_ANCESTORS",
+            "* https://* http: https: bad;script-src good-ide: bad\r\ninjected: https://ide.local:99999",
+        )
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            assert resp.status == 200
+            csp = resp.headers["Content-Security-Policy"]
+            fa = csp.split("frame-ancestors ", 1)[1].split(";", 1)[0]
+            tokens = fa.split(" ")
+            assert "good-ide:" in tokens
+            assert "*" not in tokens
+            assert "https://*" not in tokens
+            assert "http:" not in tokens
+            assert "https:" not in tokens
+            assert "bad;script-src" not in tokens
+            assert "script-src" not in tokens
+            assert "https://ide.local:99999" not in tokens
+            assert "\r" not in csp and "\n" not in csp
+
+        stderr = capsys.readouterr().err
+        assert "ignoring invalid DESKPET_FRAME_ANCESTORS token" in stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_bounded_reader_rejects_symlink_dir_and_fifo_promptly(tmp_path: Path):
+    import os
+    import time
+
+    import pytest
+
+    mod = _load_sidecar_module()
+
+    real = tmp_path / "real.webp"
+    real.write_bytes(b"abcd")
+    assert mod._read_bounded_regular_file(real, max_bytes=4) == b"abcd"
+
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod._read_bounded_regular_file(dir_path, max_bytes=16)
+
+    sym = tmp_path / "link.webp"
+    try:
+        os.symlink(real, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        with pytest.raises(ValueError, match="regular file"):
+            mod._read_bounded_regular_file(sym, max_bytes=16)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "asset.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="regular file"):
+            mod._read_bounded_regular_file(fifo, max_bytes=16)
+        assert time.monotonic() - start < 1.0
