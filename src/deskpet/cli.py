@@ -6,7 +6,9 @@ import argparse
 import contextlib
 import json
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,6 +64,32 @@ def _console_python_executable() -> str:
     return exe
 
 
+_WINDOWS_UNSAFE_CMD_CHARS = frozenset('"%!&|<>^;`')
+
+
+def _validate_windows_command_arg(value: str, label: str) -> None:
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValueError(
+                f"Invalid {label} for Windows hook command: contains control character "
+                f"{ch!r}. Choose a path without control characters."
+            )
+        if ch in _WINDOWS_UNSAFE_CMD_CHARS:
+            raise ValueError(
+                f"Invalid {label} for Windows hook command: contains unsafe shell "
+                f"character {ch!r}. Choose a path without cmd.exe metacharacters."
+            )
+
+
+def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> str:
+    args = [python_exe, str(script_path), "--port", str(hook_port)]
+    if _is_windows():
+        _validate_windows_command_arg(python_exe, "Python executable path")
+        _validate_windows_command_arg(str(script_path), "plugin script path")
+        return subprocess.list2cmdline(args)
+    return shlex.join(args)
+
+
 def _rewrite_hook_commands(hooks_path: Path, command: str) -> None:
     raw = json.loads(hooks_path.read_text(encoding="utf-8"))
     for entries in raw.get("deskpet", {}).values():
@@ -91,20 +119,25 @@ def _install_plugin(target_dir: Path, *, include_sidecar: bool, hook_port: int) 
             print(f"Error: {refusal}", file=sys.stderr)
             return 1
 
+    python_exe = _console_python_executable()
+    scripts_dst = target_dir / "scripts"
+    try:
+        hook_cmd = _format_hook_command(python_exe, scripts_dst / "run_hook.py", hook_port)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     target_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "plugin.json", target_dir / "plugin.json")
 
     if (src_dir / "assets").is_dir():
         shutil.copytree(src_dir / "assets", target_dir / "assets", dirs_exist_ok=True)
 
-    scripts_dst = target_dir / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_dir / "scripts" / "run_hook.py", scripts_dst / "run_hook.py")
 
-    python_exe = _console_python_executable()
     hooks_dst = target_dir / "hooks.json"
     shutil.copy2(src_dir / "hooks.json", hooks_dst)
-    hook_cmd = f'"{python_exe}" "{scripts_dst / "run_hook.py"}" --port {hook_port}'
     _rewrite_hook_commands(hooks_dst, hook_cmd)
 
     if include_sidecar and (src_dir / "sidecars").is_dir():

@@ -3,17 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-from pathlib import Path
-
-
-def _ensure_src_on_path() -> None:
-    repo_root = os.environ.get("DESKPET_REPO_DIR")
-    if repo_root:
-        src_dir = Path(repo_root) / "src"
-        if src_dir.is_dir() and str(src_dir) not in sys.path:
-            sys.path.insert(0, str(src_dir))
 
 
 def _read_utf8_stdin() -> str:
@@ -27,7 +17,6 @@ def _read_utf8_stdin() -> str:
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        _ensure_src_on_path()
         from deskpet.hooks import dispatch_hook_stdin, resolve_bridge_port
 
         parser = argparse.ArgumentParser(add_help=False)

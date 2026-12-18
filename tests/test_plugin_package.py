@@ -1,5 +1,7 @@
 import json
 import os
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -113,3 +115,115 @@ def test_install_plugin_without_sidecar_refuses_unowned_target_with_sidecars(
     assert code2 == 1
     assert (foreign / "sidecars").is_symlink()
     assert outside.is_dir()
+
+
+def _all_hook_commands(hooks: dict) -> list[str]:
+    commands: list[str] = []
+    for entries in hooks.get("deskpet", {}).values():
+        for entry in entries:
+            if "command" in entry:
+                commands.append(entry["command"])
+            for nested in entry.get("hooks", []):
+                if "command" in nested:
+                    commands.append(nested["command"])
+    return commands
+
+
+def test_format_hook_command_posix_escapes_special_characters(monkeypatch):
+    monkeypatch.setattr(cli, "_is_windows", lambda: False)
+    python_exe = '/opt/my "py" $HOME/bin/python3'
+    script_path = Path('/tmp/my "quoted" $USER_DIR/plugin/scripts/run_hook.py')
+
+    cmd = cli._format_hook_command(python_exe, script_path, 49123)
+    assert shlex.split(cmd) == [python_exe, str(script_path), "--port", "49123"]
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows filesystems disallow double quotes in directory names",
+)
+def test_install_plugin_posix_escapes_spaces_quotes_and_dollar(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cli, "_is_windows", lambda: False)
+    fake_python = str(tmp_path / 'bin "py" $PY/python3')
+    monkeypatch.setattr(cli.sys, "executable", fake_python)
+    target = tmp_path / 'my "quoted" $USER_DIR' / "plugin"
+
+    code = main(
+        ["--hook-port", "49123", "install-plugin", "--target", str(target), "--without-sidecar"]
+    )
+    assert code == 0
+
+    hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
+    commands = _all_hook_commands(hooks)
+    assert commands
+    expected = [fake_python, str(target / "scripts" / "run_hook.py"), "--port", "49123"]
+    for cmd in commands:
+        assert shlex.split(cmd) == expected
+
+
+def test_install_plugin_windows_quotes_paths_with_spaces(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cli, "_is_windows", lambda: True)
+    fake_python = str(tmp_path / "Program Files (x86)" / "Python 3.12" / "python.exe")
+    monkeypatch.setattr(cli.sys, "executable", fake_python)
+    target = tmp_path / "My Plugins" / "deskpet plugin"
+
+    code = main(
+        ["--hook-port", "49123", "install-plugin", "--target", str(target), "--without-sidecar"]
+    )
+    assert code == 0
+
+    hooks = json.loads((target / "hooks.json").read_text(encoding="utf-8"))
+    expected = subprocess.list2cmdline(
+        [fake_python, str(target / "scripts" / "run_hook.py"), "--port", "49123"]
+    )
+    commands = _all_hook_commands(hooks)
+    assert commands
+    for cmd in commands:
+        assert cmd == expected
+        assert f'"{fake_python}"' in cmd
+        assert f'"{target / "scripts" / "run_hook.py"}"' in cmd
+
+
+@pytest.mark.parametrize(
+    "bad_segment",
+    [
+        "bad&calc",
+        "bad|pipe",
+        "bad%TEMP%",
+        "bad!VAR!",
+        "bad^caret",
+        "bad<in",
+        "bad>out",
+        'bad"quote',
+        "bad;semi",
+        "bad`tick",
+        "bad\nnewline",
+    ],
+)
+def test_install_plugin_windows_rejects_unsafe_target_path(
+    tmp_path: Path, monkeypatch, capsys, bad_segment: str
+):
+    monkeypatch.setattr(cli, "_is_windows", lambda: True)
+    monkeypatch.setattr(cli.sys, "executable", r"C:\Python312\python.exe")
+    target = tmp_path / bad_segment / "plugin"
+
+    code = main(["install-plugin", "--target", str(target), "--without-sidecar"])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "error:" in err.lower()
+    assert "windows" in err.lower()
+    assert not (target / "hooks.json").exists()
+
+
+def test_install_plugin_windows_rejects_unsafe_python_executable(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cli, "_is_windows", lambda: True)
+    monkeypatch.setattr(cli.sys, "executable", r"C:\bad&dir\python.exe")
+    target = tmp_path / "safe_plugin"
+
+    code = main(["install-plugin", "--target", str(target), "--without-sidecar"])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "python executable" in err.lower()
+    assert not (target / "hooks.json").exists()
