@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPixmap
@@ -60,7 +61,9 @@ class PetWindow(QWidget):
         self.move(screen_geo.right() - 264, screen_geo.bottom() - 294)
 
         self._sheet = QPixmap()
-        self._variant_sheets: dict[tuple[str, str], QPixmap] = {}
+        self._variant_paths: dict[tuple[str, str], Path] = {}
+        self._active_variant_key: tuple[str, str] | None = None
+        self._active_variant_pixmap: QPixmap | None = None
         self.select_pet(initial_pet_id, persist=False)
 
         self._drag_offset: QPoint | None = None
@@ -155,15 +158,15 @@ class PetWindow(QWidget):
         pack = self._packs[pet_id]
         self._pet_id = pet_id
         self._controller.set_variants(pack.manifest.variants)
-        self._variant_sheets = {}
+        self._variant_paths = {}
+        self._active_variant_key = None
+        self._active_variant_pixmap = None
         root_resolved = pack.root_dir.resolve()
         for state_key, variants in pack.manifest.variants.items():
             for var in variants:
                 vpath = (root_resolved / var.path).resolve()
                 if vpath.is_relative_to(root_resolved) and vpath.is_file():
-                    pix = QPixmap(str(vpath))
-                    if not pix.isNull():
-                        self._variant_sheets[(state_key, var.id)] = pix
+                    self._variant_paths[(state_key, var.id)] = vpath
         self._sheet = QPixmap(str(pack.spritesheet_file))
         if self._sheet.isNull():
             print(
@@ -220,6 +223,30 @@ class PetWindow(QWidget):
         if chosen is not None:
             self._sync_after_transition()
 
+    def _resolve_variant_pixmap(self, state_key: str, variant_id: str | None) -> QPixmap | None:
+        if variant_id is None:
+            self._active_variant_key = None
+            self._active_variant_pixmap = None
+            return None
+        key = (state_key, variant_id)
+        if self._active_variant_key == key and self._active_variant_pixmap is not None:
+            return self._active_variant_pixmap
+        self._active_variant_key = None
+        self._active_variant_pixmap = None
+        vpath = self._variant_paths.get(key)
+        if vpath is None:
+            return None
+        if not vpath.is_file():
+            self._variant_paths.pop(key, None)
+            return None
+        pix = QPixmap(str(vpath))
+        if pix.isNull():
+            self._variant_paths.pop(key, None)
+            return None
+        self._active_variant_key = key
+        self._active_variant_pixmap = pix
+        return pix
+
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -237,11 +264,7 @@ class PetWindow(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, bubble)
 
         active_var = self._controller.active_variant
-        variant_pix = (
-            self._variant_sheets.get((self._controller.state.value, active_var))
-            if active_var is not None
-            else None
-        )
+        variant_pix = self._resolve_variant_pixmap(self._controller.state.value, active_var)
         if variant_pix is not None:
             src = QRect(
                 self._controller.frame_index * CELL_WIDTH,
