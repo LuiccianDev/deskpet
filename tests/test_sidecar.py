@@ -71,7 +71,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(char_req, timeout=2) as r_char:
+        with urllib.request.urlopen(char_req, timeout=2) as r_char:  # noqa: S310 - loopback HTTP
             assert r_char.status == 200
 
         state_req = urllib.request.Request(
@@ -80,7 +80,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(state_req, timeout=2) as r_state:
+        with urllib.request.urlopen(state_req, timeout=2) as r_state:  # noqa: S310 - loopback HTTP
             assert r_state.status == 200
 
         bad_json = urllib.request.Request(
@@ -90,7 +90,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(bad_json, timeout=2)
+            urllib.request.urlopen(bad_json, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 400")
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
@@ -103,7 +103,7 @@ def test_sidecar_status_config_and_mutations(tmp_path: Path):
             method="POST",
         )
         try:
-            urllib.request.urlopen(launch_no_ct, timeout=2)
+            urllib.request.urlopen(launch_no_ct, timeout=2)  # noqa: S310 - loopback HTTP
             raise AssertionError("expected 415")
         except urllib.error.HTTPError as exc:
             assert exc.code == 415
@@ -215,7 +215,7 @@ def test_sidecar_launch_sets_no_window_flag_on_windows(tmp_path: Path, monkeypat
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with urllib.request.urlopen(req, timeout=2) as resp:  # noqa: S310 - loopback HTTP
             payload = json.loads(resp.read().decode("utf-8"))
         assert payload["ok"] is True
         assert captured["cmd"][0] == str(fake_pyw)
@@ -285,7 +285,7 @@ def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkey
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req1, timeout=2) as resp1:
+        with urllib.request.urlopen(req1, timeout=2) as resp1:  # noqa: S310 - loopback HTTP
             p1 = json.loads(resp1.read().decode("utf-8"))
         req2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/launch",
@@ -293,7 +293,7 @@ def test_sidecar_launch_debounces_shim_and_supports_posix(tmp_path: Path, monkey
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req2, timeout=2) as resp2:
+        with urllib.request.urlopen(req2, timeout=2) as resp2:  # noqa: S310 - loopback HTTP
             p2 = json.loads(resp2.read().decode("utf-8"))
 
         assert p1.get("launched") is True
@@ -357,7 +357,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(r1, timeout=2) as resp:
+        with urllib.request.urlopen(r1, timeout=2) as resp:  # noqa: S310 - loopback HTTP
             assert json.loads(resp.read().decode("utf-8"))["launched"] is True
 
         recall_req = urllib.request.Request(
@@ -366,7 +366,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(recall_req, timeout=2) as resp:
+        with urllib.request.urlopen(recall_req, timeout=2) as resp:  # noqa: S310 - loopback HTTP
             recall_payload = json.loads(resp.read().decode("utf-8"))
         assert recall_payload == {"ok": True, "recalled": True}
         assert posted == [(47890, "/shutdown", {})]
@@ -377,7 +377,7 @@ def test_sidecar_recall_posts_shutdown_and_clears_cooldown(tmp_path: Path, monke
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(r2, timeout=2) as resp:
+        with urllib.request.urlopen(r2, timeout=2) as resp:  # noqa: S310 - loopback HTTP
             assert json.loads(resp.read().decode("utf-8"))["launched"] is True
         assert len(launched) == 2
     finally:
@@ -567,7 +567,9 @@ def test_sidecar_index_bakes_ide_theme_at_first_paint(tmp_path: Path):
             assert script_match is not None
             js_file = tmp_path / "boot_check.js"
             js_file.write_text(script_match.group(1), encoding="utf-8")
-            proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            proc = subprocess.run(  # noqa: S603 - fixed node syntax check on temp file
+                [node, "--check", str(js_file)], capture_output=True, text=True
+            )
             assert proc.returncode == 0, f"Sidecar JS syntax error: {proc.stderr}"
     finally:
         srv.shutdown()

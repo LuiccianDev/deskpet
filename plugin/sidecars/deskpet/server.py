@@ -365,7 +365,7 @@ class SidecarHandler(JsonHTTPHandler):
             else:
                 popen_kwargs["start_new_session"] = True
             try:
-                subprocess.Popen(cmd, **popen_kwargs)
+                subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 - validated argv, shell=False
                 self.ctx.last_launch_mono = time.monotonic()
             except OSError as exc:
                 self._send_json(500, {"error": f"Failed to launch deskpet ({exc})"})

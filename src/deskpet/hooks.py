@@ -285,7 +285,7 @@ def dispatch_hook_stdin(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s):
+        with urllib.request.urlopen(req, timeout=timeout_s):  # noqa: S310 - loopback HTTP
             pass
     except (OSError, http.client.HTTPException, ValueError, OverflowError):
         pass

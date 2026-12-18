@@ -148,7 +148,7 @@ def post_bridge(port: int, path: str, payload: dict, *, timeout_s: float = 0.3) 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - loopback HTTP
             return resp.status == 200
     except (OSError, http.client.HTTPException, ValueError, OverflowError):
         return False
