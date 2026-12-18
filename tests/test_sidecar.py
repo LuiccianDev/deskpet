@@ -1079,3 +1079,35 @@ def test_sidecar_index_allows_ide_embedding_while_keeping_api_strict(tmp_path: P
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_index_renders_focus_ui_controls(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            for marker in (
+                'id="pet-strip"',
+                'id="focus-card"',
+                'id="focus-time"',
+                'id="tasks-card"',
+                'id="task-form"',
+                'id="behavior-details"',
+                'id="state-buttons"',
+                'id="msg-form"',
+            ):
+                assert marker in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
