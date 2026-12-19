@@ -15,6 +15,7 @@ from deskpet.fs_safety import (
     atomic_write_bytes,
     atomic_write_text,
     ensure_private_dir,
+    ensure_safe_parent_dir,
     is_symlink_or_junction,
     read_regular_file_bytes,
     read_regular_file_text,
@@ -99,7 +100,7 @@ def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> 
 def _render_hook_config(raw_text: str, command: str) -> str:
     try:
         raw = json.loads(raw_text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"Invalid hooks.json: {exc}") from exc
 
     if not isinstance(raw, dict):
@@ -321,6 +322,8 @@ def _install_plugin(
         print(f"Error: Refusing to install into symlinked path: {exc}", file=sys.stderr)
         return 1
 
+    target_dir = Path(os.path.abspath(target_dir))
+
     try:
         target_exists = target_dir.exists()
     except OSError as exc:
@@ -403,7 +406,10 @@ def _install_plugin(
             ):
                 if rel_path == sidecar_cfg_rel:
                     cfg_text, _ = read_regular_file_text(src_file, max_bytes=_MAX_PLUGIN_FILE_BYTES)
-                    cfg = json.loads(cfg_text)
+                    try:
+                        cfg = json.loads(cfg_text)
+                    except (ValueError, RecursionError) as exc:
+                        raise ValueError(f"Invalid sidecar.json: {exc}") from exc
                     if not isinstance(cfg, dict):
                         raise ValueError(
                             "Invalid sidecar.json: top-level JSON value must be an object."
@@ -433,7 +439,7 @@ def _install_plugin(
             [rel_path for rel_path, _ in staged_entries],
             managed_subdirs,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -441,7 +447,7 @@ def _install_plugin(
     try:
         import tempfile
 
-        ensure_private_dir(target_dir.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
+        ensure_safe_parent_dir(target_dir.parent)
         stage_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=".deskpet-stage-"))
         if os.name == "posix":
             os.chmod(stage_dir, DEFAULT_PRIVATE_DIR_MODE)

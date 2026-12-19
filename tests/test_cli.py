@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -438,6 +439,57 @@ def test_install_plugin_persists_deskpet_data_dir_in_sidecar_env(tmp_path: Path,
     assert "DESKPET_DATA_DIR" not in sidecar_without_env["env"]
 
 
+def test_render_hook_config_and_install_plugin_reject_deeply_nested_json(tmp_path: Path, capsys):
+    from deskpet.cli import _install_plugin, _render_hook_config
+
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    with pytest.raises(ValueError, match="Invalid hooks.json"):
+        _render_hook_config(nested, "python -S run_hook.py --port 47890")
+
+    # Nested hooks.json during plugin installation exits 1 with concise stderr.
+    bad_hooks_src = tmp_path / "plugin_bad_hooks"
+    (bad_hooks_src / "scripts").mkdir(parents=True)
+    (bad_hooks_src / "plugin.json").write_text('{"name": "deskpet"}', encoding="utf-8")
+    (bad_hooks_src / "scripts" / "run_hook.py").write_text("print('ok')\n", encoding="utf-8")
+    (bad_hooks_src / "hooks.json").write_text(nested, encoding="utf-8")
+
+    rc_hooks = _install_plugin(
+        tmp_path / "target_bad_hooks",
+        include_sidecar=False,
+        hook_port=47890,
+        plugin_src=bad_hooks_src,
+    )
+    err_hooks = capsys.readouterr().err
+    assert rc_hooks == 1
+    assert err_hooks.startswith("Error: ")
+    assert "Traceback" not in err_hooks
+
+    # Nested sidecar.json during plugin installation exits 1 with concise stderr.
+    bad_sidecar_src = tmp_path / "plugin_bad_sidecar"
+    (bad_sidecar_src / "scripts").mkdir(parents=True)
+    (bad_sidecar_src / "sidecars" / "deskpet").mkdir(parents=True)
+    (bad_sidecar_src / "plugin.json").write_text('{"name": "deskpet"}', encoding="utf-8")
+    (bad_sidecar_src / "scripts" / "run_hook.py").write_text("print('ok')\n", encoding="utf-8")
+    (bad_sidecar_src / "hooks.json").write_text(
+        json.dumps({"deskpet": {"Stop": [{"command": "placeholder"}]}}),
+        encoding="utf-8",
+    )
+    (bad_sidecar_src / "sidecars" / "deskpet" / "sidecar.json").write_text(nested, encoding="utf-8")
+
+    rc_sidecar = _install_plugin(
+        tmp_path / "target_bad_sidecar",
+        include_sidecar=True,
+        hook_port=47890,
+        plugin_src=bad_sidecar_src,
+    )
+    err_sidecar = capsys.readouterr().err
+    assert rc_sidecar == 1
+    assert err_sidecar.startswith("Error: ")
+    assert "Traceback" not in err_sidecar
+
+
 @pytest.mark.parametrize("with_pillow", [True, False])
 def test_cli_launch_rejects_non_webp_and_wrong_dimensions_with_and_without_pillow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, with_pillow: bool
@@ -476,3 +528,45 @@ def test_cli_launch_rejects_non_webp_and_wrong_dimensions_with_and_without_pillo
     assert not called
     assert "no valid pet packs" in err.lower()
     assert "skipping invalid pet pack" in err.lower()
+
+
+def test_cli_convert_rejects_symlinked_outputs_with_exit_1(tmp_path: Path, capsys):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_out"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code = main(["convert", str(src), "-o", str(sym_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert list(real_dir.iterdir()) == []
+
+    code = main(
+        ["convert", str(src), "-o", str(sym_dir / "nested"), "--bg", "white", "--no-upscale"]
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not (real_dir / "nested").exists()
+
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("keep-me", encoding="utf-8")
+    out_dir = tmp_path / "out_with_symlink_file"
+    out_dir.mkdir()
+    os.symlink(sentinel, out_dir / "spritesheet.webp")
+
+    code = main(["convert", str(src), "-o", str(out_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert sentinel.read_text(encoding="utf-8") == "keep-me"

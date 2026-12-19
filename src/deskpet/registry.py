@@ -24,6 +24,7 @@ from deskpet.models import (
     MAX_SPRITE_BYTES,
     ManifestError,
     PetPack,
+    has_control_chars,
     load_manifest,
 )
 
@@ -118,6 +119,12 @@ def _validate_asset_file(
     rel_path_str: str,
     label: str,
 ) -> tuple[bytes | None, str | None]:
+    if has_control_chars(rel_path_str):
+        return (
+            None,
+            f"{pet_id}: {label} path {rel_path_str!r} must not contain control characters",
+        )
+
     rel_path = Path(rel_path_str)
     if rel_path.is_absolute():
         return (
@@ -132,7 +139,11 @@ def _validate_asset_file(
         )
 
     candidate = root / rel_path
-    resolved = candidate.resolve()
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        return None, f"{pet_id}: invalid {label} path {rel_path_str!r} ({exc})"
+
     if not resolved.is_relative_to(root):
         return (
             None,
@@ -141,6 +152,8 @@ def _validate_asset_file(
 
     try:
         raw_bytes, _st = read_regular_file_bytes(candidate, max_bytes=MAX_SPRITE_BYTES)
+    except ValueError as exc:
+        return None, f"{pet_id}: invalid {label} path {rel_path_str!r} ({exc})"
     except OSError as exc:
         if exc.errno == errno.EFBIG:
             return (
@@ -214,7 +227,7 @@ def discover_pets_with_errors(pets_dir: Path) -> tuple[dict[str, PetPack], list[
             )
         except ManifestError as exc:
             errors.append(str(exc))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"{entry}: {exc}")
 
     return dict(sorted(discovered.items(), key=lambda item: item[0].lower())), errors
@@ -231,11 +244,30 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
     """Return human-readable validation errors for a pet pack, or [] when valid."""
     errors: list[str] = []
+    if has_control_chars(str(pack.root_dir)):
+        errors.append(
+            f"{pack.manifest.id}: invalid pack directory {str(pack.root_dir)!r} "
+            "(must not contain control characters)"
+        )
+        return errors
+
     if _is_symlink_or_junction(pack.root_dir):
         errors.append(f"{pack.manifest.id}: pack directory {pack.root_dir} must not be a symlink")
         return errors
 
-    root = pack.root_dir.resolve()
+    try:
+        root = pack.root_dir.resolve()
+    except (OSError, ValueError) as exc:
+        errors.append(f"{pack.manifest.id}: invalid pack directory {pack.root_dir} ({exc})")
+        return errors
+
+    if has_control_chars(str(pack.spritesheet_file)):
+        errors.append(
+            f"{pack.manifest.id}: invalid spritesheet file {str(pack.spritesheet_file)!r} "
+            "(must not contain control characters)"
+        )
+        return errors
+
     if _is_symlink_or_junction(pack.spritesheet_file):
         errors.append(
             f"{pack.manifest.id}: spritesheet file {pack.spritesheet_file} must not be a symlink"
@@ -252,7 +284,15 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         errors.append(sprite_err or f"{pack.manifest.id}: invalid spritesheet")
         return errors
 
-    if not pack.spritesheet_file.resolve().is_relative_to(root):
+    try:
+        resolved_sprite_file = pack.spritesheet_file.resolve()
+    except (OSError, ValueError) as exc:
+        errors.append(
+            f"{pack.manifest.id}: invalid spritesheet file {pack.spritesheet_file} ({exc})"
+        )
+        return errors
+
+    if not resolved_sprite_file.is_relative_to(root):
         errors.append(
             f"{pack.manifest.id}: spritesheetPath '{pack.manifest.spritesheet_path}' "
             f"escapes outside pet directory {root}"

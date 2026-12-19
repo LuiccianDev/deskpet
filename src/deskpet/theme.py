@@ -199,7 +199,7 @@ def load_ide_theme(storage_path: Path | None = None) -> IdeTheme:
     try:
         raw_text, fst = read_regular_file_text(path, max_bytes=MAX_THEME_FILE_BYTES)
         raw = json.loads(raw_text)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return DEFAULT_THEME
 
     if not isinstance(raw, dict):
