@@ -15,6 +15,7 @@ from deskpet.fs_safety import (
     atomic_write_bytes,
     atomic_write_text,
     ensure_private_dir,
+    ensure_safe_parent_dir,
     is_symlink_or_junction,
     read_regular_file_bytes,
     read_regular_file_text,
@@ -321,6 +322,8 @@ def _install_plugin(
         print(f"Error: Refusing to install into symlinked path: {exc}", file=sys.stderr)
         return 1
 
+    target_dir = Path(os.path.abspath(target_dir))
+
     try:
         target_exists = target_dir.exists()
     except OSError as exc:
@@ -441,7 +444,7 @@ def _install_plugin(
     try:
         import tempfile
 
-        ensure_private_dir(target_dir.parent, mode=DEFAULT_PRIVATE_DIR_MODE)
+        ensure_safe_parent_dir(target_dir.parent)
         stage_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=".deskpet-stage-"))
         if os.name == "posix":
             os.chmod(stage_dir, DEFAULT_PRIVATE_DIR_MODE)

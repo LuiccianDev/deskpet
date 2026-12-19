@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import shlex
+import stat
 import subprocess
 from pathlib import Path
 
@@ -571,3 +573,102 @@ def test_install_plugin_allows_idempotent_reinstall_and_mode_switch(tmp_path: Pa
     # Switch back to with-sidecar
     assert main(["install-plugin", "--target", str(target)]) == 0
     assert (target / "sidecars" / "deskpet" / "sidecar.json").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
+def test_install_plugin_preserves_parent_mode_and_hardens_target_on_posix(tmp_path: Path):
+    parent = tmp_path / "shared_parent"
+    parent.mkdir()
+    os.chmod(parent, 0o755)  # noqa: S103 - intentionally permissive parent directory
+    target = parent / "deskpet"
+
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert stat.S_IMODE((target / "scripts").stat().st_mode) == 0o700
+    assert stat.S_IMODE((target / "sidecars" / "deskpet").stat().st_mode) == 0o700
+
+    # Reinstalling into an existing permissive target still preserves parent and hardens target
+    os.chmod(target, 0o755)  # noqa: S103 - intentionally permissive before reinstall check
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
+def test_install_plugin_succeeds_when_parent_chmod_raises_eperm_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    parent = tmp_path / "shared_root_like_parent"
+    parent.mkdir()
+    os.chmod(parent, 0o755)  # noqa: S103 - intentionally permissive shared parent
+    parent_st = parent.stat()
+    parent_id = (parent_st.st_dev, parent_st.st_ino)
+
+    real_fchmod = os.fchmod
+    real_chmod = os.chmod
+
+    def guarded_fchmod(fd: int, mode: int) -> None:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == parent_id:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real_fchmod(fd, mode)
+
+    def guarded_chmod(path, mode: int, *args, **kwargs) -> None:
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) == parent_id:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(fs_safety.os, "fchmod", guarded_fchmod)
+    monkeypatch.setattr(fs_safety.os, "chmod", guarded_chmod)
+
+    target = parent / "deskpet"
+    assert main(["install-plugin", "--target", str(target)]) == 0
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+
+def test_install_plugin_relative_target_writes_absolute_paths_and_rejects_symlink_ancestors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    code = main(["install-plugin", "--target", "rel-plugin"])
+    assert code == 0
+
+    expected_target = Path(os.path.abspath(workdir / "rel-plugin"))
+    expected_hook_script = str(expected_target / "scripts" / "run_hook.py")
+    expected_server_script = str(expected_target / "sidecars" / "deskpet" / "server.py")
+    assert Path(expected_hook_script).is_absolute()
+    assert Path(expected_server_script).is_absolute()
+
+    hooks = json.loads((expected_target / "hooks.json").read_text(encoding="utf-8"))
+    commands = _all_hook_commands(hooks)
+    assert commands
+    for cmd in commands:
+        assert expected_hook_script in cmd
+        if os.name == "posix":
+            assert shlex.split(cmd)[2] == expected_hook_script
+
+    sidecar_cfg = json.loads(
+        (expected_target / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    assert sidecar_cfg["args"] == [expected_server_script]
+
+    # Relative targets under a symlinked ancestor must still be rejected
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    sym_rel = workdir / "sym_rel"
+    try:
+        os.symlink(outside, sym_rel, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    bad_code = main(["install-plugin", "--target", str(Path("sym_rel") / "rel-plugin")])
+    assert bad_code != 0
+    assert not (outside / "rel-plugin").exists()
