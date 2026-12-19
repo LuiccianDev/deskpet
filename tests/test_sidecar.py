@@ -2141,6 +2141,270 @@ def test_sidecar_sprite_and_variant_http_caching_and_revalidation(tmp_path: Path
         thread.join(timeout=2)
 
 
+def test_sidecar_304_revalidation_skips_file_reads_and_validate_pack(tmp_path: Path, monkeypatch):
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                            "triggers": ["PreToolUse:run_command"],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        etags: dict[str, str] = {}
+        bodies: dict[str, bytes] = {}
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+                etags[route] = resp.headers["ETag"]
+                bodies[route] = resp.read()
+
+        read_calls: list[Path] = []
+        validate_calls: list[object] = []
+        orig_read = mod.read_regular_file_bytes
+        orig_validate = mod.validate_pack
+
+        def tracking_read(path: Path, *, max_bytes: int):
+            read_calls.append(path)
+            return orig_read(path, max_bytes=max_bytes)
+
+        def tracking_validate(pack, **kwargs):
+            validate_calls.append(pack)
+            return orig_validate(pack, **kwargs)
+
+        monkeypatch.setattr(mod, "read_regular_file_bytes", tracking_read)
+        monkeypatch.setattr(mod, "validate_pack", tracking_validate)
+
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            url = f"http://127.0.0.1:{port}{route}"
+            for inm in (etags[route], "*"):
+                req = urllib.request.Request(url, headers={"If-None-Match": inm})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 304
+                assert exc_info.value.headers["Cache-Control"] == "private, max-age=300"
+                assert exc_info.value.headers["ETag"] == etags[route]
+                assert exc_info.value.read() == b""
+
+        assert read_calls == []
+        assert validate_calls == []
+
+        # Cache miss with stale ETag reads bytes once per route without re-running validate_pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}",
+                headers={"If-None-Match": 'W/"stale-etag"'},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["ETag"] == etags[route]
+                assert resp.read() == bodies[route]
+
+        assert len(read_calls) == 2
+        assert validate_calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_stat_bounded_regular_file_and_conditional_safety(tmp_path: Path, monkeypatch):
+    import errno
+    import os
+    import time
+
+    import pytest
+
+    mod = _load_sidecar_module()
+
+    # Direct unit checks on _stat_bounded_regular_file
+    real = tmp_path / "real.webp"
+    real.write_bytes(b"abcd")
+    st = mod._stat_bounded_regular_file(real, max_bytes=4)
+    assert st.st_size == 4
+
+    with pytest.raises(ValueError, match="non-negative"):
+        mod._stat_bounded_regular_file(real, max_bytes=-1)
+
+    with pytest.raises(mod._AssetTooLargeError, match="3 byte limit"):
+        mod._stat_bounded_regular_file(real, max_bytes=3)
+
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(dir_path, max_bytes=16)
+
+    sym = tmp_path / "link.webp"
+    try:
+        os.symlink(real, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(sym, max_bytes=16)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "asset.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(fifo, max_bytes=16)
+        assert time.monotonic() - start < 1.0
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.ELOOP, "symlink loop")),
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.EIO, "io failure")),
+    )
+    with pytest.raises(OSError) as io_exc:
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    assert io_exc.value.errno == errno.EIO
+    monkeypatch.undo()
+
+    # HTTP-level checks with If-None-Match: * must return 413/404, never 304.
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (1, 2, 3, 255)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (4, 5, 6, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # Warm the pack cache first so subsequent requests hit the cached pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+
+        # Oversized asset with If-None-Match: * must return 413, never 304.
+        monkeypatch.setattr(mod, "MAX_SPRITE_BYTES", 16)
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}", headers={"If-None-Match": "*"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 413
+        monkeypatch.undo()
+
+        # Symlink, directory, FIFO, and missing files with If-None-Match: * must return 404.
+        outside = tmp_path / "outside.webp"
+        outside.write_bytes(sprite_path.read_bytes())
+        for route, target_path in (
+            ("/api/sprite/amber", sprite_path),
+            ("/api/variant/amber/coding/v2", variant_path),
+        ):
+            url = f"http://127.0.0.1:{port}{route}"
+            # Missing file
+            target_path.unlink()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+
+            # Directory
+            target_path.mkdir()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+            target_path.rmdir()
+
+            # Symlink
+            try:
+                os.symlink(outside, target_path)
+            except OSError:
+                pass
+            else:
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                target_path.unlink()
+
+            # FIFO without blocking
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(target_path)
+                start = time.monotonic()
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                assert time.monotonic() - start < 1.0
+                target_path.unlink()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
 def test_sidecar_variant_cache_lru_and_companion_switch(tmp_path: Path):
     import re
     import shutil
@@ -2429,6 +2693,428 @@ def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_index_recovers_config_and_cancels_idle_timer_on_launch(tmp_path: Path):
+    import re
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for headless sidecar script regression tests")
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+    script_match = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+    assert script_match is not None
+    script_path = tmp_path / "sidecar_script.js"
+    script_path.write_text(script_match.group(1), encoding="utf-8")
+
+    harness_path = tmp_path / "run_regression.js"
+    harness_path.write_text(
+        """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const scriptSrc = fs.readFileSync(process.argv[2], 'utf8');
+const unhandled = [];
+process.on('unhandledRejection', (err) => unhandled.push(err));
+
+const VALID_CONFIG = {
+  cellWidth: 192,
+  cellHeight: 208,
+  gridCols: 8,
+  states: {
+    idle: {label: 'Idle', row: 0, times: [400, 400]},
+    coding: {label: 'Coding', row: 1, times: [200, 200]},
+    review: {label: 'Review', row: 2, times: [250, 250]},
+  },
+};
+
+function makeClassList() {
+  const classes = new Set();
+  return {
+    add: (...c) => c.forEach((x) => classes.add(x)),
+    remove: (...c) => c.forEach((x) => classes.delete(x)),
+    contains: (c) => classes.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (classes.has(c)) {
+          classes.delete(c);
+          return false;
+        }
+        classes.add(c);
+        return true;
+      }
+      if (force) classes.add(c);
+      else classes.delete(c);
+      return Boolean(force);
+    },
+  };
+}
+
+function makeElement(tag, id = '') {
+  const drawCalls = [];
+  const children = [];
+  const listeners = {};
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    type: '',
+    value: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    width: 0,
+    height: 0,
+    dataset: {},
+    children,
+    classList: makeClassList(),
+    style: {setProperty() {}, removeProperty() {}},
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    append(...nodes) {
+      children.push(...nodes);
+    },
+    addEventListener(evt, fn) {
+      (listeners[evt] ||= []).push(fn);
+    },
+    setAttribute() {},
+    getBoundingClientRect() {
+      return {width: 300, height: 200};
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getContext(kind) {
+      if (kind === '2d') {
+        return {
+          clearRect() {},
+          drawImage(...args) {
+            drawCalls.push(args);
+          },
+          getImageData() {
+            return {data: new Uint8ClampedArray(16)};
+          },
+        };
+      }
+      return null;
+    },
+    _drawCalls: drawCalls,
+    _listeners: listeners,
+  };
+  Object.defineProperty(el, 'innerHTML', {
+    get() {
+      return '';
+    },
+    set(v) {
+      if (v === '') children.length = 0;
+    },
+  });
+  return el;
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function createHarness(fetchImpl) {
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      byId.set(id, makeElement(id === 'pet' || id === 'bg-canvas' ? 'canvas' : 'div', id));
+    }
+    return byId.get(id);
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const clearedTimers = [];
+  let rafCallback = null;
+
+  class FakeImage {
+    constructor() {
+      this._src = '';
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.onload = null;
+      this.onerror = null;
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      this._src = val;
+      if (val) {
+        this.complete = true;
+        this.naturalWidth = 192;
+        this.naturalHeight = 208;
+        if (typeof this.onload === 'function') this.onload();
+      }
+    }
+  }
+
+  const storage = new Map();
+  const doc = {
+    hidden: false,
+    documentElement: makeElement('html'),
+    getElementById: getEl,
+    createElement: (tag) => makeElement(tag),
+    querySelectorAll(sel) {
+      if (sel === '[data-state]') {
+        return [
+          ...getEl('state-buttons').children,
+          ...getEl('action-buttons').children,
+        ].filter((el) => el.dataset && el.dataset.state);
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    Error,
+    TypeError,
+    Float32Array,
+    encodeURIComponent,
+    document: doc,
+    window: {devicePixelRatio: 1},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    Image: FakeImage,
+    ResizeObserver: class {
+      observe() {}
+    },
+    requestAnimationFrame(fn) {
+      rafCallback = fn;
+      return 1;
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, {id, fn, delay});
+      return id;
+    },
+    clearTimeout(id) {
+      clearedTimers.push(id);
+      timers.delete(id);
+    },
+    setInterval() {
+      return 999999;
+    },
+    clearInterval() {},
+    fetch: fetchImpl,
+  };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(scriptSrc, ctx, {filename: 'index.html'});
+
+  return {
+    ctx,
+    getEl,
+    timers,
+    clearedTimers,
+    runRaf(ts) {
+      if (rafCallback) {
+        const cb = rafCallback;
+        rafCallback = null;
+        cb(ts);
+      }
+    },
+    getActivePollTimer() {
+      const active = Array.from(timers.values());
+      return active.length ? active[active.length - 1] : null;
+    },
+    async fireActivePollTimer() {
+      const t = this.getActivePollTimer();
+      assert.ok(t, 'Expected an active poll timer');
+      timers.delete(t.id);
+      t.fn();
+      await flushMicrotasks();
+    },
+  };
+}
+
+(async () => {
+  const statusRes = (state, message, updatedAt) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        desktopRunning: false,
+        desktopLaunching: false,
+        pets: [{id: 'amber', displayName: 'Amber'}],
+        snapshot: {petId: 'amber', state, message, agentBusy: false, updatedAt},
+      };
+    },
+  });
+
+  // 1. Network rejection recovery for /api/config
+  {
+    let configCalls = 0;
+    let statusCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls <= 2) {
+          throw new TypeError('fetch failed');
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        statusCalls += 1;
+        return statusRes('coding', 'Hi', 't1');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(unhandled.length, 0, 'No unhandled rejection on /api/config failure');
+    assert.equal(statusCalls, 1, 'pollStatus(true) runs after loadConfig() rejection');
+    assert.equal(configCalls, 2, 'pollStatus(true) retries loadConfig()');
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'idle');
+    assert.equal(h.getActivePollTimer().delay, 3000, 'Retries stay on POLL_ERROR_MS');
+
+    h.runRaf(16);
+    h.runRaf(32);
+    assert.equal(h.getEl('pet')._drawCalls.length, 0, 'Skips draw while states empty');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'coding');
+    assert.equal(h.getEl('state-buttons').children.length, 3);
+    assert.equal(h.getActivePollTimer().delay, 800, 'Returns to POLL_ACTIVE_MS');
+
+    h.runRaf(48);
+    assert.ok(h.getEl('pet')._drawCalls.length > 0, 'Draws immediately after recovery');
+  }
+
+  // 2. HTTP 503 and empty-states recovery for /api/config
+  {
+    let configCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls === 1) {
+          return {ok: false, status: 503, async json() { return {error: 'unavailable'}; }};
+        }
+        if (configCalls === 2) {
+          const emptyCfg = {cellWidth: 192, cellHeight: 208, gridCols: 8, states: {}};
+          return {ok: true, status: 200, async json() { return emptyCfg; }};
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('review', '', 't2');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(h.getActivePollTimer().delay, 3000, '503/empty stays on POLL_ERROR_MS');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'review');
+    assert.equal(h.getActivePollTimer().delay, 800);
+  }
+
+  // 3. POST /api/launch cancels pending POLL_UNCHANGED_MS (2000ms) idle timer
+  {
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('idle', '', 't3');
+      }
+      if (url === '/api/launch') {
+        return {ok: true, status: 200, async json() { return {ok: true, launched: true}; }};
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    for (let i = 0; i < 3; i++) {
+      await h.fireActivePollTimer();
+    }
+    const idleTimer = h.getActivePollTimer();
+    assert.equal(idleTimer.delay, 2000, 'Expected POLL_UNCHANGED_MS (2000ms) idle timer');
+
+    await vm.runInContext("postMutation('/api/launch', {})", h.ctx);
+    await flushMicrotasks();
+
+    assert.ok(
+      h.clearedTimers.includes(idleTimer.id),
+      'POST /api/launch must cancel pending 2000ms idle poll timer'
+    );
+    const launchTimer = h.getActivePollTimer();
+    assert.ok(launchTimer, 'Expected launch poll timer to be scheduled');
+    assert.equal(launchTimer.delay, 180, 'Expected immediate POLL_LAUNCH_MS (180ms) poll timer');
+    assert.equal(vm.runInContext('desktopLaunching', h.ctx), true);
+  }
+
+  assert.equal(unhandled.length, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed node regression harness on temp files
+        [node, str(harness_path), str(script_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, (
+        f"Sidecar headless JS regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 def test_sidecar_status_merges_live_bridge_health_and_default_snapshot(tmp_path: Path, monkeypatch):
@@ -2797,6 +3483,457 @@ def test_sidecar_launch_probes_bridge_once_per_launch(tmp_path: Path, monkeypatc
 
         assert len(probe_calls) == 1
         assert len(popen_calls) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
+    import io
+    import socket
+    import time
+
+    def _parse_response(response: bytes) -> tuple[int, dict[str, str], bytes]:
+        header_blob, _, body = response.partition(b"\r\n\r\n")
+        lines = header_blob.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return status, headers, body
+
+    def _in_memory_request(http_server, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        class _MemorySocket:
+            def __init__(self, data: bytes) -> None:
+                self._rb = io.BytesIO(data)
+                self._wb = io.BytesIO()
+
+            def makefile(self, mode: str, _buffering: int = -1):
+                return self._rb if "r" in mode else self._wb
+
+            def setsockopt(self, *args, **kwargs) -> None:
+                return None
+
+            def settimeout(self, _timeout: float | None) -> None:
+                return None
+
+            def sendall(self, data: bytes) -> None:
+                self._wb.write(data)
+
+        sock = _MemorySocket(raw)
+        http_server.RequestHandlerClass(sock, ("127.0.0.1", 0), http_server)
+        return _parse_response(sock._wb.getvalue())
+
+    def _raw_request(port: int, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(raw)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return _parse_response(b"".join(chunks))
+
+    mod = _load_sidecar_module()
+    state_file = tmp_path / "state.json"
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    token = _sidecar_token(srv)
+    proxy_port = port + 1 if port < 65535 else port - 1
+    thread = mod.start_in_thread(srv)
+    try:
+        host = f"127.0.0.1:{proxy_port}"
+        body = b'{"state":"coding","message":"hi"}'
+
+        def _dispatch(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+            if raw.count(b"\r\nHost:") > 1:
+                return _in_memory_request(srv, raw)
+            return _raw_request(port, raw)
+
+        # 1) Duplicate Host/Origin/Sec-Fetch-Site/Authorization/Content-Type -> 400 + close
+        duplicate_cases = [
+            f"Host: {host}\r\nHost: 127.0.0.1:{port}\r\n",
+            f"Host: {host}\r\nOrigin: http://{host}\r\nOrigin: https://evil.example\r\n",
+            f"Host: {host}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n",
+            f"Host: {host}\r\nAuthorization: Bearer {token}\r\nAuthorization: Bearer bad\r\n",
+            f"Host: {host}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n",
+        ]
+        for extra in duplicate_cases:
+            for target in ("/", "/api/status"):
+                status, headers, resp_body = _dispatch(
+                    f"GET {target} HTTP/1.1\r\n{extra}Connection: keep-alive\r\n\r\n".encode(
+                        "ascii"
+                    ),
+                )
+                assert status == 400
+                assert headers.get("connection") == "close"
+                assert "error" in json.loads(resp_body.decode("utf-8"))
+
+            status, headers, resp_body = _dispatch(
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"{extra}"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 2) Duplicate, comma-separated, and non-RFC Content-Length -> 400 + close immediately
+        for bad_cl in (
+            f"Content-Length: {len(body)}\r\nContent-Length: 999\r\n",
+            f"Content-Length: {len(body)}\r\nContent-Length: {len(body)}\r\n",
+            f"Content-Length: {len(body)}, 999\r\n",
+            "Content-Length: +33\r\n",
+            "Content-Length: -1\r\n",
+            "Content-Length: 3_3\r\n",
+        ):
+            t0 = time.monotonic()
+            status, headers, resp_body = _raw_request(
+                port,
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Origin: http://{host}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"{bad_cl}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert time.monotonic() - t0 < 1.5
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 3) Truncated POST /api/state body -> 400 + close, no state update
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Origin: http://{host}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 100\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                    f'{{"state":"coding"}}'
+                ).encode("ascii")
+            )
+            sock.shutdown(socket.SHUT_WR)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        header_blob, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
+        lines = header_blob.decode("iso-8859-1").split("\r\n")
+        assert int(lines[0].split(" ", 2)[1]) == 400
+        resp_headers = {
+            k.strip().lower(): v.strip()
+            for line in lines[1:]
+            if ":" in line
+            for k, v in [line.split(":", 1)]
+        }
+        assert resp_headers.get("connection") == "close"
+        assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 4) Keep-alive GET with Content-Length > 0 or Transfer-Encoding + smuggled POST -> blocked
+        smuggled_post = (
+            f"POST /api/state HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: http://{host}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+
+        for target in ("/", "/api/status"):
+            status, headers, _ = _raw_request(
+                port,
+                (
+                    f"GET {target} HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Content-Length: {len(smuggled_post)}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + smuggled_post,
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+
+        status, headers, _ = _raw_request(
+            port,
+            (
+                f"GET /api/status HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+                f"0\r\n\r\n"
+            ).encode("ascii")
+            + smuggled_post,
+        )
+        assert status == 501
+        assert headers.get("connection") == "close"
+
+        assert not state_file.exists()
+
+        # 5) Proxied GET with single Content-Length: 0 keeps keep-alive and relaxed port mode
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            req1 = (
+                f"GET /api/status HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: http://{host}\r\n"
+                f"Content-Length: 0\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            req2 = (
+                f"GET /api/config HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: http://{host}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req1 + req2)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        combined = b"".join(chunks)
+        assert combined.count(b"HTTP/1.1 200 OK") == 2
+        assert b"Connection: keep-alive\r\n" in combined
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_recall_invalidates_bridge_cache_after_wait(tmp_path: Path, monkeypatch):
+    import threading
+
+    mod = _load_sidecar_module()
+    bridge_alive = True
+    in_wait = threading.Event()
+    status_done = threading.Event()
+
+    def fake_probe(_port: int) -> dict | None:
+        if bridge_alive:
+            return {"petId": "amber", "state": "idle", "agentBusy": False}
+        return None
+
+    def fake_wait_for_stop(_port: int) -> bool:
+        nonlocal bridge_alive
+        in_wait.set()
+        assert status_done.wait(timeout=2.0)
+        bridge_alive = False
+        return True
+
+    monkeypatch.setattr(mod, "probe_bridge", fake_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda _port, _path, _payload, **_kw: True)
+    monkeypatch.setattr(mod, "_wait_for_bridge_stop", fake_wait_for_stop)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47892,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    recall_result: dict = {}
+
+    def do_recall() -> None:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            recall_result["status"] = resp.status
+            recall_result["body"] = json.loads(resp.read().decode("utf-8"))
+
+    try:
+        recall_thread = threading.Thread(target=do_recall)
+        recall_thread.start()
+        assert in_wait.wait(timeout=2.0)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            during_status = json.loads(resp.read().decode("utf-8"))
+        assert during_status["desktopRunning"] is True
+
+        status_done.set()
+        recall_thread.join(timeout=2.0)
+        assert not recall_thread.is_alive()
+        assert recall_result["status"] == 200
+        assert recall_result["body"] == {"ok": True, "recalled": True, "stopped": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            after_status = json.loads(resp.read().decode("utf-8"))
+        assert after_status["desktopRunning"] is False
+    finally:
+        status_done.set()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_nonzero_exit_clears_launching_and_allows_retry(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class FakeProc:
+        def __init__(self, code: int | None):
+            self.code = code
+
+        def poll(self) -> int | None:
+            return self.code
+
+    procs = [FakeProc(1), FakeProc(None), FakeProc(None)]
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        idx = len(spawned)
+        spawned.append(cmd)
+        return procs[idx]
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47893,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        def post_launch() -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/launch",
+                data=b"{}",
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 1
+
+        # First process exited with code 1; status immediately reports desktopLaunching=False.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_after_crash = json.loads(resp.read().decode("utf-8"))
+        assert status_after_crash["desktopRunning"] is False
+        assert status_after_crash["desktopLaunching"] is False
+
+        # Retry succeeds immediately and second process stays in launching state while running.
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 2
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_running = json.loads(resp.read().decode("utf-8"))
+        assert status_running["desktopLaunching"] is True
+
+        # Non-zero exit allows /api/launch to retry directly without /api/status.
+        procs[1].code = 2
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_zero_exit_shim_preserves_debounce_and_status(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class ShimProc:
+        def __init__(self):
+            self.poll_calls = 0
+
+        def poll(self) -> int:
+            self.poll_calls += 1
+            return 0
+
+    shim = ShimProc()
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        spawned.append(cmd)
+        return shim
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47894,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp1:
+            assert json.loads(resp1.read().decode("utf-8")) == {"ok": True, "launched": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        assert status["desktopRunning"] is False
+        assert status["desktopLaunching"] is True
+
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp2:
+            assert json.loads(resp2.read().decode("utf-8")) == {"ok": True, "launching": True}
+
+        assert len(spawned) == 1
+        assert shim.poll_calls == 1
     finally:
         srv.shutdown()
         srv.server_close()

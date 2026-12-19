@@ -294,6 +294,24 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+def _stat_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> os.stat_result:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    if is_symlink_or_junction(path):
+        raise ValueError("Asset must be a regular file")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+            raise ValueError("Asset must be a regular file") from exc
+        raise
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Asset must be a regular file")
+    if st.st_size > max_bytes:
+        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
+    return st
+
+
 def _read_bounded_regular_file_with_stat(
     path: Path, max_bytes: int = MAX_SPRITE_BYTES
 ) -> tuple[bytes, os.stat_result]:
@@ -354,6 +372,7 @@ class _SidecarContext:
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
     launch_deadline_mono: float | None = None
+    launch_proc: subprocess.Popen | None = None
     bridge_probe_ttl_s: float = DEFAULT_BRIDGE_PROBE_TTL_S
     _pack_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     _pack_cache: _PackCacheEntry | None = None
@@ -379,19 +398,34 @@ class _SidecarContext:
             while len(self._thumb_cache) > self.max_thumb_cache_entries:
                 self._thumb_cache.popitem(last=False)
 
+    def _is_launching_locked(self, now: float) -> bool:
+        if self.launch_deadline_mono is None:
+            self.launch_proc = None
+            return False
+        if now >= self.launch_deadline_mono:
+            self.launch_deadline_mono = None
+            self.launch_proc = None
+            return False
+        proc = self.launch_proc
+        poll = getattr(proc, "poll", None)
+        if callable(poll):
+            exit_code = poll()
+            if exit_code is not None:
+                self.launch_proc = None
+                if exit_code != 0:
+                    self.launch_deadline_mono = None
+                    return False
+        return True
+
     def is_launching(self, now: float | None = None) -> bool:
         current = time.monotonic() if now is None else now
         with self.launch_lock:
-            if self.launch_deadline_mono is None:
-                return False
-            if current < self.launch_deadline_mono:
-                return True
-            self.launch_deadline_mono = None
-            return False
+            return self._is_launching_locked(current)
 
     def clear_launching(self) -> None:
         with self.launch_lock:
             self.launch_deadline_mono = None
+            self.launch_proc = None
 
     def _get_pack_cache(self) -> _PackCacheEntry:
         fingerprint = _pets_dir_fingerprint(self.pets_dir)
@@ -514,6 +548,8 @@ class SidecarHandler(JsonHTTPHandler):
         )
 
     def do_GET(self) -> None:
+        if self._validate_framing(allow_body=False) is None:
+            return
         path = urlsplit(self.path).path
         if not self._verify_loopback_request(allow_cross_site=(path == "/")):
             return
@@ -575,11 +611,33 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet sprite"})
                 return
-            raw_sprite = pack.root_dir.resolve() / pack.manifest.spritesheet_path
+            root = pack.root_dir.resolve()
+            raw_sprite = root / pack.manifest.spritesheet_path
+            sprite_file = raw_sprite.resolve()
+            if (
+                is_symlink_or_junction(raw_sprite)
+                or not sprite_file.is_relative_to(root)
+                or not sprite_file.is_file()
+            ):
+                self._send_json(404, {"error": "Sprite file not found"})
+                return
+            if_none_match = self.headers.get("If-None-Match")
             try:
+                if if_none_match:
+                    st = _stat_bounded_regular_file(raw_sprite, MAX_SPRITE_BYTES)
+                    etag = _weak_etag(st)
+                    if _etag_matches(if_none_match, etag):
+                        self._send_bytes(
+                            304,
+                            "image/webp",
+                            b"",
+                            cache_control=_SPRITE_CACHE_CONTROL,
+                            etag=etag,
+                        )
+                        return
                 sprite_bytes, st = _read_bounded_regular_file_with_stat(
                     raw_sprite, MAX_SPRITE_BYTES
                 )
@@ -597,15 +655,6 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": "Failed to read sprite"})
                 return
             etag = _weak_etag(st)
-            if _etag_matches(self.headers.get("If-None-Match"), etag):
-                self._send_bytes(
-                    304,
-                    "image/webp",
-                    b"",
-                    cache_control=_SPRITE_CACHE_CONTROL,
-                    etag=etag,
-                )
-                return
             self._send_bytes(
                 200,
                 "image/webp",
@@ -630,7 +679,7 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet pack"})
                 return
             var = next(
@@ -650,7 +699,20 @@ class SidecarHandler(JsonHTTPHandler):
             ):
                 self._send_json(404, {"error": "Variant file not found"})
                 return
+            if_none_match = self.headers.get("If-None-Match")
             try:
+                if if_none_match:
+                    st = _stat_bounded_regular_file(raw_vfile, MAX_SPRITE_BYTES)
+                    etag = _weak_etag(st)
+                    if _etag_matches(if_none_match, etag):
+                        self._send_bytes(
+                            304,
+                            "image/webp",
+                            b"",
+                            cache_control=_SPRITE_CACHE_CONTROL,
+                            etag=etag,
+                        )
+                        return
                 variant_bytes, st = _read_bounded_regular_file_with_stat(
                     raw_vfile, MAX_SPRITE_BYTES
                 )
@@ -669,15 +731,6 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": "Failed to read variant"})
                 return
             etag = _weak_etag(st)
-            if _etag_matches(self.headers.get("If-None-Match"), etag):
-                self._send_bytes(
-                    304,
-                    "image/webp",
-                    b"",
-                    cache_control=_SPRITE_CACHE_CONTROL,
-                    etag=etag,
-                )
-                return
             self._send_bytes(
                 200,
                 "image/webp",
@@ -956,9 +1009,12 @@ class SidecarHandler(JsonHTTPHandler):
                 )
                 return
             stopped = _wait_for_bridge_stop(self.ctx.bridge_port) if recalled else True
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "recalled": recalled, "stopped": stopped})
             return
 
+        if self._validate_framing(allow_body=True) is None:
+            return
         if not self._verify_loopback_request():
             return
         self._reject_json(404, {"error": "Not found"})
@@ -972,13 +1028,13 @@ class SidecarHandler(JsonHTTPHandler):
         with self.ctx.launch_lock:
             if probe_bridge(self.ctx.bridge_port) is not None:
                 self.ctx.launch_deadline_mono = None
+                self.ctx.launch_proc = None
                 self._send_json(200, {"ok": True, "alreadyRunning": True})
                 return
             now = time.monotonic()
-            if self.ctx.launch_deadline_mono is not None and now < self.ctx.launch_deadline_mono:
+            if self.ctx._is_launching_locked(now):
                 self._send_json(200, {"ok": True, "launching": True})
                 return
-            self.ctx.launch_deadline_mono = None
 
             packs, error = self.ctx.safe_discover_pets()
             if error or not packs:
@@ -1015,7 +1071,7 @@ class SidecarHandler(JsonHTTPHandler):
                 popen_kwargs["start_new_session"] = True
             try:
                 # cmd uses resolved Python executable and validated --pet=/--pets-dir= args
-                subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+                self.ctx.launch_proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
                 self.ctx.launch_deadline_mono = time.monotonic() + LAUNCH_WINDOW_S
             except OSError as exc:
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)
