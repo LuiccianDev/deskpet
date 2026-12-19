@@ -216,6 +216,7 @@ class _SidecarContext:
     session_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     launch_lock: threading.Lock = field(default_factory=threading.Lock)
     launch_deadline_mono: float | None = None
+    launch_proc: subprocess.Popen | None = None
     bridge_probe_ttl_s: float = DEFAULT_BRIDGE_PROBE_TTL_S
     _pack_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     _pack_cache: _PackCacheEntry | None = None
@@ -224,19 +225,34 @@ class _SidecarContext:
     _bridge_cache_value: dict | None = None
     _bridge_cache_gen: int = 0
 
+    def _is_launching_locked(self, now: float) -> bool:
+        if self.launch_deadline_mono is None:
+            self.launch_proc = None
+            return False
+        if now >= self.launch_deadline_mono:
+            self.launch_deadline_mono = None
+            self.launch_proc = None
+            return False
+        proc = self.launch_proc
+        poll = getattr(proc, "poll", None)
+        if callable(poll):
+            exit_code = poll()
+            if exit_code is not None:
+                self.launch_proc = None
+                if exit_code != 0:
+                    self.launch_deadline_mono = None
+                    return False
+        return True
+
     def is_launching(self, now: float | None = None) -> bool:
         current = time.monotonic() if now is None else now
         with self.launch_lock:
-            if self.launch_deadline_mono is None:
-                return False
-            if current < self.launch_deadline_mono:
-                return True
-            self.launch_deadline_mono = None
-            return False
+            return self._is_launching_locked(current)
 
     def clear_launching(self) -> None:
         with self.launch_lock:
             self.launch_deadline_mono = None
+            self.launch_proc = None
 
     def _get_pack_cache(self) -> _PackCacheEntry:
         fingerprint = _pets_dir_fingerprint(self.pets_dir)
@@ -639,6 +655,7 @@ class SidecarHandler(JsonHTTPHandler):
                 )
                 return
             stopped = _wait_for_bridge_stop(self.ctx.bridge_port) if recalled else True
+            self.ctx.invalidate_bridge_probe()
             self._send_json(200, {"ok": True, "recalled": recalled, "stopped": stopped})
             return
 
@@ -655,13 +672,13 @@ class SidecarHandler(JsonHTTPHandler):
         with self.ctx.launch_lock:
             if probe_bridge(self.ctx.bridge_port) is not None:
                 self.ctx.launch_deadline_mono = None
+                self.ctx.launch_proc = None
                 self._send_json(200, {"ok": True, "alreadyRunning": True})
                 return
             now = time.monotonic()
-            if self.ctx.launch_deadline_mono is not None and now < self.ctx.launch_deadline_mono:
+            if self.ctx._is_launching_locked(now):
                 self._send_json(200, {"ok": True, "launching": True})
                 return
-            self.ctx.launch_deadline_mono = None
 
             packs, error = self.ctx.safe_discover_pets()
             if error or not packs:
@@ -698,7 +715,7 @@ class SidecarHandler(JsonHTTPHandler):
                 popen_kwargs["start_new_session"] = True
             try:
                 # cmd uses resolved Python executable and validated --pet=/--pets-dir= args
-                subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+                self.ctx.launch_proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
                 self.ctx.launch_deadline_mono = time.monotonic() + LAUNCH_WINDOW_S
             except OSError as exc:
                 print(f"deskpet sidecar: failed to launch deskpet: {exc}", file=sys.stderr)

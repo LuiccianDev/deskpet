@@ -2801,3 +2801,215 @@ def test_sidecar_launch_probes_bridge_once_per_launch(tmp_path: Path, monkeypatc
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_recall_invalidates_bridge_cache_after_wait(tmp_path: Path, monkeypatch):
+    import threading
+
+    mod = _load_sidecar_module()
+    bridge_alive = True
+    in_wait = threading.Event()
+    status_done = threading.Event()
+
+    def fake_probe(_port: int) -> dict | None:
+        if bridge_alive:
+            return {"petId": "amber", "state": "idle", "agentBusy": False}
+        return None
+
+    def fake_wait_for_stop(_port: int) -> bool:
+        nonlocal bridge_alive
+        in_wait.set()
+        assert status_done.wait(timeout=2.0)
+        bridge_alive = False
+        return True
+
+    monkeypatch.setattr(mod, "probe_bridge", fake_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda _port, _path, _payload, **_kw: True)
+    monkeypatch.setattr(mod, "_wait_for_bridge_stop", fake_wait_for_stop)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47892,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    recall_result: dict = {}
+
+    def do_recall() -> None:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            recall_result["status"] = resp.status
+            recall_result["body"] = json.loads(resp.read().decode("utf-8"))
+
+    try:
+        recall_thread = threading.Thread(target=do_recall)
+        recall_thread.start()
+        assert in_wait.wait(timeout=2.0)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            during_status = json.loads(resp.read().decode("utf-8"))
+        assert during_status["desktopRunning"] is True
+
+        status_done.set()
+        recall_thread.join(timeout=2.0)
+        assert not recall_thread.is_alive()
+        assert recall_result["status"] == 200
+        assert recall_result["body"] == {"ok": True, "recalled": True, "stopped": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            after_status = json.loads(resp.read().decode("utf-8"))
+        assert after_status["desktopRunning"] is False
+    finally:
+        status_done.set()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_nonzero_exit_clears_launching_and_allows_retry(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class FakeProc:
+        def __init__(self, code: int | None):
+            self.code = code
+
+        def poll(self) -> int | None:
+            return self.code
+
+    procs = [FakeProc(1), FakeProc(None), FakeProc(None)]
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        idx = len(spawned)
+        spawned.append(cmd)
+        return procs[idx]
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47893,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        def post_launch() -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/launch",
+                data=b"{}",
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 1
+
+        # First process exited with code 1; status immediately reports desktopLaunching=False.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_after_crash = json.loads(resp.read().decode("utf-8"))
+        assert status_after_crash["desktopRunning"] is False
+        assert status_after_crash["desktopLaunching"] is False
+
+        # Retry succeeds immediately and second process stays in launching state while running.
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 2
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_running = json.loads(resp.read().decode("utf-8"))
+        assert status_running["desktopLaunching"] is True
+
+        # Non-zero exit allows /api/launch to retry directly without /api/status.
+        procs[1].code = 2
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_zero_exit_shim_preserves_debounce_and_status(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class ShimProc:
+        def __init__(self):
+            self.poll_calls = 0
+
+        def poll(self) -> int:
+            self.poll_calls += 1
+            return 0
+
+    shim = ShimProc()
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        spawned.append(cmd)
+        return shim
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47894,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp1:
+            assert json.loads(resp1.read().decode("utf-8")) == {"ok": True, "launched": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        assert status["desktopRunning"] is False
+        assert status["desktopLaunching"] is True
+
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp2:
+            assert json.loads(resp2.read().decode("utf-8")) == {"ok": True, "launching": True}
+
+        assert len(spawned) == 1
+        assert shim.poll_calls == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
