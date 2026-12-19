@@ -2141,6 +2141,270 @@ def test_sidecar_sprite_and_variant_http_caching_and_revalidation(tmp_path: Path
         thread.join(timeout=2)
 
 
+def test_sidecar_304_revalidation_skips_file_reads_and_validate_pack(tmp_path: Path, monkeypatch):
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                            "triggers": ["PreToolUse:run_command"],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        etags: dict[str, str] = {}
+        bodies: dict[str, bytes] = {}
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+                etags[route] = resp.headers["ETag"]
+                bodies[route] = resp.read()
+
+        read_calls: list[Path] = []
+        validate_calls: list[object] = []
+        orig_read = mod.read_regular_file_bytes
+        orig_validate = mod.validate_pack
+
+        def tracking_read(path: Path, *, max_bytes: int):
+            read_calls.append(path)
+            return orig_read(path, max_bytes=max_bytes)
+
+        def tracking_validate(pack, **kwargs):
+            validate_calls.append(pack)
+            return orig_validate(pack, **kwargs)
+
+        monkeypatch.setattr(mod, "read_regular_file_bytes", tracking_read)
+        monkeypatch.setattr(mod, "validate_pack", tracking_validate)
+
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            url = f"http://127.0.0.1:{port}{route}"
+            for inm in (etags[route], "*"):
+                req = urllib.request.Request(url, headers={"If-None-Match": inm})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 304
+                assert exc_info.value.headers["Cache-Control"] == "private, max-age=300"
+                assert exc_info.value.headers["ETag"] == etags[route]
+                assert exc_info.value.read() == b""
+
+        assert read_calls == []
+        assert validate_calls == []
+
+        # Cache miss with stale ETag reads bytes once per route without re-running validate_pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}",
+                headers={"If-None-Match": 'W/"stale-etag"'},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["ETag"] == etags[route]
+                assert resp.read() == bodies[route]
+
+        assert len(read_calls) == 2
+        assert validate_calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_stat_bounded_regular_file_and_conditional_safety(tmp_path: Path, monkeypatch):
+    import errno
+    import os
+    import time
+
+    import pytest
+
+    mod = _load_sidecar_module()
+
+    # Direct unit checks on _stat_bounded_regular_file
+    real = tmp_path / "real.webp"
+    real.write_bytes(b"abcd")
+    st = mod._stat_bounded_regular_file(real, max_bytes=4)
+    assert st.st_size == 4
+
+    with pytest.raises(ValueError, match="non-negative"):
+        mod._stat_bounded_regular_file(real, max_bytes=-1)
+
+    with pytest.raises(mod._AssetTooLargeError, match="3 byte limit"):
+        mod._stat_bounded_regular_file(real, max_bytes=3)
+
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(dir_path, max_bytes=16)
+
+    sym = tmp_path / "link.webp"
+    try:
+        os.symlink(real, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(sym, max_bytes=16)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "asset.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(fifo, max_bytes=16)
+        assert time.monotonic() - start < 1.0
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.ELOOP, "symlink loop")),
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.EIO, "io failure")),
+    )
+    with pytest.raises(OSError) as io_exc:
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    assert io_exc.value.errno == errno.EIO
+    monkeypatch.undo()
+
+    # HTTP-level checks with If-None-Match: * must return 413/404, never 304.
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (1, 2, 3, 255)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (4, 5, 6, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # Warm the pack cache first so subsequent requests hit the cached pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+
+        # Oversized asset with If-None-Match: * must return 413, never 304.
+        monkeypatch.setattr(mod, "MAX_SPRITE_BYTES", 16)
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}", headers={"If-None-Match": "*"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 413
+        monkeypatch.undo()
+
+        # Symlink, directory, FIFO, and missing files with If-None-Match: * must return 404.
+        outside = tmp_path / "outside.webp"
+        outside.write_bytes(sprite_path.read_bytes())
+        for route, target_path in (
+            ("/api/sprite/amber", sprite_path),
+            ("/api/variant/amber/coding/v2", variant_path),
+        ):
+            url = f"http://127.0.0.1:{port}{route}"
+            # Missing file
+            target_path.unlink()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+
+            # Directory
+            target_path.mkdir()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+            target_path.rmdir()
+
+            # Symlink
+            try:
+                os.symlink(outside, target_path)
+            except OSError:
+                pass
+            else:
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                target_path.unlink()
+
+            # FIFO without blocking
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(target_path)
+                start = time.monotonic()
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                assert time.monotonic() - start < 1.0
+                target_path.unlink()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
 def test_sidecar_variant_cache_lru_and_companion_switch(tmp_path: Path):
     import re
     import shutil
@@ -2429,6 +2693,428 @@ def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_index_recovers_config_and_cancels_idle_timer_on_launch(tmp_path: Path):
+    import re
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for headless sidecar script regression tests")
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+    script_match = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+    assert script_match is not None
+    script_path = tmp_path / "sidecar_script.js"
+    script_path.write_text(script_match.group(1), encoding="utf-8")
+
+    harness_path = tmp_path / "run_regression.js"
+    harness_path.write_text(
+        """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const scriptSrc = fs.readFileSync(process.argv[2], 'utf8');
+const unhandled = [];
+process.on('unhandledRejection', (err) => unhandled.push(err));
+
+const VALID_CONFIG = {
+  cellWidth: 192,
+  cellHeight: 208,
+  gridCols: 8,
+  states: {
+    idle: {label: 'Idle', row: 0, times: [400, 400]},
+    coding: {label: 'Coding', row: 1, times: [200, 200]},
+    review: {label: 'Review', row: 2, times: [250, 250]},
+  },
+};
+
+function makeClassList() {
+  const classes = new Set();
+  return {
+    add: (...c) => c.forEach((x) => classes.add(x)),
+    remove: (...c) => c.forEach((x) => classes.delete(x)),
+    contains: (c) => classes.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (classes.has(c)) {
+          classes.delete(c);
+          return false;
+        }
+        classes.add(c);
+        return true;
+      }
+      if (force) classes.add(c);
+      else classes.delete(c);
+      return Boolean(force);
+    },
+  };
+}
+
+function makeElement(tag, id = '') {
+  const drawCalls = [];
+  const children = [];
+  const listeners = {};
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    type: '',
+    value: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    width: 0,
+    height: 0,
+    dataset: {},
+    children,
+    classList: makeClassList(),
+    style: {setProperty() {}, removeProperty() {}},
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    append(...nodes) {
+      children.push(...nodes);
+    },
+    addEventListener(evt, fn) {
+      (listeners[evt] ||= []).push(fn);
+    },
+    setAttribute() {},
+    getBoundingClientRect() {
+      return {width: 300, height: 200};
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getContext(kind) {
+      if (kind === '2d') {
+        return {
+          clearRect() {},
+          drawImage(...args) {
+            drawCalls.push(args);
+          },
+          getImageData() {
+            return {data: new Uint8ClampedArray(16)};
+          },
+        };
+      }
+      return null;
+    },
+    _drawCalls: drawCalls,
+    _listeners: listeners,
+  };
+  Object.defineProperty(el, 'innerHTML', {
+    get() {
+      return '';
+    },
+    set(v) {
+      if (v === '') children.length = 0;
+    },
+  });
+  return el;
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function createHarness(fetchImpl) {
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      byId.set(id, makeElement(id === 'pet' || id === 'bg-canvas' ? 'canvas' : 'div', id));
+    }
+    return byId.get(id);
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const clearedTimers = [];
+  let rafCallback = null;
+
+  class FakeImage {
+    constructor() {
+      this._src = '';
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.onload = null;
+      this.onerror = null;
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      this._src = val;
+      if (val) {
+        this.complete = true;
+        this.naturalWidth = 192;
+        this.naturalHeight = 208;
+        if (typeof this.onload === 'function') this.onload();
+      }
+    }
+  }
+
+  const storage = new Map();
+  const doc = {
+    hidden: false,
+    documentElement: makeElement('html'),
+    getElementById: getEl,
+    createElement: (tag) => makeElement(tag),
+    querySelectorAll(sel) {
+      if (sel === '[data-state]') {
+        return [
+          ...getEl('state-buttons').children,
+          ...getEl('action-buttons').children,
+        ].filter((el) => el.dataset && el.dataset.state);
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    Error,
+    TypeError,
+    Float32Array,
+    encodeURIComponent,
+    document: doc,
+    window: {devicePixelRatio: 1},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    Image: FakeImage,
+    ResizeObserver: class {
+      observe() {}
+    },
+    requestAnimationFrame(fn) {
+      rafCallback = fn;
+      return 1;
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, {id, fn, delay});
+      return id;
+    },
+    clearTimeout(id) {
+      clearedTimers.push(id);
+      timers.delete(id);
+    },
+    setInterval() {
+      return 999999;
+    },
+    clearInterval() {},
+    fetch: fetchImpl,
+  };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(scriptSrc, ctx, {filename: 'index.html'});
+
+  return {
+    ctx,
+    getEl,
+    timers,
+    clearedTimers,
+    runRaf(ts) {
+      if (rafCallback) {
+        const cb = rafCallback;
+        rafCallback = null;
+        cb(ts);
+      }
+    },
+    getActivePollTimer() {
+      const active = Array.from(timers.values());
+      return active.length ? active[active.length - 1] : null;
+    },
+    async fireActivePollTimer() {
+      const t = this.getActivePollTimer();
+      assert.ok(t, 'Expected an active poll timer');
+      timers.delete(t.id);
+      t.fn();
+      await flushMicrotasks();
+    },
+  };
+}
+
+(async () => {
+  const statusRes = (state, message, updatedAt) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        desktopRunning: false,
+        desktopLaunching: false,
+        pets: [{id: 'amber', displayName: 'Amber'}],
+        snapshot: {petId: 'amber', state, message, agentBusy: false, updatedAt},
+      };
+    },
+  });
+
+  // 1. Network rejection recovery for /api/config
+  {
+    let configCalls = 0;
+    let statusCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls <= 2) {
+          throw new TypeError('fetch failed');
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        statusCalls += 1;
+        return statusRes('coding', 'Hi', 't1');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(unhandled.length, 0, 'No unhandled rejection on /api/config failure');
+    assert.equal(statusCalls, 1, 'pollStatus(true) runs after loadConfig() rejection');
+    assert.equal(configCalls, 2, 'pollStatus(true) retries loadConfig()');
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'idle');
+    assert.equal(h.getActivePollTimer().delay, 3000, 'Retries stay on POLL_ERROR_MS');
+
+    h.runRaf(16);
+    h.runRaf(32);
+    assert.equal(h.getEl('pet')._drawCalls.length, 0, 'Skips draw while states empty');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'coding');
+    assert.equal(h.getEl('state-buttons').children.length, 3);
+    assert.equal(h.getActivePollTimer().delay, 800, 'Returns to POLL_ACTIVE_MS');
+
+    h.runRaf(48);
+    assert.ok(h.getEl('pet')._drawCalls.length > 0, 'Draws immediately after recovery');
+  }
+
+  // 2. HTTP 503 and empty-states recovery for /api/config
+  {
+    let configCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls === 1) {
+          return {ok: false, status: 503, async json() { return {error: 'unavailable'}; }};
+        }
+        if (configCalls === 2) {
+          const emptyCfg = {cellWidth: 192, cellHeight: 208, gridCols: 8, states: {}};
+          return {ok: true, status: 200, async json() { return emptyCfg; }};
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('review', '', 't2');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(h.getActivePollTimer().delay, 3000, '503/empty stays on POLL_ERROR_MS');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'review');
+    assert.equal(h.getActivePollTimer().delay, 800);
+  }
+
+  // 3. POST /api/launch cancels pending POLL_UNCHANGED_MS (2000ms) idle timer
+  {
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('idle', '', 't3');
+      }
+      if (url === '/api/launch') {
+        return {ok: true, status: 200, async json() { return {ok: true, launched: true}; }};
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    for (let i = 0; i < 3; i++) {
+      await h.fireActivePollTimer();
+    }
+    const idleTimer = h.getActivePollTimer();
+    assert.equal(idleTimer.delay, 2000, 'Expected POLL_UNCHANGED_MS (2000ms) idle timer');
+
+    await vm.runInContext("postMutation('/api/launch', {})", h.ctx);
+    await flushMicrotasks();
+
+    assert.ok(
+      h.clearedTimers.includes(idleTimer.id),
+      'POST /api/launch must cancel pending 2000ms idle poll timer'
+    );
+    const launchTimer = h.getActivePollTimer();
+    assert.ok(launchTimer, 'Expected launch poll timer to be scheduled');
+    assert.equal(launchTimer.delay, 180, 'Expected immediate POLL_LAUNCH_MS (180ms) poll timer');
+    assert.equal(vm.runInContext('desktopLaunching', h.ctx), true);
+  }
+
+  assert.equal(unhandled.length, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed node regression harness on temp files
+        [node, str(harness_path), str(script_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, (
+        f"Sidecar headless JS regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 def test_sidecar_status_merges_live_bridge_health_and_default_snapshot(tmp_path: Path, monkeypatch):
@@ -3008,6 +3694,842 @@ def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
         combined = b"".join(chunks)
         assert combined.count(b"HTTP/1.1 200 OK") == 2
         assert b"Connection: keep-alive\r\n" in combined
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_recall_invalidates_bridge_cache_after_wait(tmp_path: Path, monkeypatch):
+    import threading
+
+    mod = _load_sidecar_module()
+    bridge_alive = True
+    in_wait = threading.Event()
+    status_done = threading.Event()
+
+    def fake_probe(_port: int) -> dict | None:
+        if bridge_alive:
+            return {"petId": "amber", "state": "idle", "agentBusy": False}
+        return None
+
+    def fake_wait_for_stop(_port: int) -> bool:
+        nonlocal bridge_alive
+        in_wait.set()
+        assert status_done.wait(timeout=2.0)
+        bridge_alive = False
+        return True
+
+    monkeypatch.setattr(mod, "probe_bridge", fake_probe)
+    monkeypatch.setattr(mod, "post_bridge", lambda _port, _path, _payload, **_kw: True)
+    monkeypatch.setattr(mod, "_wait_for_bridge_stop", fake_wait_for_stop)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47892,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    recall_result: dict = {}
+
+    def do_recall() -> None:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/recall",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_sidecar_token(srv)}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            recall_result["status"] = resp.status
+            recall_result["body"] = json.loads(resp.read().decode("utf-8"))
+
+    try:
+        recall_thread = threading.Thread(target=do_recall)
+        recall_thread.start()
+        assert in_wait.wait(timeout=2.0)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            during_status = json.loads(resp.read().decode("utf-8"))
+        assert during_status["desktopRunning"] is True
+
+        status_done.set()
+        recall_thread.join(timeout=2.0)
+        assert not recall_thread.is_alive()
+        assert recall_result["status"] == 200
+        assert recall_result["body"] == {"ok": True, "recalled": True, "stopped": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            after_status = json.loads(resp.read().decode("utf-8"))
+        assert after_status["desktopRunning"] is False
+    finally:
+        status_done.set()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_nonzero_exit_clears_launching_and_allows_retry(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class FakeProc:
+        def __init__(self, code: int | None):
+            self.code = code
+
+        def poll(self) -> int | None:
+            return self.code
+
+    procs = [FakeProc(1), FakeProc(None), FakeProc(None)]
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        idx = len(spawned)
+        spawned.append(cmd)
+        return procs[idx]
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47893,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+
+        def post_launch() -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/launch",
+                data=b"{}",
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 1
+
+        # First process exited with code 1; status immediately reports desktopLaunching=False.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_after_crash = json.loads(resp.read().decode("utf-8"))
+        assert status_after_crash["desktopRunning"] is False
+        assert status_after_crash["desktopLaunching"] is False
+
+        # Retry succeeds immediately and second process stays in launching state while running.
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 2
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status_running = json.loads(resp.read().decode("utf-8"))
+        assert status_running["desktopLaunching"] is True
+
+        # Non-zero exit allows /api/launch to retry directly without /api/status.
+        procs[1].code = 2
+        assert post_launch() == {"ok": True, "launched": True}
+        assert len(spawned) == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_launch_zero_exit_shim_preserves_debounce_and_status(tmp_path: Path, monkeypatch):
+    mod = _load_sidecar_module()
+
+    class ShimProc:
+        def __init__(self):
+            self.poll_calls = 0
+
+        def poll(self) -> int:
+            self.poll_calls += 1
+            return 0
+
+    shim = ShimProc()
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        spawned.append(cmd)
+        return shim
+
+    monkeypatch.setattr(mod, "probe_bridge", lambda _port: None)
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=47894,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        auth_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_sidecar_token(srv)}",
+        }
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=2) as resp1:
+            assert json.loads(resp1.read().decode("utf-8")) == {"ok": True, "launched": True}
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        assert status["desktopRunning"] is False
+        assert status["desktopLaunching"] is True
+
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/launch",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=2) as resp2:
+            assert json.loads(resp2.read().decode("utf-8")) == {"ok": True, "launching": True}
+
+        assert len(spawned) == 1
+        assert shim.poll_calls == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_bundled_pets_dimensions_headers_etag_and_transfer_budget(tmp_path: Path):
+    import io
+
+    mod = _load_sidecar_module()
+    pets_dir = Path(__file__).resolve().parents[1] / "pets"
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as sresp:
+            pet_ids = [p["id"] for p in json.loads(sresp.read().decode("utf-8"))["pets"]]
+        assert len(pet_ids) >= 5
+
+        total_bytes = 0
+        for pet_id in pet_ids:
+            url = f"http://127.0.0.1:{port}/api/thumb/{pet_id}"
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"] == "image/webp"
+                assert resp.headers["Cache-Control"] == "private, max-age=300"
+                etag = resp.headers["ETag"]
+                assert etag and etag.startswith('W/"')
+                payload = resp.read()
+                total_bytes += len(payload)
+
+            with Image.open(io.BytesIO(payload), formats=["WEBP"]) as thumb:
+                assert thumb.size == (88, 88)
+
+            cond_req = urllib.request.Request(url, headers={"If-None-Match": etag})
+            try:
+                urllib.request.urlopen(cond_req, timeout=2)
+                raise AssertionError("expected 304")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 304
+                assert exc.headers["ETag"] == etag
+                assert exc.headers["Cache-Control"] == "private, max-age=300"
+
+        assert total_bytes < 30 * 1024
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_lru_cache_hit_invalidation_and_eviction(tmp_path: Path, monkeypatch):
+    import io
+    import os
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sprite_path = amber / "spritesheet.webp"
+    Image.new("RGBA", (1536, 2288), (220, 40, 40, 255)).save(sprite_path, format="WEBP")
+
+    read_calls = 0
+    gen_calls = 0
+    real_read = mod._read_bounded_regular_file_with_stat
+    real_gen = mod._generate_thumbnail_webp
+
+    def counted_read(path: Path, max_bytes: int = mod.MAX_SPRITE_BYTES):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(path, max_bytes)
+
+    def counted_gen(sprite_bytes: bytes) -> bytes:
+        nonlocal gen_calls
+        gen_calls += 1
+        return real_gen(sprite_bytes)
+
+    monkeypatch.setattr(mod, "_read_bounded_regular_file_with_stat", counted_read)
+    monkeypatch.setattr(mod, "_generate_thumbnail_webp", counted_gen)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        url = f"http://127.0.0.1:{port}/api/thumb/amber"
+        with urllib.request.urlopen(url, timeout=2) as r1:
+            body1 = r1.read()
+            etag1 = r1.headers["ETag"]
+        assert read_calls == 1
+        assert gen_calls == 1
+
+        # Second request must hit LRU cache without re-reading or re-decoding the atlas
+        with urllib.request.urlopen(url, timeout=2) as r2:
+            body2 = r2.read()
+            etag2 = r2.headers["ETag"]
+        assert body2 == body1
+        assert etag2 == etag1
+        assert read_calls == 1
+        assert gen_calls == 1
+
+        # Modifying spritesheet on disk invalidates cache automatically
+        Image.new("RGBA", (1536, 2288), (30, 80, 230, 255)).save(sprite_path, format="WEBP")
+        st = sprite_path.stat()
+        os.utime(sprite_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        with urllib.request.urlopen(url, timeout=2) as r3:
+            body3 = r3.read()
+            etag3 = r3.headers["ETag"]
+        assert etag3 != etag1
+        assert read_calls == 2
+        assert gen_calls == 2
+        with Image.open(io.BytesIO(body3), formats=["WEBP"]) as img3:
+            assert img3.size == (88, 88)
+            r_px, _g_px, b_px, _a_px = img3.convert("RGBA").getpixel((44, 44))
+            assert b_px > r_px
+
+        # Verify LRU eviction cap on _SidecarContext
+        ctx = srv.RequestHandlerClass.ctx
+        ctx.max_thumb_cache_entries = 2
+        ctx._thumb_cache.clear()
+        ctx.put_cached_thumb(("p1", 1, 10), b"one")
+        ctx.put_cached_thumb(("p2", 2, 20), b"two")
+        assert ctx.get_cached_thumb(("p1", 1, 10)) == b"one"  # p1 is now MRU
+        ctx.put_cached_thumb(("p3", 3, 30), b"three")
+        assert ctx.get_cached_thumb(("p2", 2, 20)) is None  # p2 evicted
+        assert ctx.get_cached_thumb(("p1", 1, 10)) == b"one"
+        assert ctx.get_cached_thumb(("p3", 3, 30)) == b"three"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_serves_pregenerated_thumb_and_rejects_unsafe_thumb(
+    tmp_path: Path, monkeypatch
+):
+    import io
+
+    import pytest
+
+    from deskpet.models import MAX_SPRITE_BYTES
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(amber / "spritesheet.webp", format="WEBP")
+    thumb_path = amber / "thumb.webp"
+    Image.new("RGBA", (88, 88), (20, 200, 60, 255)).save(thumb_path, format="WEBP")
+    expected_bytes = thumb_path.read_bytes()
+
+    monkeypatch.setattr(
+        mod,
+        "_generate_thumbnail_webp",
+        lambda _b: (_ for _ in ()).throw(AssertionError("should not decode spritesheet")),
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        url = f"http://127.0.0.1:{port}/api/thumb/amber"
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert resp.headers["Cache-Control"] == "private, max-age=300"
+            etag = resp.headers["ETag"]
+            assert resp.read() == expected_bytes
+
+        cond_req = urllib.request.Request(url, headers={"If-None-Match": etag})
+        with pytest.raises(urllib.error.HTTPError) as not_mod:
+            urllib.request.urlopen(cond_req, timeout=2)
+        assert not_mod.value.code == 304
+
+        # Oversized thumb.webp -> 413
+        with thumb_path.open("wb") as fh:
+            fh.truncate(MAX_SPRITE_BYTES + 1)
+        with pytest.raises(urllib.error.HTTPError) as too_big:
+            urllib.request.urlopen(url, timeout=2)
+        assert too_big.value.code == 413
+
+        # Empty thumb.webp -> 404
+        thumb_path.write_bytes(b"")
+        with pytest.raises(urllib.error.HTTPError) as empty_exc:
+            urllib.request.urlopen(url, timeout=2)
+        assert empty_exc.value.code == 404
+
+        # Symlinked thumb.webp -> 404
+        outside = tmp_path / "outside.webp"
+        Image.new("RGBA", (88, 88), (1, 2, 3, 255)).save(outside, format="WEBP")
+        thumb_path.unlink()
+        try:
+            thumb_path.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks unavailable on this platform")
+        with pytest.raises(urllib.error.HTTPError) as sym_exc:
+            urllib.request.urlopen(url, timeout=2)
+        assert sym_exc.value.code == 404
+
+        # Directory named thumb.webp -> 404
+        thumb_path.unlink()
+        thumb_path.mkdir()
+        with pytest.raises(urllib.error.HTTPError) as dir_exc:
+            urllib.request.urlopen(url, timeout=2)
+        assert dir_exc.value.code == 404
+        assert isinstance(io.BytesIO(expected_bytes), io.BytesIO)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_security_traversal_symlink_oversized_and_pixel_bomb(
+    tmp_path: Path, monkeypatch
+):
+    import pytest
+
+    from deskpet.models import MAX_SPRITE_BYTES
+
+    mod = _load_sidecar_module()
+    secret = tmp_path / "secret.webp"
+    Image.new("RGBA", (192, 208), (255, 0, 0, 255)).save(secret, format="WEBP")
+
+    pets_dir = tmp_path / "pets"
+    evil = pets_dir / "evil"
+    evil.mkdir(parents=True)
+    (evil / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "evil",
+                "displayName": "Evil",
+                "description": "traversal",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "../../secret.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    big = pets_dir / "big"
+    big.mkdir(parents=True)
+    (big / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "big",
+                "displayName": "Big",
+                "description": "oversized",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (big / "spritesheet.webp").open("wb") as fh:
+        fh.truncate(MAX_SPRITE_BYTES + 1)
+
+    valid = pets_dir / "amber"
+    valid.mkdir(parents=True)
+    (valid / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "valid",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (192, 208), (50, 100, 150, 255)).save(
+        valid / "spritesheet.webp", format="WEBP"
+    )
+
+    corrupt = pets_dir / "corrupt"
+    corrupt.mkdir(parents=True)
+    (corrupt / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "corrupt",
+                "displayName": "Corrupt",
+                "description": "bad webp",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (corrupt / "spritesheet.webp").write_bytes(b"not-a-valid-webp")
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        for bad_id in ("missing", "evil", "big"):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/{bad_id}", timeout=2)
+            assert exc_info.value.code == 404
+
+        # Corrupt spritesheet -> 500
+        with pytest.raises(urllib.error.HTTPError) as corrupt_exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/corrupt", timeout=2)
+        assert corrupt_exc.value.code == 500
+
+        # Decompression bomb guard (MAX_PACK_IMAGE_PIXELS) -> 413 for Pillow
+        monkeypatch.setattr(mod, "MAX_PACK_IMAGE_PIXELS", 1000)
+        with pytest.raises(urllib.error.HTTPError) as bomb_pil:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert bomb_pil.value.code == 413
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_pyside6_fallback_real(tmp_path: Path, monkeypatch):
+    import io
+
+    import pytest
+
+    pytest.importorskip("PySide6.QtGui", exc_type=ImportError)
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (384, 416), (20, 160, 220, 255)).save(
+        amber / "spritesheet.webp", format="WEBP"
+    )
+
+    monkeypatch.setattr(
+        mod,
+        "_generate_thumbnail_pillow",
+        lambda _b: (_ for _ in ()).throw(ImportError("pillow not installed")),
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            qt_thumb = resp.read()
+        with Image.open(io.BytesIO(qt_thumb), formats=["WEBP"]) as img:
+            assert img.size == (88, 88)
+
+        # Decompression bomb guard (MAX_PACK_IMAGE_PIXELS) -> 413 for PySide6
+        srv.RequestHandlerClass.ctx._thumb_cache.clear()
+        monkeypatch.setattr(mod, "MAX_PACK_IMAGE_PIXELS", 1000)
+        with pytest.raises(urllib.error.HTTPError) as bomb_qt:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert bomb_qt.value.code == 413
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_pyside6_fallback_headless_stub_and_unavailable(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (384, 416), (20, 160, 220, 255)).save(
+        amber / "spritesheet.webp", format="WEBP"
+    )
+
+    monkeypatch.setattr(
+        mod,
+        "_generate_thumbnail_pillow",
+        lambda _b: (_ for _ in ()).throw(ImportError("pillow not installed")),
+    )
+
+    stub_state = {"save_ok": True, "header_dims": (384, 416), "crop": None, "scaled": None}
+
+    class FakeQByteArray:
+        def __init__(self, data: bytes = b""):
+            self._data = bytearray(data)
+
+        def __bytes__(self) -> bytes:
+            return bytes(self._data)
+
+    class FakeQIODevice:
+        class OpenModeFlag:
+            ReadOnly = 1
+            WriteOnly = 2
+
+    class FakeQBuffer:
+        def __init__(self, byte_array: FakeQByteArray):
+            self.byte_array = byte_array
+
+        def open(self, _mode: int) -> bool:
+            return True
+
+    class FakeQt:
+        class AspectRatioMode:
+            IgnoreAspectRatio = 0
+
+        class TransformationMode:
+            SmoothTransformation = 1
+
+    class FakeQSize:
+        def __init__(self, w: int, h: int):
+            self._w = w
+            self._h = h
+
+        def isValid(self) -> bool:
+            return True
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+    class FakeQImage:
+        def __init__(self, w: int, h: int, *, null: bool = False):
+            self._w = w
+            self._h = h
+            self._null = null
+
+        def isNull(self) -> bool:
+            return self._null
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+        def copy(self, x: int, y: int, w: int, h: int):
+            stub_state["crop"] = (x, y, w, h)
+            return FakeQImage(w, h)
+
+        def scaled(self, w: int, h: int, _aspect: int, _mode: int):
+            stub_state["scaled"] = (w, h)
+            return FakeQImage(w, h)
+
+        def save(self, out_buf: FakeQBuffer, fmt: str, _quality: int) -> bool:
+            if not stub_state["save_ok"] or fmt != "WEBP":
+                return False
+            out_buf.byte_array._data.extend(b"RIFF\x10\x00\x00\x00WEBPfake")
+            return True
+
+    class FakeQImageReader:
+        def __init__(self, _buf: FakeQBuffer, _fmt: bytes):
+            pass
+
+        def size(self) -> FakeQSize:
+            w, h = stub_state["header_dims"]
+            return FakeQSize(w, h)
+
+        def read(self) -> FakeQImage:
+            w, h = stub_state["header_dims"]
+            return FakeQImage(w, h)
+
+        def errorString(self) -> str:
+            return "decode error"
+
+    fake_qtcore = types.ModuleType("PySide6.QtCore")
+    fake_qtcore.QBuffer = FakeQBuffer
+    fake_qtcore.QByteArray = FakeQByteArray
+    fake_qtcore.QIODevice = FakeQIODevice
+    fake_qtcore.Qt = FakeQt
+
+    fake_qtgui = types.ModuleType("PySide6.QtGui")
+    fake_qtgui.QImageReader = FakeQImageReader
+
+    fake_pyside6 = types.ModuleType("PySide6")
+    fake_pyside6.QtCore = fake_qtcore
+    fake_pyside6.QtGui = fake_qtgui
+
+    monkeypatch.setitem(sys.modules, "PySide6", fake_pyside6)
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore", fake_qtcore)
+    monkeypatch.setitem(sys.modules, "PySide6.QtGui", fake_qtgui)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert resp.read().startswith(b"RIFF")
+        assert stub_state["crop"] == (0, 0, 192, 177)
+        assert stub_state["scaled"] == (88, 88)
+
+        # Pixel bomb guard via PySide6 header size -> 413
+        srv.RequestHandlerClass.ctx._thumb_cache.clear()
+        stub_state["header_dims"] = (5000, 5000)
+        with pytest.raises(urllib.error.HTTPError) as bomb_qt:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert bomb_qt.value.code == 413
+
+        # Failed WebP encode in PySide6 -> 503
+        stub_state["header_dims"] = (384, 416)
+        stub_state["save_ok"] = False
+        with pytest.raises(urllib.error.HTTPError) as save_fail:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert save_fail.value.code == 503
+
+        # Neither Pillow nor PySide6 available -> 503
+        monkeypatch.setattr(
+            mod,
+            "_generate_thumbnail_pyside6",
+            lambda _b: (_ for _ in ()).throw(ImportError("pyside6 not installed")),
+        )
+        with pytest.raises(urllib.error.HTTPError) as unavail:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert unavail.value.code == 503
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_index_uses_thumb_endpoint_and_releases_image_refs(tmp_path: Path):
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+        assert "thumbCache" not in html
+        assert "/api/thumb/${encodedId}" in html
+        assert "/api/sprite/${encodedId}" in html
+        assert "img.src = '';" in html
+        assert "sheet.src = `/api/sprite/${encodeURIComponent(petId)}`;" in html
     finally:
         srv.shutdown()
         srv.server_close()
