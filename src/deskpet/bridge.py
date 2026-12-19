@@ -67,6 +67,14 @@ _HTML_CSP = (
     "form-action 'self'"
 )
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
+_SINGLE_VALUE_HEADERS = (
+    "Host",
+    "Origin",
+    "Sec-Fetch-Site",
+    "Authorization",
+    "Content-Type",
+)
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$")
 
 
 def _is_valid_frame_ancestor_token(entry: str) -> bool:
@@ -239,15 +247,63 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json", json.dumps(payload).encode("utf-8"))
 
     def _has_transfer_encoding(self) -> bool:
-        return any(value.strip() for value in (self.headers.get_all("Transfer-Encoding") or ()))
+        return bool(self.headers.get_all("Transfer-Encoding"))
+
+    def _parse_content_length(self) -> tuple[bool, int | None]:
+        """Parse Content-Length strictly per RFC 9112 Section 6.3 (single 1*DIGIT value)."""
+        values = self.headers.get_all("Content-Length") or ()
+        if not values:
+            return True, None
+        if len(values) > 1:
+            return False, None
+        trimmed = values[0].strip(" \t")
+        if not _CONTENT_LENGTH_RE.fullmatch(trimmed):
+            return False, None
+        try:
+            return True, int(trimmed)
+        except ValueError:
+            return False, None
+
+    def _validate_single_value_headers(self) -> bool:
+        """Reject duplicate security or framing-sensitive headers per RFC 9112 Section 3.2."""
+        for header_name in _SINGLE_VALUE_HEADERS:
+            if len(self.headers.get_all(header_name) or ()) > 1:
+                self._log_rejection(f"duplicate {header_name.lower()} header")
+                self._reject_json(400, {"error": f"Duplicate {header_name} header"})
+                return False
+        return True
+
+    def _validate_framing(self, *, allow_body: bool) -> int | None:
+        """Validate Transfer-Encoding and Content-Length headers without draining on error."""
+        if self._has_transfer_encoding():
+            self.close_connection = True
+            if self.headers.get_all("Content-Length"):
+                self._send_json(
+                    400,
+                    {"error": "Conflicting Transfer-Encoding and Content-Length headers"},
+                )
+            else:
+                self._send_json(501, {"error": "Transfer-Encoding is not supported"})
+            return None
+
+        valid_cl, length = self._parse_content_length()
+        if not valid_cl:
+            self.close_connection = True
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
+
+        resolved_len = 0 if length is None else length
+        if not allow_body and resolved_len > 0:
+            self.close_connection = True
+            self._send_json(400, {"error": "Request body is not allowed for this method"})
+            return None
+        return resolved_len
 
     def _drain_bounded_body(self) -> bool:
         if self._has_transfer_encoding():
             return True
-        raw_len = self.headers.get("Content-Length")
-        try:
-            length = int(raw_len) if raw_len is not None else 0
-        except ValueError:
+        valid_cl, length = self._parse_content_length()
+        if not valid_cl or length is None:
             return True
         if 0 < length <= MAX_DRAIN_BYTES:
             try:
@@ -315,6 +371,9 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
         require_json_ct: bool = False,
         allow_cross_site: bool = False,
     ) -> bool:
+        if not self._validate_single_value_headers():
+            return False
+
         raw_host = (self.headers.get("Host") or "").strip()
         host_port = self._parse_loopback_host_port(raw_host) if raw_host else None
         if host_port is None or (
@@ -365,6 +424,9 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
 
     def _read_json_object(self, *, bearer_token: str | None = None) -> dict | None:
         """Read and validate a JSON object body; always sends error response on failure."""
+        length = self._validate_framing(allow_body=True)
+        if length is None:
+            return None
         if not self._verify_loopback_request(require_json_ct=False):
             return None
         if bearer_token is not None and not self._verify_bearer_token(bearer_token):
@@ -374,33 +436,20 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             self._reject_json(415, {"error": "Content-Type must be application/json"})
             return None
 
-        if self._has_transfer_encoding():
-            self.close_connection = True
-            if self.headers.get_all("Content-Length"):
-                self._send_json(
-                    400,
-                    {"error": "Conflicting Transfer-Encoding and Content-Length headers"},
-                )
-            else:
-                self._send_json(501, {"error": "Transfer-Encoding is not supported"})
-            return None
-
-        raw_len = self.headers.get("Content-Length")
-        try:
-            length = int(raw_len) if raw_len is not None else 0
-        except ValueError:
-            self._reject_json(400, {"error": "Invalid Content-Length"})
-            return None
-
-        if length < 0 or length > MAX_REQUEST_BYTES:
+        if length > MAX_REQUEST_BYTES:
             self._reject_json(413, {"error": "Payload too large"})
             return None
 
         if length > 0:
             try:
                 raw = self.rfile.read(length)
-            except TimeoutError:
+            except OSError:
                 self.close_connection = True
+                return None
+            if len(raw) != length:
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json(400, {"error": "Incomplete request body"})
                 return None
         else:
             raw = b"{}"
@@ -621,6 +670,8 @@ class BridgeCallbacks:
 def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTTPHandler]:
     class BridgeHandler(JsonHTTPHandler):
         def do_GET(self) -> None:
+            if self._validate_framing(allow_body=False) is None:
+                return
             if not self._verify_loopback_request():
                 return
             path = urlsplit(self.path).path
@@ -676,6 +727,8 @@ def _make_handler(callbacks: BridgeCallbacks, bearer_token: str) -> type[JsonHTT
                 self._send_json(200, {"ok": True})
                 return
 
+            if self._validate_framing(allow_body=True) is None:
+                return
             if not self._verify_loopback_request():
                 return
             self._reject_json(404, {"error": "Not found"})
