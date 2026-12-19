@@ -18,8 +18,9 @@ from deskpet.fs_safety import (
     advisory_file_lock,
     atomic_write_text,
     read_regular_file_text,
+    reject_symlink_ancestors,
 )
-from deskpet.models import PetState
+from deskpet.models import SAFE_ID_RE, PetState
 
 DEFAULT_BRIDGE_PORT = 47890
 DEFAULT_HOOK_TIMEOUT_S = 0.2
@@ -33,6 +34,8 @@ MAX_HOOK_STDIN_BYTES = 2 * 1024 * 1024
 MAX_TOOL_NAME_LEN = 128
 MAX_TRIGGER_LEN = 160
 MAX_MESSAGE_LEN = 160
+MAX_SOURCE_LEN = 64
+MAX_UPDATED_AT_LEN = 64
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -109,6 +112,7 @@ def read_bridge_token(token_file: Path | None = None) -> str | None:
     """Read the active bridge bearer token, failing open (None) on missing/unreadable files."""
     path = token_file or default_bridge_token_file()
     try:
+        reject_symlink_ancestors(path.parent)
         raw_text, _st = read_regular_file_text(path, max_bytes=MAX_BRIDGE_TOKEN_BYTES)
     except (OSError, UnicodeDecodeError):
         return None
@@ -160,6 +164,13 @@ def sanitize_text(value: object, *, max_len: int) -> str:
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].strip()
     return cleaned
+
+
+def _sanitize_pet_id(value: object) -> str:
+    """Return value if it is a valid pet ID matching SAFE_ID_RE, else DEFAULT_PET_ID."""
+    if isinstance(value, str) and SAFE_ID_RE.fullmatch(value) is not None:
+        return value
+    return DEFAULT_PET_ID
 
 
 def _extract_tool_name(payload: dict) -> str:
@@ -263,6 +274,7 @@ def save_state_snapshot(path: Path, snapshot: StateSnapshot) -> None:
 def load_state_snapshot(path: Path) -> StateSnapshot | None:
     """Read state snapshot from disk, returning None if absent or invalid."""
     try:
+        reject_symlink_ancestors(path.parent)
         raw_text, _st = read_regular_file_text(path, max_bytes=MAX_STATE_FILE_BYTES)
         raw = json.loads(raw_text)
         state = PetState(raw["state"])
@@ -281,9 +293,9 @@ def load_state_snapshot(path: Path) -> StateSnapshot | None:
         state=state,
         message=sanitize_text(raw.get("message"), max_len=MAX_MESSAGE_LEN),
         agent_busy=bool(raw.get("agentBusy", False)),
-        pet_id=str(raw.get("petId") or DEFAULT_PET_ID),
-        source=str(raw.get("source") or ""),
-        updated_at=str(raw.get("updatedAt") or ""),
+        pet_id=_sanitize_pet_id(raw.get("petId")),
+        source=sanitize_text(raw.get("source"), max_len=MAX_SOURCE_LEN),
+        updated_at=sanitize_text(raw.get("updatedAt"), max_len=MAX_UPDATED_AT_LEN),
         trigger=sanitize_text(raw.get("trigger"), max_len=MAX_TRIGGER_LEN),
     )
 
@@ -310,14 +322,15 @@ def update_state_snapshot(
         prev = load_state_snapshot(path)
         raw_message = message if message is not None else (prev.message if prev else "")
         raw_trigger = trigger if trigger is not None else (prev.trigger if prev else "")
+        raw_pet_id = pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID)
         snapshot = StateSnapshot(
             state=state if state is not None else (prev.state if prev else PetState.IDLE),
             message=sanitize_text(raw_message, max_len=MAX_MESSAGE_LEN),
             agent_busy=(
                 agent_busy if agent_busy is not None else (prev.agent_busy if prev else False)
             ),
-            pet_id=pet_id if pet_id is not None else (prev.pet_id if prev else DEFAULT_PET_ID),
-            source=source,
+            pet_id=_sanitize_pet_id(raw_pet_id),
+            source=sanitize_text(source, max_len=MAX_SOURCE_LEN),
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             trigger=sanitize_text(raw_trigger, max_len=MAX_TRIGGER_LEN),
         )
@@ -333,6 +346,8 @@ def _post_loopback_event(
     token: str | None = None,
 ) -> None:
     """Best-effort raw-socket HTTP/1.1 POST /event to 127.0.0.1, draining the response."""
+    if timeout_s <= 0:
+        return
     safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
     body = json.dumps(payload).encode("utf-8")
     header_lines = [
@@ -345,14 +360,22 @@ def _post_loopback_event(
         header_lines.append(f"Authorization: Bearer {token}")
     header_lines.append("Connection: close")
 
+    deadline = time.monotonic() + timeout_s
     try:
         request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
         with socket.create_connection((b"127.0.0.1", safe_port), timeout=timeout_s) as sock:
-            sock.settimeout(timeout_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            sock.settimeout(remaining)
             sock.sendall(request_bytes)
             received = 0
             while received < MAX_BRIDGE_RESPONSE_BYTES:
-                chunk = sock.recv(4096)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(min(4096, MAX_BRIDGE_RESPONSE_BYTES - received))
                 if not chunk:
                     break
                 received += len(chunk)

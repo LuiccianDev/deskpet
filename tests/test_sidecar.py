@@ -2801,3 +2801,214 @@ def test_sidecar_launch_probes_bridge_once_per_launch(tmp_path: Path, monkeypatc
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
+    import socket
+    import time
+
+    def _raw_request(port: int, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(raw)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        response = b"".join(chunks)
+        header_blob, _, body = response.partition(b"\r\n\r\n")
+        lines = header_blob.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return status, headers, body
+
+    mod = _load_sidecar_module()
+    state_file = tmp_path / "state.json"
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=state_file,
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    token = _sidecar_token(srv)
+    proxy_port = port + 1 if port < 65535 else port - 1
+    thread = mod.start_in_thread(srv)
+    try:
+        host = f"127.0.0.1:{proxy_port}"
+        body = b'{"state":"coding","message":"hi"}'
+
+        # 1) Duplicate Host/Origin/Sec-Fetch-Site/Authorization/Content-Type -> 400 + close
+        duplicate_cases = [
+            f"Host: {host}\r\nHost: 127.0.0.1:{port}\r\n",
+            f"Host: {host}\r\nOrigin: http://{host}\r\nOrigin: https://evil.example\r\n",
+            f"Host: {host}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n",
+            f"Host: {host}\r\nAuthorization: Bearer {token}\r\nAuthorization: Bearer bad\r\n",
+            f"Host: {host}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n",
+        ]
+        for extra in duplicate_cases:
+            for target in ("/", "/api/status"):
+                status, headers, resp_body = _raw_request(
+                    port,
+                    f"GET {target} HTTP/1.1\r\n{extra}Connection: keep-alive\r\n\r\n".encode(
+                        "ascii"
+                    ),
+                )
+                assert status == 400
+                assert headers.get("connection") == "close"
+                assert "error" in json.loads(resp_body.decode("utf-8"))
+
+            status, headers, resp_body = _raw_request(
+                port,
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"{extra}"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 2) Duplicate, comma-separated, and non-RFC Content-Length -> 400 + close immediately
+        for bad_cl in (
+            f"Content-Length: {len(body)}\r\nContent-Length: 999\r\n",
+            f"Content-Length: {len(body)}\r\nContent-Length: {len(body)}\r\n",
+            f"Content-Length: {len(body)}, 999\r\n",
+            "Content-Length: +33\r\n",
+            "Content-Length: -1\r\n",
+            "Content-Length: 3_3\r\n",
+        ):
+            t0 = time.monotonic()
+            status, headers, resp_body = _raw_request(
+                port,
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Origin: http://{host}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"{bad_cl}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert time.monotonic() - t0 < 1.5
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 3) Truncated POST /api/state body -> 400 + close, no state update
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                (
+                    f"POST /api/state HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Origin: http://{host}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 100\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                    f'{{"state":"coding"}}'
+                ).encode("ascii")
+            )
+            sock.shutdown(socket.SHUT_WR)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        header_blob, _, resp_body = b"".join(chunks).partition(b"\r\n\r\n")
+        lines = header_blob.decode("iso-8859-1").split("\r\n")
+        assert int(lines[0].split(" ", 2)[1]) == 400
+        resp_headers = {
+            k.strip().lower(): v.strip()
+            for line in lines[1:]
+            if ":" in line
+            for k, v in [line.split(":", 1)]
+        }
+        assert resp_headers.get("connection") == "close"
+        assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 4) Keep-alive GET with Content-Length > 0 or Transfer-Encoding + smuggled POST -> blocked
+        smuggled_post = (
+            f"POST /api/state HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: http://{host}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+
+        for target in ("/", "/api/status"):
+            status, headers, _ = _raw_request(
+                port,
+                (
+                    f"GET {target} HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Content-Length: {len(smuggled_post)}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + smuggled_post,
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+
+        status, headers, _ = _raw_request(
+            port,
+            (
+                f"GET /api/status HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+                f"0\r\n\r\n"
+            ).encode("ascii")
+            + smuggled_post,
+        )
+        assert status == 501
+        assert headers.get("connection") == "close"
+
+        assert not state_file.exists()
+
+        # 5) Proxied GET with single Content-Length: 0 keeps keep-alive and relaxed port mode
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            req1 = (
+                f"GET /api/status HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: http://{host}\r\n"
+                f"Content-Length: 0\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            req2 = (
+                f"GET /api/config HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: http://{host}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req1 + req2)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        combined = b"".join(chunks)
+        assert combined.count(b"HTTP/1.1 200 OK") == 2
+        assert b"Connection: keep-alive\r\n" in combined
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

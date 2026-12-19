@@ -359,6 +359,8 @@ class SidecarHandler(JsonHTTPHandler):
         )
 
     def do_GET(self) -> None:
+        if self._validate_framing(allow_body=False) is None:
+            return
         path = urlsplit(self.path).path
         if not self._verify_loopback_request(allow_cross_site=(path == "/")):
             return
@@ -642,6 +644,8 @@ class SidecarHandler(JsonHTTPHandler):
             self._send_json(200, {"ok": True, "recalled": recalled, "stopped": stopped})
             return
 
+        if self._validate_framing(allow_body=True) is None:
+            return
         if not self._verify_loopback_request():
             return
         self._reject_json(404, {"error": "Not found"})
