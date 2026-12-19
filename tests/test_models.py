@@ -437,3 +437,10 @@ def test_load_manifest_accepts_subdirectories_spaces_and_unicode_paths(tmp_path:
     manifest = load_manifest(path)
     assert manifest.spritesheet_path == "assets/my sheet 日本語.webp"
     assert manifest.variants["coding"][0].path == "variants/coding v2 東京.webp"
+
+
+def test_load_manifest_rejects_deeply_nested_json(tmp_path: Path):
+    path = tmp_path / "pet.json"
+    path.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+    with pytest.raises(ManifestError, match="Invalid JSON"):
+        load_manifest(path)
