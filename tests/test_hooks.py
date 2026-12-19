@@ -790,3 +790,66 @@ def test_large_post_tool_use_error_payload_over_64kib_updates_state(tmp_path: Pa
     assert snap.message == "ERR!"
     assert snap.agent_busy is True
     assert snap.trigger == "PostToolUse:error"
+
+
+def test_load_state_snapshot_and_dispatch_hook_stdin_handle_deeply_nested_json(tmp_path: Path):
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(nested, encoding="utf-8")
+    assert load_state_snapshot(state_file) is None
+
+    ok = dispatch_hook_stdin(nested, port=1, state_file=tmp_path / "out.json", timeout_s=0.05)
+    assert ok is False
+
+
+def test_read_bridge_token_rejects_non_ascii_and_crlf(tmp_path: Path):
+    from deskpet.hooks import read_bridge_token
+
+    non_ascii = tmp_path / "non_ascii.token"
+    non_ascii.write_text("tok\u00e9n", encoding="utf-8")
+    assert read_bridge_token(non_ascii) is None
+
+    with_cr = tmp_path / "cr.token"
+    with_cr.write_bytes(b"abc\rdef")
+    assert read_bridge_token(with_cr) is None
+
+    with_lf = tmp_path / "lf.token"
+    with_lf.write_bytes(b"abc\ndef")
+    assert read_bridge_token(with_lf) is None
+
+
+def test_post_loopback_event_omits_non_ascii_token_without_crashing():
+    from deskpet.hooks import _post_loopback_event
+
+    captured: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                captured.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        bad_tok = "tok\u00e9n"
+        _post_loopback_event(port, {"state": "coding"}, timeout_s=1.0, token=bad_tok)
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
+
+    assert len(captured) == 1
+    raw_req = captured[0].decode("ascii", errors="replace")
+    assert raw_req.startswith("POST /event HTTP/1.1\r\n")
+    assert "Authorization:" not in raw_req

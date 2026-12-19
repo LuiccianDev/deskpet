@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import json
+import os
 import re
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +16,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageEnhance
 
+from deskpet.fs_safety import read_regular_file_bytes
 from deskpet.models import (
     ANIMATIONS,
     ATLAS_HEIGHT,
@@ -32,12 +36,23 @@ MAX_SOURCE_IMAGE_PIXELS = 40_000_000
 @contextlib.contextmanager
 def _open_source_image(path: Path) -> Iterator[Image.Image]:
     """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
-    size_bytes = path.stat().st_size
-    if size_bytes > MAX_SOURCE_IMAGE_BYTES:
-        raise ValueError(
-            f"Source image {path} exceeds maximum allowed size "
-            f"({size_bytes} > {MAX_SOURCE_IMAGE_BYTES} bytes)"
-        )
+    try:
+        raw_bytes, _st = read_regular_file_bytes(path, max_bytes=MAX_SOURCE_IMAGE_BYTES)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError(
+                f"Source image {path} exceeds maximum allowed size ({MAX_SOURCE_IMAGE_BYTES} bytes)"
+            ) from exc
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Source image must not be a symlink: {path}") from exc
+        if exc.errno in (errno.EINVAL, errno.EISDIR) or (
+            os.name == "nt" and exc.errno == errno.EACCES and path.is_dir()
+        ):
+            raise ValueError(f"Input spritesheet is not a regular file: {path}") from exc
+        if exc.errno == errno.ENOENT:
+            raise ValueError(f"Input spritesheet not found: {path}") from exc
+        raise
+
     previous_max = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = (
         MAX_SOURCE_IMAGE_PIXELS
@@ -45,7 +60,7 @@ def _open_source_image(path: Path) -> Iterator[Image.Image]:
         else min(previous_max, MAX_SOURCE_IMAGE_PIXELS)
     )
     try:
-        with Image.open(path, formats=list(ALLOWED_SOURCE_FORMATS)) as img:
+        with Image.open(io.BytesIO(raw_bytes), formats=list(ALLOWED_SOURCE_FORMATS)) as img:
             yield img
     finally:
         Image.MAX_IMAGE_PIXELS = previous_max
@@ -210,10 +225,6 @@ def convert_sheet(
     method = _validate_webp_method(webp_method)
     if isinstance(tolerance, bool) or not isinstance(tolerance, int) or not (0 <= tolerance <= 255):
         raise ValueError(f"tolerance must be an integer between 0 and 255, got {tolerance!r}")
-    if not input_path.exists():
-        raise ValueError(f"Input spritesheet not found: {input_path}")
-    if not input_path.is_file():
-        raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:

@@ -406,7 +406,7 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             raw = b"{}"
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             self._send_json(400, {"error": "Invalid JSON"})
             return None
 
@@ -559,7 +559,7 @@ def probe_bridge(port: int, *, timeout_s: float = 0.25) -> dict | None:
         ):
             return data
         return None
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None
 
 

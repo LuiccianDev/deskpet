@@ -113,7 +113,9 @@ def read_bridge_token(token_file: Path | None = None) -> str | None:
     except (OSError, UnicodeDecodeError):
         return None
     token = raw_text.strip()
-    return token or None
+    if not token or not token.isascii() or "\r" in token or "\n" in token:
+        return None
+    return token
 
 
 def _is_error_payload(payload: dict) -> bool:
@@ -264,7 +266,15 @@ def load_state_snapshot(path: Path) -> StateSnapshot | None:
         raw_text, _st = read_regular_file_text(path, max_bytes=MAX_STATE_FILE_BYTES)
         raw = json.loads(raw_text)
         state = PetState(raw["state"])
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        KeyError,
+        ValueError,
+        TypeError,
+        RecursionError,
+    ):
         return None
 
     return StateSnapshot(
@@ -331,12 +341,12 @@ def _post_loopback_event(
         "Content-Type: application/json",
         f"Content-Length: {len(body)}",
     ]
-    if token and "\r" not in token and "\n" not in token:
+    if token and token.isascii() and "\r" not in token and "\n" not in token:
         header_lines.append(f"Authorization: Bearer {token}")
     header_lines.append("Connection: close")
-    request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
 
     try:
+        request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
         with socket.create_connection((b"127.0.0.1", safe_port), timeout=timeout_s) as sock:
             sock.settimeout(timeout_s)
             sock.sendall(request_bytes)
@@ -365,7 +375,7 @@ def dispatch_hook_stdin(
         return False
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return False
     if not isinstance(payload, dict):
         return False

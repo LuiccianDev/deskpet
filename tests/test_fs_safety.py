@@ -13,6 +13,7 @@ from deskpet.fs_safety import (
     advisory_file_lock,
     atomic_write_text,
     ensure_private_dir,
+    ensure_safe_parent_dir,
     is_symlink_or_junction,
     read_regular_file_text,
 )
@@ -510,3 +511,128 @@ def test_advisory_file_lock_error_and_msvcrt_branches(
         assert nonreg_lock.value.errno == errno.EINVAL
     finally:
         monkeypatch.undo()
+
+
+def test_ensure_safe_parent_dir_preserves_existing_mode_and_creates_nested_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    existing = tmp_path / "existing_parent"
+    existing.mkdir()
+    if os.name == "posix":
+        os.chmod(existing, 0o755)  # noqa: S103 - intentionally testing preserved 0o755 parent mode
+        monkeypatch.setattr(
+            fs_safety.os,
+            "fchmod",
+            lambda _fd, _mode: (_ for _ in ()).throw(PermissionError(errno.EPERM, "denied")),
+        )
+        monkeypatch.setattr(
+            fs_safety.os,
+            "chmod",
+            lambda _p, _mode: (_ for _ in ()).throw(PermissionError(errno.EPERM, "denied")),
+        )
+
+    ensure_safe_parent_dir(existing)
+    if os.name == "posix":
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+
+    nested = tmp_path / "a" / "b" / "c"
+    if os.name == "posix":
+        old_umask = os.umask(0o022)
+        try:
+            ensure_safe_parent_dir(nested)
+        finally:
+            os.umask(old_umask)
+        assert nested.is_dir()
+        assert stat.S_IMODE(nested.stat().st_mode) == 0o755
+        assert stat.S_IMODE(nested.parent.stat().st_mode) == 0o755
+    else:
+        ensure_safe_parent_dir(nested)
+        assert nested.is_dir()
+
+    # FileExistsError race during os.mkdir re-verifies without chmodding
+    raced_dir = tmp_path / "raced_parent"
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path, mode=0o777):
+        real_mkdir(path, mode)
+        raise FileExistsError(errno.EEXIST, "already exists", str(path))
+
+    monkeypatch.setattr(fs_safety.os, "mkdir", racing_mkdir)
+    ensure_safe_parent_dir(raced_dir)
+    assert raced_dir.is_dir()
+
+
+def test_ensure_safe_parent_dir_rejects_non_dir_symlinks_and_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("not a dir", encoding="utf-8")
+
+    with pytest.raises(NotADirectoryError):
+        ensure_safe_parent_dir(blocker)
+
+    with pytest.raises(NotADirectoryError):
+        ensure_safe_parent_dir(blocker / "nested")
+
+    real_dir = tmp_path / "real"
+    (real_dir / "existing").mkdir(parents=True)
+    sym_dir = tmp_path / "sym"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+
+    if sym_dir is not None:
+        for candidate in (sym_dir, sym_dir / "nested", sym_dir / "existing"):
+            with pytest.raises(OSError) as sym_exc:
+                ensure_safe_parent_dir(candidate)
+            assert sym_exc.value.errno == errno.ELOOP
+
+    # Symlinked parent appearing after reject_symlink_ancestors
+    sym_race_parent = tmp_path / "sym_race_parent"
+    sym_race_parent.mkdir()
+    monkeypatch.setattr(fs_safety, "reject_symlink_ancestors", lambda _p: None)
+    monkeypatch.setattr(fs_safety, "is_symlink_or_junction", lambda p: p == sym_race_parent)
+    with pytest.raises(OSError) as race_exc:
+        ensure_safe_parent_dir(sym_race_parent / "child")
+    assert race_exc.value.errno == errno.ELOOP
+    monkeypatch.undo()
+
+    # Mocked Windows junction detection on both target and ancestor
+    junction_dir = tmp_path / "junction_parent"
+    junction_child = junction_dir / "child"
+    junction_child.mkdir(parents=True)
+    monkeypatch.setattr(
+        Path,
+        "is_junction",
+        lambda self: self == junction_dir,
+        raising=False,
+    )
+    with pytest.raises(OSError) as j_exc:
+        ensure_safe_parent_dir(junction_dir)
+    assert j_exc.value.errno == errno.ELOOP
+
+    with pytest.raises(OSError) as j_child_exc:
+        ensure_safe_parent_dir(junction_child)
+    assert j_child_exc.value.errno == errno.ELOOP
+
+
+def test_ensure_safe_parent_dir_allows_macos_system_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from deskpet import fs_safety
+
+    real_target = tmp_path / "private_tmp"
+    real_target.mkdir()
+    sym_tmp = tmp_path / "tmp_link"
+    try:
+        os.symlink(real_target, sym_tmp, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    monkeypatch.setattr(fs_safety, "_is_allowed_system_symlink", lambda p: p == sym_tmp)
+    ensure_safe_parent_dir(sym_tmp)

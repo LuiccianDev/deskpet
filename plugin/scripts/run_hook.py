@@ -213,7 +213,7 @@ def _write_state(state_dir, event):
             prev = json.loads(prev_raw)
             if isinstance(prev, dict) and prev.get("petId"):
                 pet_id = str(prev["petId"])
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
     data = json.dumps(
         {
@@ -285,7 +285,7 @@ def main(argv=None):
             pass
         tok = (_read_reg(os.path.join(state_dir, "bridge.token"), 4096) or "").strip()
         auth = ""
-        if tok and "\r" not in tok and "\n" not in tok:
+        if tok and tok.isascii() and "\r" not in tok and "\n" not in tok:
             auth = f"Authorization: Bearer {tok}\r\n"
         body = json.dumps(event).encode("utf-8")
         hdrs = (
