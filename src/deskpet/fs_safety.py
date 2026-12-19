@@ -53,10 +53,18 @@ def reject_symlink_ancestors(path: Path) -> None:
             raise OSError(errno.ELOOP, "Refusing symlinked directory or ancestor", str(ancestor))
 
 
-def _verify_and_harden_existing_dir(path: Path, mode: int) -> None:
-    """Verify ``path`` is a non-symlink directory and enforce ``mode`` on POSIX."""
-    if is_symlink_or_junction(path):
+def _verify_and_harden_existing_dir(
+    path: Path,
+    mode: int = DEFAULT_PRIVATE_DIR_MODE,
+    *,
+    harden: bool = True,
+) -> None:
+    """Verify ``path`` is a non-symlink directory and optionally enforce ``mode`` on POSIX."""
+    allow_system_symlink = not harden and _is_allowed_system_symlink(path)
+    if is_symlink_or_junction(path) and not allow_system_symlink:
         raise OSError(errno.ELOOP, "Refusing symlinked directory", str(path))
+
+    target_path = path.resolve() if allow_system_symlink else path
 
     if os.name == "posix":
         flags = os.O_RDONLY
@@ -69,12 +77,12 @@ def _verify_and_harden_existing_dir(path: Path, mode: int) -> None:
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
 
-        fd = os.open(path, flags)
+        fd = os.open(target_path, flags)
         try:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise NotADirectoryError(errno.ENOTDIR, "Path is not a directory", str(path))
-            if stat.S_IMODE(st.st_mode) != mode:
+            if harden and stat.S_IMODE(st.st_mode) != mode:
                 if hasattr(os, "fchmod"):
                     os.fchmod(fd, mode)
                 else:  # pragma: no cover - exotic POSIX fallback
@@ -84,7 +92,7 @@ def _verify_and_harden_existing_dir(path: Path, mode: int) -> None:
                 os.close(fd)
         return
 
-    st = path.lstat()
+    st = target_path.lstat()
     if not stat.S_ISDIR(st.st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "Path is not a directory", str(path))
 
@@ -132,6 +140,37 @@ def ensure_private_dir(path: Path, *, mode: int = DEFAULT_PRIVATE_DIR_MODE) -> N
             _verify_and_harden_existing_dir(directory, mode)
         else:
             _verify_and_harden_existing_dir(directory, mode)
+
+
+def ensure_safe_parent_dir(path: Path) -> None:
+    """Ensure ``path`` is a non-symlink directory without modifying existing permissions."""
+    reject_symlink_ancestors(path)
+
+    if path.exists():
+        _verify_and_harden_existing_dir(path, harden=False)
+        return
+
+    missing: list[Path] = []
+    current = path
+    while not current.exists() and not is_symlink_or_junction(current):
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+    if is_symlink_or_junction(current) and not _is_allowed_system_symlink(current):
+        raise OSError(errno.ELOOP, "Refusing symlinked parent directory", str(current))
+    if current.exists() and not current.is_dir():
+        raise NotADirectoryError(errno.ENOTDIR, "Parent path is not a directory", str(current))
+
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory)
+        except FileExistsError:
+            _verify_and_harden_existing_dir(directory, harden=False)
+        else:
+            _verify_and_harden_existing_dir(directory, harden=False)
 
 
 def atomic_write_bytes(
