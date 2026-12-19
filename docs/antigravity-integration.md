@@ -27,6 +27,18 @@ The `logo` field in `plugin.json` must be a path relative to the plugin director
 
 To enable or inspect the plugin, open **Customizations** in Antigravity and restart Antigravity if `hooks.json` was added for the first time. Because `server.py` caches `index.html` in memory on startup, reload the Antigravity window (**Reload Window**) after re-running `deskpet install-plugin` to pick up sidecar UI changes.
 
+## Sidecar Panel
+
+The optional sidecar (`plugin/sidecars/deskpet/index.html`) provides a compact **Control** / **Stage** panel with:
+
+- A companion strip with cached pet thumbnails for quick selection.
+- A focus timer with 25/50-minute presets, reset/progress controls, and a completion chime toggle.
+- Quick tasks persisted locally, plus swap-able widgets for rearranging the panel.
+- A slash-command bar with timed reminders, timed bubbles, and command shortcuts.
+- Aurora/Glow/Solid backdrop modes with WebGL glow intensity and Antigravity theme synchronization.
+
+Launch and status polling are resilient: the UI retries `/api/config` after transient failures, uses visibility-aware adaptive `/api/status` polling, and detects when a launched desktop process exits or fails before reporting it as running. Sprite, variant, and thumbnail responses are served with stat-based ETags and `private, max-age=300` caching.
+
 ## Hook-to-State Mapping
 
 | Antigravity Hook | Condition | `deskpet` State | Pauses Autonomous Mood? |
@@ -49,6 +61,7 @@ To enable or inspect the plugin, open **Customizations** in Antigravity and rest
 | `DESKPET_DATA_DIR` | `~/.deskpet` | Directory where `state.json` is stored atomically. |
 | `DESKPET_PETS_DIR` | `./pets` or `_bundled/pets` | Pet packs directory read by the sidecar and desktop launcher. |
 | `DESKPET_THEME_FILE` | Platform Antigravity `app_storage.json` | Optional override path for Antigravity Appearance theme detection. |
+| `DESKPET_FRAME_ANCESTORS` | empty | Optional validated extra origins added to the sidecar CSP `frame-ancestors` allowlist. |
 | `ANTIGRAVITY_SIDECAR_WEB_PORT` | `47910` (fallback `PORT`) | Loopback port bound by `plugin/sidecars/deskpet/server.py`. |
 
 ## Theme Sync
@@ -61,9 +74,11 @@ To avoid a flash of default colors on first paint, `GET /` on the sidecar return
 
 | Surface | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| Sidecar | `GET /api/status` | Returns `desktopRunning`, `snapshot`, `theme`, and discovered `pets`. |
+| Sidecar | `GET /api/status` | Returns `desktopRunning`, `desktopLaunching`, `snapshot`, `theme`, and discovered `pets`. |
 | Sidecar | `GET /api/config` | Returns cell dimensions and `ANIMATIONS` timing metadata. |
-| Sidecar | `GET /api/sprite/<petId>` | Serves validated `spritesheet.webp` bytes for the selected pack. |
+| Sidecar | `GET /api/sprite/<petId>` | Serves validated `spritesheet.webp` bytes for the selected pack (ETag/304, `private, max-age=300`). |
+| Sidecar | `GET /api/thumb/<petId>` | Serves `thumb.webp` or generates/bounds a cached thumbnail with ETag/304 caching. |
+| Sidecar | `GET /api/variant/<petId>/<state>/<variantId>` | Serves a validated animated variant strip with ETag/304 caching. |
 | Sidecar | `POST /api/character` | Updates `state.json` and forwards `/character` to the desktop bridge. |
 | Sidecar | `POST /api/state` | Updates `state.json` and forwards `/event` to the desktop bridge. |
 | Sidecar | `POST /api/launch` | Launches `deskpet` silently (`pythonw.exe` + `CREATE_NO_WINDOW` on Windows) with a 3.0s cooldown. |
@@ -72,8 +87,11 @@ To avoid a flash of default colors on first paint, `GET /` on the sidecar return
 
 ## Security and Isolation
 
-- `BridgeServer` binds strictly to `127.0.0.1` with `allow_reuse_address = False` and rejects payloads larger than 16 KiB (`413`).
-- `deskpet hook` uses a 200 ms HTTP timeout and always returns exit code `0` so Antigravity never blocks when `deskpet` is closed.
+- `BridgeServer` binds strictly to `127.0.0.1` with `allow_reuse_address = False`, uses RFC 9112 framing with chunked-body validation, socket timeouts, and capped worker threads, and rejects payloads larger than 16 KiB (`413`) with bounded body draining (64 KiB) on early errors.
+- Mutating bridge endpoints require the per-session bearer token written to the user-only token file, and the bridge enforces strict exact-port `Host`/`Origin` (`http` only), `Sec-Fetch-Site`, and CSP/security headers (`X-Frame-Options: DENY`, `Content-Security-Policy`).
+- The sidecar binds only to `127.0.0.1` with `allow_reuse_address = False`, validates framing and bounded bodies, requires bearer tokens on `/api/*`, and enforces `Sec-Fetch-Site` plus loopback `Origin` matching `Host`'s port while allowing IDE loopback proxies and an explicit `frame-ancestors` allowlist (`DESKPET_FRAME_ANCESTORS` for extra validated origins).
+- Hooks decode stdin as UTF-8 with replacement, cap payloads at 2 MiB, sanitize mapped strings, use bounded state-lock and HTTP timeouts, and always exit `0` on transport or state errors so Antigravity never blocks when `deskpet` is closed.
+- Local file I/O (state, theme, tokens, manifests, pack assets, plugin staging, and converter exports) uses symlink/junction-safe bounded reads and atomic writes through `deskpet.fs_safety`.
 - No hook payload or status text is injected into the AI model prompt (zero context tokens).
 
 ## Uninstalling
