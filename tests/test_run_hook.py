@@ -245,8 +245,17 @@ def test_run_hook_times_out_and_skips_state_write_when_lock_held(
         assert snap.state == PetState.IDLE
         assert snap.pet_id == "neko-chan"
 
-        # In-process timing verifies lock wait is capped at 50 ms within the 200 ms budget.
+        # In-process timing verifies lock wait is capped at 50 ms within the 200 ms budget
+        # and only the remaining budget is passed to the loopback bridge connection.
         mod = _load_run_hook_module()
+        seen_timeouts: list[float] = []
+
+        def _fast_refuse(_addr, timeout=None):
+            if timeout is not None:
+                seen_timeouts.append(timeout)
+            raise ConnectionRefusedError("closed")
+
+        monkeypatch.setattr(mod.socket, "create_connection", _fast_refuse)
         monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
         monkeypatch.setattr(
             mod.sys,
@@ -258,6 +267,8 @@ def test_run_hook_times_out_and_skips_state_write_when_lock_held(
         elapsed = time.monotonic() - start
         assert rc == 0
         assert elapsed < 0.2
+        assert len(seen_timeouts) == 1
+        assert 0.0 < seen_timeouts[0] < mod.DEFAULT_HOOK_TIMEOUT_S
         snap_after = load_state_snapshot(state_path)
         assert snap_after is not None
         assert snap_after.state == PetState.IDLE
@@ -286,6 +297,21 @@ def test_run_hook_waits_for_lock_and_preserves_updated_pet_id(
         ),
     )
 
+    mod = _load_run_hook_module()
+    monkeypatch.setattr(mod, "MAX_HOOK_LOCK_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(mod, "DEFAULT_HOOK_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        mod.socket,
+        "create_connection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ConnectionRefusedError("closed")),
+    )
+    monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(
+        mod.sys,
+        "stdin",
+        io.StringIO('{"hook_event_name": "PreToolUse", "tool_name": "edit_file"}'),
+    )
+
     ctx = multiprocessing.get_context("spawn")
     ready = ctx.Event()
     writer = ctx.Process(
@@ -295,13 +321,6 @@ def test_run_hook_waits_for_lock_and_preserves_updated_pet_id(
     writer.start()
     try:
         assert ready.wait(timeout=5.0)
-        mod = _load_run_hook_module()
-        monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
-        monkeypatch.setattr(
-            mod.sys,
-            "stdin",
-            io.StringIO('{"hook_event_name": "PreToolUse", "tool_name": "edit_file"}'),
-        )
         assert mod.main(["--port", "1"]) == 0
     finally:
         writer.join(timeout=5.0)
