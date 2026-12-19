@@ -2431,6 +2431,428 @@ def test_sidecar_index_uses_visibility_aware_adaptive_polling(tmp_path: Path):
         thread.join(timeout=2)
 
 
+def test_sidecar_index_recovers_config_and_cancels_idle_timer_on_launch(tmp_path: Path):
+    import re
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for headless sidecar script regression tests")
+
+    mod = _load_sidecar_module()
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=Path(__file__).resolve().parents[1] / "pets",
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as resp:
+            html = resp.read().decode("utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+    script_match = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+    assert script_match is not None
+    script_path = tmp_path / "sidecar_script.js"
+    script_path.write_text(script_match.group(1), encoding="utf-8")
+
+    harness_path = tmp_path / "run_regression.js"
+    harness_path.write_text(
+        """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const scriptSrc = fs.readFileSync(process.argv[2], 'utf8');
+const unhandled = [];
+process.on('unhandledRejection', (err) => unhandled.push(err));
+
+const VALID_CONFIG = {
+  cellWidth: 192,
+  cellHeight: 208,
+  gridCols: 8,
+  states: {
+    idle: {label: 'Idle', row: 0, times: [400, 400]},
+    coding: {label: 'Coding', row: 1, times: [200, 200]},
+    review: {label: 'Review', row: 2, times: [250, 250]},
+  },
+};
+
+function makeClassList() {
+  const classes = new Set();
+  return {
+    add: (...c) => c.forEach((x) => classes.add(x)),
+    remove: (...c) => c.forEach((x) => classes.delete(x)),
+    contains: (c) => classes.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (classes.has(c)) {
+          classes.delete(c);
+          return false;
+        }
+        classes.add(c);
+        return true;
+      }
+      if (force) classes.add(c);
+      else classes.delete(c);
+      return Boolean(force);
+    },
+  };
+}
+
+function makeElement(tag, id = '') {
+  const drawCalls = [];
+  const children = [];
+  const listeners = {};
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    type: '',
+    value: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    width: 0,
+    height: 0,
+    dataset: {},
+    children,
+    classList: makeClassList(),
+    style: {setProperty() {}, removeProperty() {}},
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    append(...nodes) {
+      children.push(...nodes);
+    },
+    addEventListener(evt, fn) {
+      (listeners[evt] ||= []).push(fn);
+    },
+    setAttribute() {},
+    getBoundingClientRect() {
+      return {width: 300, height: 200};
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getContext(kind) {
+      if (kind === '2d') {
+        return {
+          clearRect() {},
+          drawImage(...args) {
+            drawCalls.push(args);
+          },
+          getImageData() {
+            return {data: new Uint8ClampedArray(16)};
+          },
+        };
+      }
+      return null;
+    },
+    _drawCalls: drawCalls,
+    _listeners: listeners,
+  };
+  Object.defineProperty(el, 'innerHTML', {
+    get() {
+      return '';
+    },
+    set(v) {
+      if (v === '') children.length = 0;
+    },
+  });
+  return el;
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function createHarness(fetchImpl) {
+  const byId = new Map();
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      byId.set(id, makeElement(id === 'pet' || id === 'bg-canvas' ? 'canvas' : 'div', id));
+    }
+    return byId.get(id);
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const clearedTimers = [];
+  let rafCallback = null;
+
+  class FakeImage {
+    constructor() {
+      this._src = '';
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.onload = null;
+      this.onerror = null;
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      this._src = val;
+      if (val) {
+        this.complete = true;
+        this.naturalWidth = 192;
+        this.naturalHeight = 208;
+        if (typeof this.onload === 'function') this.onload();
+      }
+    }
+  }
+
+  const storage = new Map();
+  const doc = {
+    hidden: false,
+    documentElement: makeElement('html'),
+    getElementById: getEl,
+    createElement: (tag) => makeElement(tag),
+    querySelectorAll(sel) {
+      if (sel === '[data-state]') {
+        return [
+          ...getEl('state-buttons').children,
+          ...getEl('action-buttons').children,
+        ].filter((el) => el.dataset && el.dataset.state);
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    Error,
+    TypeError,
+    Float32Array,
+    encodeURIComponent,
+    document: doc,
+    window: {devicePixelRatio: 1},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    Image: FakeImage,
+    ResizeObserver: class {
+      observe() {}
+    },
+    requestAnimationFrame(fn) {
+      rafCallback = fn;
+      return 1;
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, {id, fn, delay});
+      return id;
+    },
+    clearTimeout(id) {
+      clearedTimers.push(id);
+      timers.delete(id);
+    },
+    setInterval() {
+      return 999999;
+    },
+    clearInterval() {},
+    fetch: fetchImpl,
+  };
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(scriptSrc, ctx, {filename: 'index.html'});
+
+  return {
+    ctx,
+    getEl,
+    timers,
+    clearedTimers,
+    runRaf(ts) {
+      if (rafCallback) {
+        const cb = rafCallback;
+        rafCallback = null;
+        cb(ts);
+      }
+    },
+    getActivePollTimer() {
+      const active = Array.from(timers.values());
+      return active.length ? active[active.length - 1] : null;
+    },
+    async fireActivePollTimer() {
+      const t = this.getActivePollTimer();
+      assert.ok(t, 'Expected an active poll timer');
+      timers.delete(t.id);
+      t.fn();
+      await flushMicrotasks();
+    },
+  };
+}
+
+(async () => {
+  const statusRes = (state, message, updatedAt) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        desktopRunning: false,
+        desktopLaunching: false,
+        pets: [{id: 'amber', displayName: 'Amber'}],
+        snapshot: {petId: 'amber', state, message, agentBusy: false, updatedAt},
+      };
+    },
+  });
+
+  // 1. Network rejection recovery for /api/config
+  {
+    let configCalls = 0;
+    let statusCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls <= 2) {
+          throw new TypeError('fetch failed');
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        statusCalls += 1;
+        return statusRes('coding', 'Hi', 't1');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(unhandled.length, 0, 'No unhandled rejection on /api/config failure');
+    assert.equal(statusCalls, 1, 'pollStatus(true) runs after loadConfig() rejection');
+    assert.equal(configCalls, 2, 'pollStatus(true) retries loadConfig()');
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'idle');
+    assert.equal(h.getActivePollTimer().delay, 3000, 'Retries stay on POLL_ERROR_MS');
+
+    h.runRaf(16);
+    h.runRaf(32);
+    assert.equal(h.getEl('pet')._drawCalls.length, 0, 'Skips draw while states empty');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'coding');
+    assert.equal(h.getEl('state-buttons').children.length, 3);
+    assert.equal(h.getActivePollTimer().delay, 800, 'Returns to POLL_ACTIVE_MS');
+
+    h.runRaf(48);
+    assert.ok(h.getEl('pet')._drawCalls.length > 0, 'Draws immediately after recovery');
+  }
+
+  // 2. HTTP 503 and empty-states recovery for /api/config
+  {
+    let configCalls = 0;
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        configCalls += 1;
+        if (configCalls === 1) {
+          return {ok: false, status: 503, async json() { return {error: 'unavailable'}; }};
+        }
+        if (configCalls === 2) {
+          const emptyCfg = {cellWidth: 192, cellHeight: 208, gridCols: 8, states: {}};
+          return {ok: true, status: 200, async json() { return emptyCfg; }};
+        }
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('review', '', 't2');
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    assert.equal(vm.runInContext('configLoaded', h.ctx), false);
+    assert.equal(h.getActivePollTimer().delay, 3000, '503/empty stays on POLL_ERROR_MS');
+
+    await h.fireActivePollTimer();
+    assert.equal(configCalls, 3);
+    assert.equal(vm.runInContext('configLoaded', h.ctx), true);
+    assert.equal(vm.runInContext('currentState', h.ctx), 'review');
+    assert.equal(h.getActivePollTimer().delay, 800);
+  }
+
+  // 3. POST /api/launch cancels pending POLL_UNCHANGED_MS (2000ms) idle timer
+  {
+    const h = createHarness(async (url) => {
+      if (url === '/api/config') {
+        return {ok: true, status: 200, async json() { return VALID_CONFIG; }};
+      }
+      if (url === '/api/status') {
+        return statusRes('idle', '', 't3');
+      }
+      if (url === '/api/launch') {
+        return {ok: true, status: 200, async json() { return {ok: true, launched: true}; }};
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    await flushMicrotasks();
+    for (let i = 0; i < 3; i++) {
+      await h.fireActivePollTimer();
+    }
+    const idleTimer = h.getActivePollTimer();
+    assert.equal(idleTimer.delay, 2000, 'Expected POLL_UNCHANGED_MS (2000ms) idle timer');
+
+    await vm.runInContext("postMutation('/api/launch', {})", h.ctx);
+    await flushMicrotasks();
+
+    assert.ok(
+      h.clearedTimers.includes(idleTimer.id),
+      'POST /api/launch must cancel pending 2000ms idle poll timer'
+    );
+    const launchTimer = h.getActivePollTimer();
+    assert.ok(launchTimer, 'Expected launch poll timer to be scheduled');
+    assert.equal(launchTimer.delay, 180, 'Expected immediate POLL_LAUNCH_MS (180ms) poll timer');
+    assert.equal(vm.runInContext('desktopLaunching', h.ctx), true);
+  }
+
+  assert.equal(unhandled.length, 0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed node regression harness on temp files
+        [node, str(harness_path), str(script_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, (
+        f"Sidecar headless JS regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
 def test_sidecar_status_merges_live_bridge_health_and_default_snapshot(tmp_path: Path, monkeypatch):
     mod = _load_sidecar_module()
     monkeypatch.setattr(
