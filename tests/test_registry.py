@@ -488,9 +488,9 @@ def test_discover_pets_with_errors_isolates_per_pack_value_error(tmp_path: Path,
 def test_validate_pack_rejects_programmatic_nul_and_control_char_paths(tmp_path: Path):
     pet_dir = _write_pack(tmp_path, "evil")
 
-    # Programmatic PetPack with NUL byte in spritesheet_path and spritesheet_file
+    # Programmatic PetPack with NUL byte in spritesheet_path (valid spritesheet_file)
     nul_sprite_manifest = PetManifest("evil", "Evil", "bad", 2, "spritesheet\x00.webp")
-    nul_sprite_pack = PetPack(nul_sprite_manifest, pet_dir, pet_dir / "spritesheet\x00.webp")
+    nul_sprite_pack = PetPack(nul_sprite_manifest, pet_dir, pet_dir / "spritesheet.webp")
     sprite_errors = validate_pack(nul_sprite_pack, check_dimensions=False)
     assert any("control characters" in err for err in sprite_errors)
 
@@ -498,7 +498,9 @@ def test_validate_pack_rejects_programmatic_nul_and_control_char_paths(tmp_path:
     bad_file_manifest = PetManifest("evil", "Evil", "bad", 2, "spritesheet.webp")
     bad_file_pack = PetPack(bad_file_manifest, pet_dir, pet_dir / "spritesheet\x00.webp")
     file_errors = validate_pack(bad_file_pack, check_dimensions=False)
-    assert any("invalid spritesheet file" in err for err in file_errors)
+    assert any(
+        "invalid spritesheet file" in err and "control characters" in err for err in file_errors
+    )
 
     # Programmatic PetPack with NUL byte in variant path
     nul_var_manifest = PetManifest(
@@ -517,7 +519,9 @@ def test_validate_pack_rejects_programmatic_nul_and_control_char_paths(tmp_path:
     bad_root = Path(f"{pet_dir}\x00")
     bad_root_pack = PetPack(bad_file_manifest, bad_root, pet_dir / "spritesheet.webp")
     root_errors = validate_pack(bad_root_pack, check_dimensions=False)
-    assert any("invalid pack directory" in err for err in root_errors)
+    assert any(
+        "invalid pack directory" in err and "control characters" in err for err in root_errors
+    )
 
 
 def test_validate_pack_handles_value_error_from_resolve_and_lstat(tmp_path: Path, monkeypatch):
@@ -527,6 +531,16 @@ def test_validate_pack_handles_value_error_from_resolve_and_lstat(tmp_path: Path
 
     orig_resolve = Path.resolve
 
+    def failing_root_resolve(self: Path, strict: bool = False):
+        if self == pack.root_dir:
+            raise ValueError("simulated root resolve error")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", failing_root_resolve)
+    root_resolve_errors = validate_pack(pack, check_dimensions=False)
+    assert any("invalid pack directory" in err for err in root_resolve_errors)
+    monkeypatch.undo()
+
     def failing_resolve(self: Path, strict: bool = False):
         if self == target_candidate:
             raise ValueError("simulated resolve error")
@@ -535,6 +549,19 @@ def test_validate_pack_handles_value_error_from_resolve_and_lstat(tmp_path: Path
     monkeypatch.setattr(Path, "resolve", failing_resolve)
     resolve_errors = validate_pack(pack, check_dimensions=False)
     assert any("invalid spritesheet path" in err for err in resolve_errors)
+    monkeypatch.undo()
+
+    alt_sprite = pack.root_dir / "alt.webp"
+    alt_pack = PetPack(pack.manifest, pack.root_dir, alt_sprite)
+
+    def failing_sprite_file_resolve(self: Path, strict: bool = False):
+        if self == alt_sprite:
+            raise ValueError("simulated spritesheet file resolve error")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", failing_sprite_file_resolve)
+    sprite_file_errors = validate_pack(alt_pack, check_dimensions=False)
+    assert any("invalid spritesheet file" in err for err in sprite_file_errors)
     monkeypatch.undo()
 
     orig_lstat = Path.lstat

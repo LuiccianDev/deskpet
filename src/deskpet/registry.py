@@ -179,6 +179,13 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
     """Return human-readable validation errors for a pet pack, or [] when valid."""
     errors: list[str] = []
+    if has_control_chars(str(pack.root_dir)):
+        errors.append(
+            f"{pack.manifest.id}: invalid pack directory {str(pack.root_dir)!r} "
+            "(must not contain control characters)"
+        )
+        return errors
+
     if _is_symlink_or_junction(pack.root_dir):
         errors.append(f"{pack.manifest.id}: pack directory {pack.root_dir} must not be a symlink")
         return errors
@@ -187,6 +194,13 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         root = pack.root_dir.resolve()
     except (OSError, ValueError) as exc:
         errors.append(f"{pack.manifest.id}: invalid pack directory {pack.root_dir} ({exc})")
+        return errors
+
+    if has_control_chars(str(pack.spritesheet_file)):
+        errors.append(
+            f"{pack.manifest.id}: invalid spritesheet file {str(pack.spritesheet_file)!r} "
+            "(must not contain control characters)"
+        )
         return errors
 
     if _is_symlink_or_junction(pack.spritesheet_file):
