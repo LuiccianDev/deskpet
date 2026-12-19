@@ -1,3 +1,6 @@
+import errno
+import io
+import os
 from collections import deque
 from pathlib import Path
 
@@ -476,11 +479,12 @@ def test_convert_sheet_webp_method_and_deterministic_order(
     Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
     out = tmp_path / f"out_{webp_method}"
 
-    recorded_methods: list[tuple[Path, int | None]] = []
+    recorded_methods: list[int | None] = []
     orig_save = Image.Image.save
 
     def spy_save(self, fp, format=None, **params):
-        recorded_methods.append((Path(fp), params.get("method")))
+        assert isinstance(fp, io.BytesIO)
+        recorded_methods.append(params.get("method"))
         return orig_save(self, fp, format=format, **params)
 
     monkeypatch.setattr(Image.Image, "save", spy_save)
@@ -492,7 +496,7 @@ def test_convert_sheet_webp_method_and_deterministic_order(
     ]
     assert outputs == expected
     assert len(recorded_methods) == 10
-    assert all(method == webp_method for _, method in recorded_methods)
+    assert all(method == webp_method for method in recorded_methods)
     for path in outputs:
         assert path.is_file()
 
@@ -534,11 +538,12 @@ def test_assemble_v2_pack_forwards_webp_method_and_preserves_order(
     strip.save(ref_dir / "01_idle_abcdef.png", format="PNG")
     strip.save(ref_dir / "07_coding_v2_abcdef.png", format="PNG")
 
-    recorded_methods: list[tuple[Path, int | None]] = []
+    recorded_methods: list[int | None] = []
     orig_save = Image.Image.save
 
     def spy_save(self, fp, format=None, **params):
-        recorded_methods.append((Path(fp), params.get("method")))
+        assert isinstance(fp, io.BytesIO)
+        recorded_methods.append(params.get("method"))
         return orig_save(self, fp, format=format, **params)
 
     monkeypatch.setattr(Image.Image, "save", spy_save)
@@ -558,7 +563,7 @@ def test_assemble_v2_pack_forwards_webp_method_and_preserves_order(
         out_dir / "pet.json",
     ]
     assert len(recorded_methods) == 2
-    assert all(method == webp_method for _, method in recorded_methods)
+    assert all(method == webp_method for method in recorded_methods)
 
 
 def test_convert_sheet_rejects_missing_and_directory_input(tmp_path: Path):
@@ -696,14 +701,220 @@ def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
     Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
     out = tmp_path / "out"
 
-    orig_save = Image.Image.save
+    orig_write = spritesheet.atomic_write_bytes
 
-    def failing_save(self, fp, format=None, **params):
-        if Path(fp).name == "idle.webp":
+    def failing_write(path: Path, content: bytes, **kwargs):
+        if path.name == "idle.webp":
             raise OSError("disk full")
-        return orig_save(self, fp, format=format, **params)
+        return orig_write(path, content, **kwargs)
 
-    monkeypatch.setattr(Image.Image, "save", failing_save)
+    monkeypatch.setattr(spritesheet, "atomic_write_bytes", failing_write)
 
     with pytest.raises(OSError, match="disk full"):
         convert_sheet(src, out, bg_mode="white", no_upscale=True)
+
+
+def _symlink_or_skip(target: Path, link_path: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        os.symlink(target, link_path, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+
+def _make_v2_ref_dir(tmp_path: Path) -> Path:
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir(exist_ok=True)
+    strip = Image.new("RGB", (200, 100), (0, 255, 0))
+    for y in range(20, 85):
+        for x in range(30, 90):
+            strip.putpixel((x, y), (220, 120, 90))
+    strip.save(ref_dir / "01_idle_abcdef.png", format="PNG")
+    strip.save(ref_dir / "07_coding_v2_abcdef.png", format="PNG")
+    return ref_dir
+
+
+def test_convert_sheet_rejects_symlinked_out_dir_and_ancestor(tmp_path: Path):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_out"
+    _symlink_or_skip(real_dir, sym_dir, target_is_directory=True)
+
+    with pytest.raises(OSError) as exc_info:
+        convert_sheet(src, sym_dir, bg_mode="white", no_upscale=True)
+    assert exc_info.value.errno == errno.ELOOP
+    assert list(real_dir.iterdir()) == []
+
+    nested_out = sym_dir / "nested"
+    with pytest.raises(OSError) as exc_info:
+        convert_sheet(src, nested_out, bg_mode="white", no_upscale=True)
+    assert exc_info.value.errno == errno.ELOOP
+    assert not (real_dir / "nested").exists()
+
+    broken_sym = tmp_path / "broken_out"
+    _symlink_or_skip(tmp_path / "nonexistent_target", broken_sym, target_is_directory=True)
+    with pytest.raises(OSError) as exc_info:
+        convert_sheet(src, broken_sym, bg_mode="white", no_upscale=True)
+    assert exc_info.value.errno == errno.ELOOP
+
+
+@pytest.mark.parametrize("target_name", ["spritesheet.webp", "idle.webp"])
+def test_convert_sheet_rejects_symlinked_output_webp(tmp_path: Path, target_name: str):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("do-not-overwrite", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _symlink_or_skip(sentinel, out_dir / target_name)
+
+    with pytest.raises(OSError) as exc_info:
+        convert_sheet(src, out_dir, bg_mode="white", no_upscale=True)
+    assert exc_info.value.errno == errno.ELOOP
+    assert sentinel.read_text(encoding="utf-8") == "do-not-overwrite"
+    assert [p.name for p in out_dir.iterdir()] == [target_name]
+
+
+def test_convert_sheet_rejects_directory_collision_at_output_file(tmp_path: Path):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+
+    out_dir = tmp_path / "out"
+    (out_dir / "idle.webp").mkdir(parents=True)
+
+    with pytest.raises(IsADirectoryError):
+        convert_sheet(src, out_dir, bg_mode="white", no_upscale=True)
+    assert not (out_dir / "spritesheet.webp").exists()
+
+
+def test_assemble_v2_pack_rejects_symlinked_out_dir_ancestor_and_variants(tmp_path: Path):
+    ref_dir = _make_v2_ref_dir(tmp_path)
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_out"
+    _symlink_or_skip(real_dir, sym_dir, target_is_directory=True)
+
+    with pytest.raises(OSError) as exc_info:
+        assemble_v2_pack(
+            ref_dir,
+            sym_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert exc_info.value.errno == errno.ELOOP
+    assert list(real_dir.iterdir()) == []
+
+    with pytest.raises(OSError) as exc_info:
+        assemble_v2_pack(
+            ref_dir,
+            sym_dir / "pack",
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert exc_info.value.errno == errno.ELOOP
+    assert not (real_dir / "pack").exists()
+
+    out_with_sym_variants = tmp_path / "out_sym_variants"
+    out_with_sym_variants.mkdir()
+    external_variants = tmp_path / "external_variants"
+    external_variants.mkdir()
+    _symlink_or_skip(
+        external_variants, out_with_sym_variants / "variants", target_is_directory=True
+    )
+
+    with pytest.raises(OSError) as exc_info:
+        assemble_v2_pack(
+            ref_dir,
+            out_with_sym_variants,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert exc_info.value.errno == errno.ELOOP
+    assert list(external_variants.iterdir()) == []
+    assert not (out_with_sym_variants / "spritesheet.webp").exists()
+    assert not (out_with_sym_variants / "pet.json").exists()
+
+    out_with_file_variants = tmp_path / "out_file_variants"
+    out_with_file_variants.mkdir()
+    (out_with_file_variants / "variants").write_text("not-a-dir", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        assemble_v2_pack(
+            ref_dir,
+            out_with_file_variants,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert (out_with_file_variants / "variants").read_text(encoding="utf-8") == "not-a-dir"
+    assert not (out_with_file_variants / "spritesheet.webp").exists()
+
+
+@pytest.mark.parametrize(
+    "rel_target",
+    [
+        Path("variants/coding_v2.webp"),
+        Path("spritesheet.webp"),
+        Path("pet.json"),
+    ],
+)
+def test_assemble_v2_pack_rejects_symlinked_output_files(tmp_path: Path, rel_target: Path):
+    ref_dir = _make_v2_ref_dir(tmp_path)
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("untouched", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    dst = out_dir / rel_target
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _symlink_or_skip(sentinel, dst)
+
+    with pytest.raises(OSError) as exc_info:
+        assemble_v2_pack(
+            ref_dir,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    assert exc_info.value.errno == errno.ELOOP
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+    if rel_target != Path("spritesheet.webp"):
+        assert not (out_dir / "spritesheet.webp").exists()
+    if rel_target != Path("pet.json"):
+        assert not (out_dir / "pet.json").exists()
+
+
+@pytest.mark.parametrize(
+    "rel_target",
+    [
+        Path("variants/coding_v2.webp"),
+        Path("spritesheet.webp"),
+        Path("pet.json"),
+    ],
+)
+def test_assemble_v2_pack_rejects_directory_collision_at_output_files(
+    tmp_path: Path, rel_target: Path
+):
+    ref_dir = _make_v2_ref_dir(tmp_path)
+    out_dir = tmp_path / "out"
+    (out_dir / rel_target).mkdir(parents=True)
+
+    with pytest.raises(IsADirectoryError):
+        assemble_v2_pack(
+            ref_dir,
+            out_dir,
+            pet_id="test",
+            display_name="Test",
+            description="Test pet",
+        )
+    if rel_target != Path("spritesheet.webp"):
+        assert not (out_dir / "spritesheet.webp").exists()
+    if rel_target != Path("pet.json"):
+        assert not (out_dir / "pet.json").exists()

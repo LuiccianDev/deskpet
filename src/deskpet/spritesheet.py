@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -13,6 +15,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageEnhance
 
+from deskpet.fs_safety import (
+    atomic_write_bytes,
+    atomic_write_text,
+    ensure_private_dir,
+    is_symlink_or_junction,
+    reject_symlink_ancestors,
+)
 from deskpet.models import (
     ANIMATIONS,
     ATLAS_HEIGHT,
@@ -162,8 +171,52 @@ def _validate_webp_method(webp_method: int) -> int:
     return webp_method
 
 
+def _preflight_output_paths(
+    out_dir: Path,
+    planned_rel_paths: Iterable[Path],
+    managed_subdirs: Iterable[Path] = (),
+) -> None:
+    """Reject symlinked/junctioned output ancestors, directories, or target files."""
+    reject_symlink_ancestors(out_dir)
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+
+    checked_dirs: set[Path] = set()
+
+    def _check_subdir(path: Path) -> None:
+        if path in checked_dirs:
+            return
+        checked_dirs.add(path)
+        if is_symlink_or_junction(path):
+            raise OSError(errno.ELOOP, "Refusing symlinked output directory", str(path))
+        if path.exists() and not path.is_dir():
+            raise NotADirectoryError(
+                errno.ENOTDIR, "Output directory path is not a directory", str(path)
+            )
+
+    for subdir in managed_subdirs:
+        current = out_dir
+        for part in subdir.parts:
+            current = current / part
+            _check_subdir(current)
+
+    for rel_path in planned_rel_paths:
+        current = out_dir
+        for part in rel_path.parts[:-1]:
+            current = current / part
+            _check_subdir(current)
+
+        dst_file = out_dir / rel_path
+        if is_symlink_or_junction(dst_file):
+            raise OSError(errno.ELOOP, "Refusing symlinked output file", str(dst_file))
+        if dst_file.exists() and dst_file.is_dir():
+            raise IsADirectoryError(errno.EISDIR, "Output file path is a directory", str(dst_file))
+
+
 def _save_webp_image(img: Image.Image, path: Path, *, method: int) -> Path:
-    img.save(path, format="WEBP", lossless=True, method=method)
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", lossless=True, method=method)
+    atomic_write_bytes(path, buf.getvalue())
     return path
 
 
@@ -174,8 +227,9 @@ def _save_animated_webp(
     duration: list[int],
     method: int,
 ) -> Path:
+    buf = io.BytesIO()
     frames[0].save(
-        path,
+        buf,
         format="WEBP",
         save_all=True,
         append_images=frames[1:],
@@ -185,6 +239,7 @@ def _save_animated_webp(
         lossless=True,
         method=method,
     )
+    atomic_write_bytes(path, buf.getvalue())
     return path
 
 
@@ -214,8 +269,6 @@ def convert_sheet(
         raise ValueError(f"Input spritesheet not found: {input_path}")
     if not input_path.is_file():
         raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
-    if out_dir.exists() and not out_dir.is_dir():
-        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:
         img = source.convert("RGBA")
 
@@ -226,7 +279,11 @@ def convert_sheet(
         )
 
     bg_rgb = detect_bg_color(img, bg_mode)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    planned_rel_paths = [Path("spritesheet.webp")] + [
+        Path(f"{ANIMATION_FILENAMES[state]}.webp") for state in ANIMATIONS
+    ]
+    _preflight_output_paths(out_dir, planned_rel_paths)
+    ensure_private_dir(out_dir)
 
     native_w = max(1, round(img.width / GRID_COLS))
     native_h = max(1, round(img.height / GRID_ROWS))
@@ -529,14 +586,26 @@ def assemble_v2_pack(
 
     if not extracted:
         raise ValueError(f"No valid animation strip frames found in {ref_dir}")
-    if out_dir.exists() and not out_dir.is_dir():
-        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+
+    planned_rel_paths: list[Path] = []
+    for state in ANIMATIONS:
+        src_state = PetState.RUNNING_RIGHT if state == PetState.RUNNING_LEFT else state
+        versions = grouped.get(src_state, {})
+        for ver in sorted(v for v in versions if v != "v1"):
+            if extracted.get((src_state, ver), []):
+                planned_rel_paths.append(Path(f"variants/{state.value}_{ver}.webp"))
+    planned_rel_paths.extend([Path("spritesheet.webp"), Path("pet.json")])
+    _preflight_output_paths(
+        out_dir,
+        planned_rel_paths,
+        managed_subdirs=[Path("variants")],
+    )
 
     base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     variants_dir = out_dir / "variants"
-    variants_dir.mkdir(exist_ok=True)
+    ensure_private_dir(variants_dir)
 
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     save_jobs: list[Callable[[], Path]] = []
@@ -607,6 +676,10 @@ def assemble_v2_pack(
         manifest_payload["variants"] = variants_meta
 
     manifest_path = out_dir / "pet.json"
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(
+        manifest_path,
+        json.dumps(manifest_payload, indent=2) + "\n",
+        encoding="utf-8",
+    )
     written.append(manifest_path)
     return written
