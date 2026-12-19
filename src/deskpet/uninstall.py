@@ -75,7 +75,7 @@ def verify_plugin_ownership(target_dir: Path) -> str | None:
         data = json.loads(raw_text)
     except FileNotFoundError:
         return f"Refusing to remove {target_dir}: missing deskpet plugin.json"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return f"Refusing to remove {target_dir}: unreadable plugin.json ({exc})"
     if not isinstance(data, dict) or data.get("name") != "deskpet":
         return f"Refusing to remove {target_dir}: plugin.json is not owned by deskpet"
@@ -100,9 +100,23 @@ def _add_owner_write_bit(path: Path | str) -> None:
     if stat.S_ISLNK(st.st_mode):
         return
     current_mode = stat.S_IMODE(st.st_mode)
-    new_mode = current_mode | stat.S_IWUSR
+    extra_bits = (
+        stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR if stat.S_ISDIR(st.st_mode) else stat.S_IWUSR
+    )
+    new_mode = current_mode | extra_bits
     if new_mode != current_mode:
         os.chmod(p, new_mode)
+
+
+def _restore_parent_dir_perms(path: Path, resolved_root: Path | None) -> None:
+    if resolved_root is None:
+        return
+    parent = path.parent
+    if is_symlink_or_junction(parent):
+        return
+    if not parent.resolve().is_relative_to(resolved_root):
+        return
+    _add_owner_write_bit(parent)
 
 
 def _clear_readonly(func, path: str, exc: BaseException) -> None:
@@ -117,15 +131,27 @@ def _clear_readonly(func, path: str, exc: BaseException) -> None:
     func(path)
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _unlink_nested_symlinks(root: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    _add_owner_write_bit(root)
+    for dirpath, dirnames, filenames in os.walk(
+        root,
+        topdown=True,
+        followlinks=False,
+        onerror=_raise_walk_error,
+    ):
         current = Path(dirpath)
+        _add_owner_write_bit(current)
         kept_dirs: list[str] = []
         for dname in dirnames:
             candidate = current / dname
             if is_symlink_or_junction(candidate):
                 _unlink_symlink_or_junction(candidate)
             else:
+                _add_owner_write_bit(candidate)
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
         for fname in filenames:
@@ -146,6 +172,14 @@ def _remove_file_with_retry(
         try:
             _unlink_symlink_or_junction(path)
             removed.append(path)
+        except PermissionError:
+            with contextlib.suppress(OSError):
+                _restore_parent_dir_perms(path, resolved_root)
+            try:
+                _unlink_symlink_or_junction(path)
+                removed.append(path)
+            except OSError as retry_exc:
+                skipped.append((path, str(retry_exc)))
         except OSError as exc:
             skipped.append((path, str(exc)))
         return
@@ -163,6 +197,8 @@ def _remove_file_with_retry(
             last_exc = exc
             with contextlib.suppress(OSError):
                 _add_owner_write_bit(path)
+            with contextlib.suppress(OSError):
+                _restore_parent_dir_perms(path, resolved_root)
             try:
                 path.unlink()
                 removed.append(path)
@@ -190,6 +226,14 @@ def _remove_tree_with_retry(
         try:
             _unlink_symlink_or_junction(path)
             removed.append(path)
+        except PermissionError:
+            with contextlib.suppress(OSError):
+                _restore_parent_dir_perms(path, resolved_root)
+            try:
+                _unlink_symlink_or_junction(path)
+                removed.append(path)
+            except OSError as retry_exc:
+                skipped.append((path, str(retry_exc)))
         except OSError as exc:
             skipped.append((path, str(exc)))
         return
@@ -197,10 +241,10 @@ def _remove_tree_with_retry(
         skipped.append((path, "Directory escapes target plugin directory"))
         return
 
-    _unlink_nested_symlinks(path)
     last_exc: OSError | None = None
     for attempt in range(_RETRY_ATTEMPTS):
         try:
+            _unlink_nested_symlinks(path)
             shutil.rmtree(path, onexc=_clear_readonly)
             removed.append(path)
             return

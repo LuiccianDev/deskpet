@@ -279,3 +279,10 @@ def test_load_ide_theme_skips_non_string_and_blank_preset_values(tmp_path: Path)
         encoding="utf-8",
     )
     assert load_ide_theme(storage_all_bad) == DEFAULT_THEME
+
+
+def test_load_ide_theme_falls_back_on_deeply_nested_json(tmp_path: Path):
+    clear_theme_cache()
+    nested = tmp_path / "nested.json"
+    nested.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+    assert load_ide_theme(nested) == DEFAULT_THEME
