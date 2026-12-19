@@ -1317,4 +1317,3 @@ def test_assemble_v2_pack_propagates_worker_error_and_restores_max_pixels_on_bom
             description="Bomb",
         )
     assert Image.MAX_IMAGE_PIXELS == 5_000
-

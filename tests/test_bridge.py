@@ -1547,6 +1547,39 @@ def test_bridge_read_json_object_and_probe_bridge_handle_deeply_nested_json(
         srv.close()
 
 
+def _in_memory_http_request(http_server, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    """Dispatch raw HTTP bytes directly to the server's handler without loopback WFP proxies."""
+    import io
+
+    class _MemorySocket:
+        def __init__(self, data: bytes) -> None:
+            self._rb = io.BytesIO(data)
+            self._wb = io.BytesIO()
+
+        def makefile(self, mode: str, _buffering: int = -1):
+            return self._rb if "r" in mode else self._wb
+
+        def setsockopt(self, *args, **kwargs) -> None:
+            return None
+
+        def settimeout(self, _timeout: float | None) -> None:
+            return None
+
+        def sendall(self, data: bytes) -> None:
+            self._wb.write(data)
+
+    sock = _MemorySocket(raw)
+    http_server.RequestHandlerClass(sock, ("127.0.0.1", 0), http_server)
+    response = sock._wb.getvalue()
+    header_blob, _, body = response.partition(b"\r\n\r\n")
+    lines = header_blob.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
 
 
 def test_bridge_rejects_duplicate_security_and_framing_headers(tmp_path: Path):
@@ -1560,8 +1593,16 @@ def test_bridge_rejects_duplicate_security_and_framing_headers(tmp_path: Path):
     assert server.start() is True
     try:
         assert server.token is not None
+        assert server._server is not None
         body = b'{"state":"coding","message":"hi"}'
         host = f"127.0.0.1:{server.port}"
+
+        def _dispatch(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+            # Some local Windows HTTP filters strip duplicate Host lines on loopback TCP;
+            # exercise the real handler directly for duplicate Host while keeping TCP for the rest.
+            if raw.count(b"\r\nHost:") > 1:
+                return _in_memory_http_request(server._server, raw)
+            return _raw_http_request(server.port, raw)
 
         duplicate_get_cases = [
             f"Host: {host}\r\nHost: evil.example\r\n",
@@ -1575,8 +1616,7 @@ def test_bridge_rejects_duplicate_security_and_framing_headers(tmp_path: Path):
             f"Host: {host}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n",
         ]
         for extra_headers in duplicate_get_cases:
-            status, headers, resp_body = _raw_http_request(
-                server.port,
+            status, headers, resp_body = _dispatch(
                 f"GET /health HTTP/1.1\r\n{extra_headers}Connection: keep-alive\r\n\r\n".encode(
                     "ascii"
                 ),
@@ -1623,8 +1663,7 @@ def test_bridge_rejects_duplicate_security_and_framing_headers(tmp_path: Path):
             ),
         ]
         for extra_headers in duplicate_post_cases:
-            status, headers, resp_body = _raw_http_request(
-                server.port,
+            status, headers, resp_body = _dispatch(
                 (
                     f"POST /event HTTP/1.1\r\n"
                     f"{extra_headers}"

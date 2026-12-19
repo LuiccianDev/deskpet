@@ -1046,4 +1046,3 @@ def test_post_loopback_event_returns_early_on_non_positive_timeout():
         assert not accepted.is_set()
     finally:
         close_server()
-

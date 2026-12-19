@@ -3490,8 +3490,42 @@ def test_sidecar_launch_probes_bridge_once_per_launch(tmp_path: Path, monkeypatc
 
 
 def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
+    import io
     import socket
     import time
+
+    def _parse_response(response: bytes) -> tuple[int, dict[str, str], bytes]:
+        header_blob, _, body = response.partition(b"\r\n\r\n")
+        lines = header_blob.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return status, headers, body
+
+    def _in_memory_request(http_server, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        class _MemorySocket:
+            def __init__(self, data: bytes) -> None:
+                self._rb = io.BytesIO(data)
+                self._wb = io.BytesIO()
+
+            def makefile(self, mode: str, _buffering: int = -1):
+                return self._rb if "r" in mode else self._wb
+
+            def setsockopt(self, *args, **kwargs) -> None:
+                return None
+
+            def settimeout(self, _timeout: float | None) -> None:
+                return None
+
+            def sendall(self, data: bytes) -> None:
+                self._wb.write(data)
+
+        sock = _MemorySocket(raw)
+        http_server.RequestHandlerClass(sock, ("127.0.0.1", 0), http_server)
+        return _parse_response(sock._wb.getvalue())
 
     def _raw_request(port: int, raw: bytes) -> tuple[int, dict[str, str], bytes]:
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
@@ -3503,16 +3537,7 @@ def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
                 if not chunk:
                     break
                 chunks.append(chunk)
-        response = b"".join(chunks)
-        header_blob, _, body = response.partition(b"\r\n\r\n")
-        lines = header_blob.decode("iso-8859-1").split("\r\n")
-        status = int(lines[0].split(" ", 2)[1])
-        headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-        return status, headers, body
+        return _parse_response(b"".join(chunks))
 
     mod = _load_sidecar_module()
     state_file = tmp_path / "state.json"
@@ -3531,6 +3556,11 @@ def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
         host = f"127.0.0.1:{proxy_port}"
         body = b'{"state":"coding","message":"hi"}'
 
+        def _dispatch(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+            if raw.count(b"\r\nHost:") > 1:
+                return _in_memory_request(srv, raw)
+            return _raw_request(port, raw)
+
         # 1) Duplicate Host/Origin/Sec-Fetch-Site/Authorization/Content-Type -> 400 + close
         duplicate_cases = [
             f"Host: {host}\r\nHost: 127.0.0.1:{port}\r\n",
@@ -3541,8 +3571,7 @@ def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
         ]
         for extra in duplicate_cases:
             for target in ("/", "/api/status"):
-                status, headers, resp_body = _raw_request(
-                    port,
+                status, headers, resp_body = _dispatch(
                     f"GET {target} HTTP/1.1\r\n{extra}Connection: keep-alive\r\n\r\n".encode(
                         "ascii"
                     ),
@@ -3551,8 +3580,7 @@ def test_sidecar_enforces_rfc9112_framing_and_single_headers(tmp_path: Path):
                 assert headers.get("connection") == "close"
                 assert "error" in json.loads(resp_body.decode("utf-8"))
 
-            status, headers, resp_body = _raw_request(
-                port,
+            status, headers, resp_body = _dispatch(
                 (
                     f"POST /api/state HTTP/1.1\r\n"
                     f"{extra}"

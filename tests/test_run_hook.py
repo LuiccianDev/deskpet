@@ -605,7 +605,6 @@ def test_run_hook_write_state_loops_on_partial_os_write_and_cleans_up_on_zero_wr
     assert not (zero_dir / "state.json").exists()
 
 
-
 def _start_tcp_responder(handler):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
@@ -736,4 +735,3 @@ def test_run_hook_main_posts_to_live_bridge_with_bearer_token(
         assert snap.state == PetState.CODING
     finally:
         server.stop()
-
