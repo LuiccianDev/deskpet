@@ -75,7 +75,7 @@ def verify_plugin_ownership(target_dir: Path) -> str | None:
         data = json.loads(raw_text)
     except FileNotFoundError:
         return f"Refusing to remove {target_dir}: missing deskpet plugin.json"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return f"Refusing to remove {target_dir}: unreadable plugin.json ({exc})"
     if not isinstance(data, dict) or data.get("name") != "deskpet":
         return f"Refusing to remove {target_dir}: plugin.json is not owned by deskpet"

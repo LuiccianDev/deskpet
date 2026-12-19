@@ -180,7 +180,7 @@ def load_manifest(manifest_path: Path) -> PetManifest:
 
     try:
         raw = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ManifestError(f"{manifest_path}: Invalid JSON ({exc})") from exc
 
     if not isinstance(raw, dict):

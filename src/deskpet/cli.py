@@ -99,7 +99,7 @@ def _format_hook_command(python_exe: str, script_path: Path, hook_port: int) -> 
 def _render_hook_config(raw_text: str, command: str) -> str:
     try:
         raw = json.loads(raw_text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"Invalid hooks.json: {exc}") from exc
 
     if not isinstance(raw, dict):
@@ -403,7 +403,10 @@ def _install_plugin(
             ):
                 if rel_path == sidecar_cfg_rel:
                     cfg_text, _ = read_regular_file_text(src_file, max_bytes=_MAX_PLUGIN_FILE_BYTES)
-                    cfg = json.loads(cfg_text)
+                    try:
+                        cfg = json.loads(cfg_text)
+                    except (ValueError, RecursionError) as exc:
+                        raise ValueError(f"Invalid sidecar.json: {exc}") from exc
                     if not isinstance(cfg, dict):
                         raise ValueError(
                             "Invalid sidecar.json: top-level JSON value must be an object."
@@ -433,7 +436,7 @@ def _install_plugin(
             [rel_path for rel_path, _ in staged_entries],
             managed_subdirs,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

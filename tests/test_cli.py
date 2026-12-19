@@ -436,3 +436,54 @@ def test_install_plugin_persists_deskpet_data_dir_in_sidecar_env(tmp_path: Path,
         (target_without_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
     )
     assert "DESKPET_DATA_DIR" not in sidecar_without_env["env"]
+
+
+def test_render_hook_config_and_install_plugin_reject_deeply_nested_json(tmp_path: Path, capsys):
+    from deskpet.cli import _install_plugin, _render_hook_config
+
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    with pytest.raises(ValueError, match="Invalid hooks.json"):
+        _render_hook_config(nested, "python -S run_hook.py --port 47890")
+
+    # Nested hooks.json during plugin installation exits 1 with concise stderr.
+    bad_hooks_src = tmp_path / "plugin_bad_hooks"
+    (bad_hooks_src / "scripts").mkdir(parents=True)
+    (bad_hooks_src / "plugin.json").write_text('{"name": "deskpet"}', encoding="utf-8")
+    (bad_hooks_src / "scripts" / "run_hook.py").write_text("print('ok')\n", encoding="utf-8")
+    (bad_hooks_src / "hooks.json").write_text(nested, encoding="utf-8")
+
+    rc_hooks = _install_plugin(
+        tmp_path / "target_bad_hooks",
+        include_sidecar=False,
+        hook_port=47890,
+        plugin_src=bad_hooks_src,
+    )
+    err_hooks = capsys.readouterr().err
+    assert rc_hooks == 1
+    assert err_hooks.startswith("Error: ")
+    assert "Traceback" not in err_hooks
+
+    # Nested sidecar.json during plugin installation exits 1 with concise stderr.
+    bad_sidecar_src = tmp_path / "plugin_bad_sidecar"
+    (bad_sidecar_src / "scripts").mkdir(parents=True)
+    (bad_sidecar_src / "sidecars" / "deskpet").mkdir(parents=True)
+    (bad_sidecar_src / "plugin.json").write_text('{"name": "deskpet"}', encoding="utf-8")
+    (bad_sidecar_src / "scripts" / "run_hook.py").write_text("print('ok')\n", encoding="utf-8")
+    (bad_sidecar_src / "hooks.json").write_text(
+        json.dumps({"deskpet": {"Stop": [{"command": "placeholder"}]}}),
+        encoding="utf-8",
+    )
+    (bad_sidecar_src / "sidecars" / "deskpet" / "sidecar.json").write_text(nested, encoding="utf-8")
+
+    rc_sidecar = _install_plugin(
+        tmp_path / "target_bad_sidecar",
+        include_sidecar=True,
+        hook_port=47890,
+        plugin_src=bad_sidecar_src,
+    )
+    err_sidecar = capsys.readouterr().err
+    assert rc_sidecar == 1
+    assert err_sidecar.startswith("Error: ")
+    assert "Traceback" not in err_sidecar

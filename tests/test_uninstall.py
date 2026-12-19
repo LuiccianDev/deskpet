@@ -615,3 +615,15 @@ def test_uninstall_stops_bridge_with_custom_state_file_independent_of_env(
         assert not plugin_dir.exists()
     finally:
         server.stop()
+
+
+def test_verify_plugin_ownership_rejects_deeply_nested_manifest(tmp_path: Path):
+    from deskpet.uninstall import verify_plugin_ownership
+
+    nested_dir = tmp_path / "nested_plugin"
+    nested_dir.mkdir()
+    (nested_dir / "plugin.json").write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+
+    reason = verify_plugin_ownership(nested_dir)
+    assert reason is not None
+    assert "unreadable plugin.json" in reason

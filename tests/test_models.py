@@ -352,3 +352,10 @@ def test_load_manifest_accepts_same_variant_id_across_different_states(tmp_path:
     manifest = load_manifest(path)
     assert manifest.variants["coding"][0].id == "v2"
     assert manifest.variants["review"][0].id == "v2"
+
+
+def test_load_manifest_rejects_deeply_nested_json(tmp_path: Path):
+    path = tmp_path / "pet.json"
+    path.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+    with pytest.raises(ManifestError, match="Invalid JSON"):
+        load_manifest(path)

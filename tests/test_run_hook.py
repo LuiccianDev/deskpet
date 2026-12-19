@@ -146,3 +146,84 @@ def test_run_hook_main_suppresses_exceptions_and_dunder_main_exits_zero(
     assert snap is not None
     assert snap.state == PetState.REVIEW
     assert snap.agent_busy is False
+
+
+def test_run_hook_recovers_from_deeply_nested_state_and_nested_stdin(tmp_path: Path):
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "state.json").write_text(nested, encoding="utf-8")
+
+    env = os.environ.copy()
+    env["DESKPET_DATA_DIR"] = str(data_dir)
+    proc = subprocess.run(
+        [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", "1"],
+        input=b'{"hook_event_name": "PreToolUse", "tool_name": "run_command"}',
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    snap = load_state_snapshot(data_dir / "state.json")
+    assert snap is not None
+    assert snap.pet_id == "ryu-chan"
+    assert snap.state == PetState.CODING
+
+    proc_nested_stdin = subprocess.run(
+        [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", "1"],
+        input=nested.encode("utf-8"),
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_nested_stdin.returncode == 0
+
+
+def test_run_hook_delivers_loopback_post_when_token_is_non_ascii(tmp_path: Path):
+    import socket
+    import threading
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "bridge.token").write_text("tok\u00e9n\n", encoding="utf-8")
+
+    captured: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                captured.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        env["DESKPET_DATA_DIR"] = str(data_dir)
+        proc = subprocess.run(
+            [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", str(port)],
+            input=b'{"hook_event_name": "Stop"}',
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0
+    assert len(captured) == 1
+    raw_req = captured[0].decode("ascii", errors="replace")
+    assert raw_req.startswith("POST /event HTTP/1.1\r\n")
+    assert "Authorization:" not in raw_req

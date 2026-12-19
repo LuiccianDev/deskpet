@@ -1463,3 +1463,71 @@ def test_probe_bridge_preserves_read_timeout_after_fast_connect(tmp_path: Path):
         assert health["petId"] == "amber"
     finally:
         server.stop()
+
+
+def test_bridge_read_json_object_and_probe_bridge_handle_deeply_nested_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import socket
+    import threading
+
+    from deskpet import bridge as bridge_mod
+
+    monkeypatch.setattr(bridge_mod, "MAX_REQUEST_BYTES", 32768)
+    monkeypatch.setattr(bridge_mod, "MAX_HEALTH_RESPONSE_BYTES", 32768)
+
+    nested = ("[" * 10000 + "]" * 10000).encode("utf-8")
+    assert len(nested) == 20000
+
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "service": "deskpet", "petId": "amber", "state": "idle"},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        req = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Authorization: Bearer {server.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(nested)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + nested
+        status, _, body = _raw_http_request(server.port, req)
+        assert status == 400
+        assert json.loads(body.decode("utf-8")) == {"error": "Invalid JSON"}
+    finally:
+        server.stop()
+
+    # probe_bridge should return None when /health responds with deeply nested JSON.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    fake_port = srv.getsockname()[1]
+
+    def _serve_nested_health() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                conn.recv(4096)
+                resp = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(nested)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + nested
+                conn.sendall(resp)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve_nested_health, daemon=True)
+    thread.start()
+    try:
+        assert probe_bridge(fake_port, timeout_s=1.0) is None
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
