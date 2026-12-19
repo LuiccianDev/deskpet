@@ -156,6 +156,24 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+def _stat_bounded_regular_file(path: Path, max_bytes: int = MAX_SPRITE_BYTES) -> os.stat_result:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    if is_symlink_or_junction(path):
+        raise ValueError("Asset must be a regular file")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+            raise ValueError("Asset must be a regular file") from exc
+        raise
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Asset must be a regular file")
+    if st.st_size > max_bytes:
+        raise _AssetTooLargeError(f"Asset exceeds {max_bytes} byte limit")
+    return st
+
+
 def _read_bounded_regular_file_with_stat(
     path: Path, max_bytes: int = MAX_SPRITE_BYTES
 ) -> tuple[bytes, os.stat_result]:
@@ -420,11 +438,33 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet sprite"})
                 return
-            raw_sprite = pack.root_dir.resolve() / pack.manifest.spritesheet_path
+            root = pack.root_dir.resolve()
+            raw_sprite = root / pack.manifest.spritesheet_path
+            sprite_file = raw_sprite.resolve()
+            if (
+                is_symlink_or_junction(raw_sprite)
+                or not sprite_file.is_relative_to(root)
+                or not sprite_file.is_file()
+            ):
+                self._send_json(404, {"error": "Sprite file not found"})
+                return
+            if_none_match = self.headers.get("If-None-Match")
             try:
+                if if_none_match:
+                    st = _stat_bounded_regular_file(raw_sprite, MAX_SPRITE_BYTES)
+                    etag = _weak_etag(st)
+                    if _etag_matches(if_none_match, etag):
+                        self._send_bytes(
+                            304,
+                            "image/webp",
+                            b"",
+                            cache_control=_SPRITE_CACHE_CONTROL,
+                            etag=etag,
+                        )
+                        return
                 sprite_bytes, st = _read_bounded_regular_file_with_stat(
                     raw_sprite, MAX_SPRITE_BYTES
                 )
@@ -442,15 +482,6 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": "Failed to read sprite"})
                 return
             etag = _weak_etag(st)
-            if _etag_matches(self.headers.get("If-None-Match"), etag):
-                self._send_bytes(
-                    304,
-                    "image/webp",
-                    b"",
-                    cache_control=_SPRITE_CACHE_CONTROL,
-                    etag=etag,
-                )
-                return
             self._send_bytes(
                 200,
                 "image/webp",
@@ -471,7 +502,7 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": error})
                 return
             pack = packs.get(pet_id)
-            if pack is None or validate_pack(pack, check_dimensions=False):
+            if pack is None:
                 self._send_json(404, {"error": "Unknown or invalid pet pack"})
                 return
             var = next(
@@ -491,7 +522,20 @@ class SidecarHandler(JsonHTTPHandler):
             ):
                 self._send_json(404, {"error": "Variant file not found"})
                 return
+            if_none_match = self.headers.get("If-None-Match")
             try:
+                if if_none_match:
+                    st = _stat_bounded_regular_file(raw_vfile, MAX_SPRITE_BYTES)
+                    etag = _weak_etag(st)
+                    if _etag_matches(if_none_match, etag):
+                        self._send_bytes(
+                            304,
+                            "image/webp",
+                            b"",
+                            cache_control=_SPRITE_CACHE_CONTROL,
+                            etag=etag,
+                        )
+                        return
                 variant_bytes, st = _read_bounded_regular_file_with_stat(
                     raw_vfile, MAX_SPRITE_BYTES
                 )
@@ -510,15 +554,6 @@ class SidecarHandler(JsonHTTPHandler):
                 self._send_json(500, {"error": "Failed to read variant"})
                 return
             etag = _weak_etag(st)
-            if _etag_matches(self.headers.get("If-None-Match"), etag):
-                self._send_bytes(
-                    304,
-                    "image/webp",
-                    b"",
-                    cache_control=_SPRITE_CACHE_CONTROL,
-                    etag=etag,
-                )
-                return
             self._send_bytes(
                 200,
                 "image/webp",

@@ -2141,6 +2141,270 @@ def test_sidecar_sprite_and_variant_http_caching_and_revalidation(tmp_path: Path
         thread.join(timeout=2)
 
 
+def test_sidecar_304_revalidation_skips_file_reads_and_validate_pack(tmp_path: Path, monkeypatch):
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (10, 20, 30, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [
+                        {
+                            "id": "v2",
+                            "path": "variants/coding_v2.webp",
+                            "frames": 6,
+                            "triggers": ["PreToolUse:run_command"],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        etags: dict[str, str] = {}
+        bodies: dict[str, bytes] = {}
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+                etags[route] = resp.headers["ETag"]
+                bodies[route] = resp.read()
+
+        read_calls: list[Path] = []
+        validate_calls: list[object] = []
+        orig_read = mod.read_regular_file_bytes
+        orig_validate = mod.validate_pack
+
+        def tracking_read(path: Path, *, max_bytes: int):
+            read_calls.append(path)
+            return orig_read(path, max_bytes=max_bytes)
+
+        def tracking_validate(pack, **kwargs):
+            validate_calls.append(pack)
+            return orig_validate(pack, **kwargs)
+
+        monkeypatch.setattr(mod, "read_regular_file_bytes", tracking_read)
+        monkeypatch.setattr(mod, "validate_pack", tracking_validate)
+
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            url = f"http://127.0.0.1:{port}{route}"
+            for inm in (etags[route], "*"):
+                req = urllib.request.Request(url, headers={"If-None-Match": inm})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 304
+                assert exc_info.value.headers["Cache-Control"] == "private, max-age=300"
+                assert exc_info.value.headers["ETag"] == etags[route]
+                assert exc_info.value.read() == b""
+
+        assert read_calls == []
+        assert validate_calls == []
+
+        # Cache miss with stale ETag reads bytes once per route without re-running validate_pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}",
+                headers={"If-None-Match": 'W/"stale-etag"'},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                assert resp.status == 200
+                assert resp.headers["ETag"] == etags[route]
+                assert resp.read() == bodies[route]
+
+        assert len(read_calls) == 2
+        assert validate_calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_stat_bounded_regular_file_and_conditional_safety(tmp_path: Path, monkeypatch):
+    import errno
+    import os
+    import time
+
+    import pytest
+
+    mod = _load_sidecar_module()
+
+    # Direct unit checks on _stat_bounded_regular_file
+    real = tmp_path / "real.webp"
+    real.write_bytes(b"abcd")
+    st = mod._stat_bounded_regular_file(real, max_bytes=4)
+    assert st.st_size == 4
+
+    with pytest.raises(ValueError, match="non-negative"):
+        mod._stat_bounded_regular_file(real, max_bytes=-1)
+
+    with pytest.raises(mod._AssetTooLargeError, match="3 byte limit"):
+        mod._stat_bounded_regular_file(real, max_bytes=3)
+
+    dir_path = tmp_path / "subdir"
+    dir_path.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(dir_path, max_bytes=16)
+
+    sym = tmp_path / "link.webp"
+    try:
+        os.symlink(real, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(sym, max_bytes=16)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "asset.fifo"
+        os.mkfifo(fifo)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="regular file"):
+            mod._stat_bounded_regular_file(fifo, max_bytes=16)
+        assert time.monotonic() - start < 1.0
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.ELOOP, "symlink loop")),
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        mod.os,
+        "lstat",
+        lambda _p: (_ for _ in ()).throw(OSError(errno.EIO, "io failure")),
+    )
+    with pytest.raises(OSError) as io_exc:
+        mod._stat_bounded_regular_file(real, max_bytes=16)
+    assert io_exc.value.errno == errno.EIO
+    monkeypatch.undo()
+
+    # HTTP-level checks with If-None-Match: * must return 413/404, never 304.
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    (amber / "variants").mkdir(parents=True)
+    sprite_path = amber / "spritesheet.webp"
+    variant_path = amber / "variants" / "coding_v2.webp"
+    Image.new("RGBA", (1536, 2288), (1, 2, 3, 255)).save(sprite_path, format="WEBP")
+    Image.new("RGBA", (1152, 208), (4, 5, 6, 255)).save(variant_path, format="WEBP")
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {
+                    "coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        # Warm the pack cache first so subsequent requests hit the cached pack.
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=2) as resp:
+                assert resp.status == 200
+
+        # Oversized asset with If-None-Match: * must return 413, never 304.
+        monkeypatch.setattr(mod, "MAX_SPRITE_BYTES", 16)
+        for route in ("/api/sprite/amber", "/api/variant/amber/coding/v2"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{route}", headers={"If-None-Match": "*"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 413
+        monkeypatch.undo()
+
+        # Symlink, directory, FIFO, and missing files with If-None-Match: * must return 404.
+        outside = tmp_path / "outside.webp"
+        outside.write_bytes(sprite_path.read_bytes())
+        for route, target_path in (
+            ("/api/sprite/amber", sprite_path),
+            ("/api/variant/amber/coding/v2", variant_path),
+        ):
+            url = f"http://127.0.0.1:{port}{route}"
+            # Missing file
+            target_path.unlink()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+
+            # Directory
+            target_path.mkdir()
+            req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=2)
+            assert exc_info.value.code == 404
+            target_path.rmdir()
+
+            # Symlink
+            try:
+                os.symlink(outside, target_path)
+            except OSError:
+                pass
+            else:
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                target_path.unlink()
+
+            # FIFO without blocking
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(target_path)
+                start = time.monotonic()
+                req = urllib.request.Request(url, headers={"If-None-Match": "*"})
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req, timeout=2)
+                assert exc_info.value.code == 404
+                assert time.monotonic() - start < 1.0
+                target_path.unlink()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
 def test_sidecar_variant_cache_lru_and_companion_switch(tmp_path: Path):
     import re
     import shutil
