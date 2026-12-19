@@ -3148,30 +3148,23 @@ def test_sidecar_thumb_security_traversal_symlink_oversized_and_pixel_bomb(
             urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/corrupt", timeout=2)
         assert corrupt_exc.value.code == 500
 
-        # Decompression bomb guard (MAX_PACK_IMAGE_PIXELS) -> 413 for Pillow and PySide6
+        # Decompression bomb guard (MAX_PACK_IMAGE_PIXELS) -> 413 for Pillow
         monkeypatch.setattr(mod, "MAX_PACK_IMAGE_PIXELS", 1000)
         with pytest.raises(urllib.error.HTTPError) as bomb_pil:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
         assert bomb_pil.value.code == 413
-
-        monkeypatch.setattr(
-            mod,
-            "_generate_thumbnail_pillow",
-            lambda _b: (_ for _ in ()).throw(ImportError("no pillow")),
-        )
-        with pytest.raises(urllib.error.HTTPError) as bomb_qt:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
-        assert bomb_qt.value.code == 413
     finally:
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
 
 
-def test_sidecar_thumb_pyside6_fallback_and_unavailable_backend(tmp_path: Path, monkeypatch):
+def test_sidecar_thumb_pyside6_fallback_real(tmp_path: Path, monkeypatch):
     import io
 
     import pytest
+
+    pytest.importorskip("PySide6.QtGui", exc_type=ImportError)
 
     mod = _load_sidecar_module()
     pets_dir = tmp_path / "pets"
@@ -3216,8 +3209,185 @@ def test_sidecar_thumb_pyside6_fallback_and_unavailable_backend(tmp_path: Path, 
         with Image.open(io.BytesIO(qt_thumb), formats=["WEBP"]) as img:
             assert img.size == (88, 88)
 
-        # Clear cache and simulate neither Pillow nor PySide6 available -> 503
+        # Decompression bomb guard (MAX_PACK_IMAGE_PIXELS) -> 413 for PySide6
         srv.RequestHandlerClass.ctx._thumb_cache.clear()
+        monkeypatch.setattr(mod, "MAX_PACK_IMAGE_PIXELS", 1000)
+        with pytest.raises(urllib.error.HTTPError) as bomb_qt:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert bomb_qt.value.code == 413
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_sidecar_thumb_pyside6_fallback_headless_stub_and_unavailable(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    import pytest
+
+    mod = _load_sidecar_module()
+    pets_dir = tmp_path / "pets"
+    amber = pets_dir / "amber"
+    amber.mkdir(parents=True)
+    (amber / "pet.json").write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.new("RGBA", (384, 416), (20, 160, 220, 255)).save(
+        amber / "spritesheet.webp", format="WEBP"
+    )
+
+    monkeypatch.setattr(
+        mod,
+        "_generate_thumbnail_pillow",
+        lambda _b: (_ for _ in ()).throw(ImportError("pillow not installed")),
+    )
+
+    stub_state = {"save_ok": True, "header_dims": (384, 416), "crop": None, "scaled": None}
+
+    class FakeQByteArray:
+        def __init__(self, data: bytes = b""):
+            self._data = bytearray(data)
+
+        def __bytes__(self) -> bytes:
+            return bytes(self._data)
+
+    class FakeQIODevice:
+        class OpenModeFlag:
+            ReadOnly = 1
+            WriteOnly = 2
+
+    class FakeQBuffer:
+        def __init__(self, byte_array: FakeQByteArray):
+            self.byte_array = byte_array
+
+        def open(self, _mode: int) -> bool:
+            return True
+
+    class FakeQt:
+        class AspectRatioMode:
+            IgnoreAspectRatio = 0
+
+        class TransformationMode:
+            SmoothTransformation = 1
+
+    class FakeQSize:
+        def __init__(self, w: int, h: int):
+            self._w = w
+            self._h = h
+
+        def isValid(self) -> bool:
+            return True
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+    class FakeQImage:
+        def __init__(self, w: int, h: int, *, null: bool = False):
+            self._w = w
+            self._h = h
+            self._null = null
+
+        def isNull(self) -> bool:
+            return self._null
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+        def copy(self, x: int, y: int, w: int, h: int):
+            stub_state["crop"] = (x, y, w, h)
+            return FakeQImage(w, h)
+
+        def scaled(self, w: int, h: int, _aspect: int, _mode: int):
+            stub_state["scaled"] = (w, h)
+            return FakeQImage(w, h)
+
+        def save(self, out_buf: FakeQBuffer, fmt: str, _quality: int) -> bool:
+            if not stub_state["save_ok"] or fmt != "WEBP":
+                return False
+            out_buf.byte_array._data.extend(b"RIFF\x10\x00\x00\x00WEBPfake")
+            return True
+
+    class FakeQImageReader:
+        def __init__(self, _buf: FakeQBuffer, _fmt: bytes):
+            pass
+
+        def size(self) -> FakeQSize:
+            w, h = stub_state["header_dims"]
+            return FakeQSize(w, h)
+
+        def read(self) -> FakeQImage:
+            w, h = stub_state["header_dims"]
+            return FakeQImage(w, h)
+
+        def errorString(self) -> str:
+            return "decode error"
+
+    fake_qtcore = types.ModuleType("PySide6.QtCore")
+    fake_qtcore.QBuffer = FakeQBuffer
+    fake_qtcore.QByteArray = FakeQByteArray
+    fake_qtcore.QIODevice = FakeQIODevice
+    fake_qtcore.Qt = FakeQt
+
+    fake_qtgui = types.ModuleType("PySide6.QtGui")
+    fake_qtgui.QImageReader = FakeQImageReader
+
+    fake_pyside6 = types.ModuleType("PySide6")
+    fake_pyside6.QtCore = fake_qtcore
+    fake_pyside6.QtGui = fake_qtgui
+
+    monkeypatch.setitem(sys.modules, "PySide6", fake_pyside6)
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore", fake_qtcore)
+    monkeypatch.setitem(sys.modules, "PySide6.QtGui", fake_qtgui)
+
+    srv = mod.create_server(
+        host="127.0.0.1",
+        port=0,
+        state_file=tmp_path / "state.json",
+        bridge_port=1,
+        pets_dir=pets_dir,
+    )
+    port = srv.server_address[1]
+    thread = mod.start_in_thread(srv)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "image/webp"
+            assert resp.read().startswith(b"RIFF")
+        assert stub_state["crop"] == (0, 0, 192, 177)
+        assert stub_state["scaled"] == (88, 88)
+
+        # Pixel bomb guard via PySide6 header size -> 413
+        srv.RequestHandlerClass.ctx._thumb_cache.clear()
+        stub_state["header_dims"] = (5000, 5000)
+        with pytest.raises(urllib.error.HTTPError) as bomb_qt:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert bomb_qt.value.code == 413
+
+        # Failed WebP encode in PySide6 -> 503
+        stub_state["header_dims"] = (384, 416)
+        stub_state["save_ok"] = False
+        with pytest.raises(urllib.error.HTTPError) as save_fail:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/thumb/amber", timeout=2)
+        assert save_fail.value.code == 503
+
+        # Neither Pillow nor PySide6 available -> 503
         monkeypatch.setattr(
             mod,
             "_generate_thumbnail_pyside6",
