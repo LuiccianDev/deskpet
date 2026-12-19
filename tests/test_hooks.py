@@ -614,7 +614,17 @@ def test_run_hook_script_only_imports_minimal_stdlib():
                 imported.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module)
-    assert imported <= {"__future__", "json", "os", "socket", "sys", "time"}
+    assert imported <= {
+        "__future__",
+        "errno",
+        "fcntl",
+        "json",
+        "msvcrt",
+        "os",
+        "socket",
+        "sys",
+        "time",
+    }
 
 
 def test_run_hook_parity_with_deskpet_hooks_across_all_lifecycle_events(tmp_path: Path):
