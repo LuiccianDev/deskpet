@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import json
+import os
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -13,6 +16,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageEnhance
 
+from deskpet.fs_safety import (
+    atomic_write_bytes,
+    atomic_write_text,
+    ensure_private_dir,
+    is_symlink_or_junction,
+    read_regular_file_bytes,
+    reject_symlink_ancestors,
+)
 from deskpet.models import (
     ANIMATIONS,
     ATLAS_HEIGHT,
@@ -30,14 +41,8 @@ MAX_SOURCE_IMAGE_PIXELS = 40_000_000
 
 
 @contextlib.contextmanager
-def _open_source_image(path: Path) -> Iterator[Image.Image]:
-    """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
-    size_bytes = path.stat().st_size
-    if size_bytes > MAX_SOURCE_IMAGE_BYTES:
-        raise ValueError(
-            f"Source image {path} exceeds maximum allowed size "
-            f"({size_bytes} > {MAX_SOURCE_IMAGE_BYTES} bytes)"
-        )
+def _bounded_image_pixels() -> Iterator[None]:
+    """Apply and restore Pillow's global MAX_IMAGE_PIXELS limit on the current thread."""
     previous_max = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = (
         MAX_SOURCE_IMAGE_PIXELS
@@ -45,10 +50,40 @@ def _open_source_image(path: Path) -> Iterator[Image.Image]:
         else min(previous_max, MAX_SOURCE_IMAGE_PIXELS)
     )
     try:
-        with Image.open(path, formats=list(ALLOWED_SOURCE_FORMATS)) as img:
-            yield img
+        yield
     finally:
         Image.MAX_IMAGE_PIXELS = previous_max
+
+
+@contextlib.contextmanager
+def _open_source_image_unchecked_pixels(path: Path) -> Iterator[Image.Image]:
+    """Open a source image with safe I/O, size, and format safeguards (caller guards pixels)."""
+    try:
+        raw_bytes, _st = read_regular_file_bytes(path, max_bytes=MAX_SOURCE_IMAGE_BYTES)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError(
+                f"Source image {path} exceeds maximum allowed size ({MAX_SOURCE_IMAGE_BYTES} bytes)"
+            ) from exc
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Source image must not be a symlink: {path}") from exc
+        if exc.errno in (errno.EINVAL, errno.EISDIR) or (
+            os.name == "nt" and exc.errno == errno.EACCES and path.is_dir()
+        ):
+            raise ValueError(f"Input spritesheet is not a regular file: {path}") from exc
+        if exc.errno == errno.ENOENT:
+            raise ValueError(f"Input spritesheet not found: {path}") from exc
+        raise
+
+    with Image.open(io.BytesIO(raw_bytes), formats=list(ALLOWED_SOURCE_FORMATS)) as img:
+        yield img
+
+
+@contextlib.contextmanager
+def _open_source_image(path: Path) -> Iterator[Image.Image]:
+    """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
+    with _bounded_image_pixels(), _open_source_image_unchecked_pixels(path) as img:
+        yield img
 
 
 ANIMATION_FILENAMES: dict[PetState, str] = {
@@ -123,13 +158,10 @@ def remove_outer_bg(cell: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Im
     border_opaque = (~transparent) & (
         padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
     )
-    halo_dist = dist[border_opaque]
-    soft_mask = halo_dist <= (tolerance + 20)
+    soft_mask = border_opaque & (dist <= (tolerance + 20))
     if np.any(soft_mask):
-        ys, xs = np.where(border_opaque)
-        for y, x, d in zip(ys[soft_mask], xs[soft_mask], halo_dist[soft_mask], strict=True):
-            factor = max(0.0, min(1.0, (int(d) - tolerance) / 20.0))
-            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+        factors = np.clip((dist[soft_mask].astype(np.float64) - tolerance) / 20.0, 0.0, 1.0)
+        rgba[soft_mask, 3] = (rgba[soft_mask, 3].astype(np.float64) * factors).astype(np.uint8)
 
     return Image.fromarray(rgba, mode="RGBA")
 
@@ -162,8 +194,52 @@ def _validate_webp_method(webp_method: int) -> int:
     return webp_method
 
 
+def _preflight_output_paths(
+    out_dir: Path,
+    planned_rel_paths: Iterable[Path],
+    managed_subdirs: Iterable[Path] = (),
+) -> None:
+    """Reject symlinked/junctioned output ancestors, directories, or target files."""
+    reject_symlink_ancestors(out_dir)
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+
+    checked_dirs: set[Path] = set()
+
+    def _check_subdir(path: Path) -> None:
+        if path in checked_dirs:
+            return
+        checked_dirs.add(path)
+        if is_symlink_or_junction(path):
+            raise OSError(errno.ELOOP, "Refusing symlinked output directory", str(path))
+        if path.exists() and not path.is_dir():
+            raise NotADirectoryError(
+                errno.ENOTDIR, "Output directory path is not a directory", str(path)
+            )
+
+    for subdir in managed_subdirs:
+        current = out_dir
+        for part in subdir.parts:
+            current = current / part
+            _check_subdir(current)
+
+    for rel_path in planned_rel_paths:
+        current = out_dir
+        for part in rel_path.parts[:-1]:
+            current = current / part
+            _check_subdir(current)
+
+        dst_file = out_dir / rel_path
+        if is_symlink_or_junction(dst_file):
+            raise OSError(errno.ELOOP, "Refusing symlinked output file", str(dst_file))
+        if dst_file.exists() and dst_file.is_dir():
+            raise IsADirectoryError(errno.EISDIR, "Output file path is a directory", str(dst_file))
+
+
 def _save_webp_image(img: Image.Image, path: Path, *, method: int) -> Path:
-    img.save(path, format="WEBP", lossless=True, method=method)
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", lossless=True, method=method)
+    atomic_write_bytes(path, buf.getvalue())
     return path
 
 
@@ -174,8 +250,9 @@ def _save_animated_webp(
     duration: list[int],
     method: int,
 ) -> Path:
+    buf = io.BytesIO()
     frames[0].save(
-        path,
+        buf,
         format="WEBP",
         save_all=True,
         append_images=frames[1:],
@@ -185,6 +262,7 @@ def _save_animated_webp(
         lossless=True,
         method=method,
     )
+    atomic_write_bytes(path, buf.getvalue())
     return path
 
 
@@ -195,6 +273,37 @@ def _run_save_jobs(jobs: list[Callable[[], Path]]) -> list[Path]:
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as executor:
         futures = [executor.submit(job) for job in jobs]
         return [future.result() for future in futures]
+
+
+def _process_sheet_cell(
+    row: int,
+    col: int,
+    cell: Image.Image,
+    *,
+    bg_rgb: np.ndarray | None,
+    tolerance: int,
+    no_upscale: bool,
+    native_size: tuple[int, int],
+    is_small_source: bool,
+) -> tuple[int, int, Image.Image, Image.Image | None]:
+    """Remove outer background and resize a single spritesheet cell."""
+    if bg_rgb is not None:
+        cell = remove_outer_bg(cell, bg_rgb, tolerance)
+
+    native_cell: Image.Image | None = None
+    if no_upscale:
+        native_cell = (
+            cell if cell.size == native_size else cell.resize(native_size, Image.Resampling.LANCZOS)
+        )
+
+    resized = (
+        cell
+        if cell.size == (CELL_WIDTH, CELL_HEIGHT)
+        else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+    )
+    if is_small_source:
+        resized = ImageEnhance.Sharpness(resized).enhance(1.25)
+    return row, col, resized, native_cell
 
 
 def convert_sheet(
@@ -210,10 +319,6 @@ def convert_sheet(
     method = _validate_webp_method(webp_method)
     if isinstance(tolerance, bool) or not isinstance(tolerance, int) or not (0 <= tolerance <= 255):
         raise ValueError(f"tolerance must be an integer between 0 and 255, got {tolerance!r}")
-    if not input_path.exists():
-        raise ValueError(f"Input spritesheet not found: {input_path}")
-    if not input_path.is_file():
-        raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:
@@ -226,7 +331,11 @@ def convert_sheet(
         )
 
     bg_rgb = detect_bg_color(img, bg_mode)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    planned_rel_paths = [Path("spritesheet.webp")] + [
+        Path(f"{ANIMATION_FILENAMES[state]}.webp") for state in ANIMATIONS
+    ]
+    _preflight_output_paths(out_dir, planned_rel_paths)
+    ensure_private_dir(out_dir)
 
     native_w = max(1, round(img.width / GRID_COLS))
     native_h = max(1, round(img.height / GRID_ROWS))
@@ -235,6 +344,7 @@ def convert_sheet(
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     native_cells: dict[tuple[int, int], Image.Image] = {}
 
+    cell_jobs: list[tuple[int, int, Image.Image]] = []
     for spec in ANIMATIONS.values():
         row = spec.row
         y1 = round(row * img.height / GRID_ROWS)
@@ -242,24 +352,24 @@ def convert_sheet(
         for col in range(len(spec.frame_times_ms)):
             x1 = round(col * img.width / GRID_COLS)
             x2 = round((col + 1) * img.width / GRID_COLS)
-            cell = img.crop((x1, y1, x2, y2))
-            if bg_rgb is not None:
-                cell = remove_outer_bg(cell, bg_rgb, tolerance)
+            cell_jobs.append((row, col, img.crop((x1, y1, x2, y2))))
 
-            if no_upscale:
-                native_cells[(row, col)] = (
-                    cell
-                    if cell.size == (native_w, native_h)
-                    else cell.resize((native_w, native_h), Image.Resampling.LANCZOS)
-                )
+    if cell_jobs:
+        worker = partial(
+            _process_sheet_cell,
+            bg_rgb=bg_rgb,
+            tolerance=tolerance,
+            no_upscale=no_upscale,
+            native_size=(native_w, native_h),
+            is_small_source=is_small_source,
+        )
+        with ThreadPoolExecutor(max_workers=min(4, len(cell_jobs))) as executor:
+            futures = [executor.submit(worker, row, col, cell) for row, col, cell in cell_jobs]
+            processed_cells = [future.result() for future in futures]
 
-            resized = (
-                cell
-                if cell.size == (CELL_WIDTH, CELL_HEIGHT)
-                else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
-            )
-            if is_small_source:
-                resized = ImageEnhance.Sharpness(resized).enhance(1.25)
+        for row, col, resized, native_cell in processed_cells:
+            if native_cell is not None:
+                native_cells[(row, col)] = native_cell
             atlas.paste(resized, (col * CELL_WIDTH, row * CELL_HEIGHT))
 
     atlas_path = out_dir / "spritesheet.webp"
@@ -301,13 +411,25 @@ def despill_green(rgba: np.ndarray) -> np.ndarray:
     out = rgba.copy()
     alpha = out[:, :, 3]
     transparent = alpha == 0
-    padded = np.pad(transparent, 2, mode="constant", constant_values=False)
-    near_transparent = np.zeros_like(transparent)
-    for dy in range(5):
-        for dx in range(5):
-            near_transparent |= padded[
-                dy : dy + transparent.shape[0], dx : dx + transparent.shape[1]
-            ]
+    h, w = transparent.shape
+    if h == 0 or w == 0:
+        return out
+    padded_h = np.pad(transparent, ((0, 0), (2, 2)), mode="constant", constant_values=False)
+    dilated_h = (
+        padded_h[:, 0:w]
+        | padded_h[:, 1 : w + 1]
+        | padded_h[:, 2 : w + 2]
+        | padded_h[:, 3 : w + 3]
+        | padded_h[:, 4 : w + 4]
+    )
+    padded_v = np.pad(dilated_h, ((2, 2), (0, 0)), mode="constant", constant_values=False)
+    near_transparent = (
+        padded_v[0:h, :]
+        | padded_v[1 : h + 1, :]
+        | padded_v[2 : h + 2, :]
+        | padded_v[3 : h + 3, :]
+        | padded_v[4 : h + 4, :]
+    )
 
     edge = (~transparent) & near_transparent
     if not np.any(edge):
@@ -355,12 +477,10 @@ def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int
         dist,
         np.maximum(0, 120 - (rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2]))),
     )
-    ys, xs = np.where(border_opaque)
-    for y, x in zip(ys, xs, strict=True):
-        d = int(edge_dist[y, x])
-        if d <= tolerance + 16:
-            factor = max(0.0, min(1.0, (d - tolerance) / 16.0))
-            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+    soft_mask = border_opaque & (edge_dist <= (tolerance + 16))
+    if np.any(soft_mask):
+        factors = np.clip((edge_dist[soft_mask].astype(np.float64) - tolerance) / 16.0, 0.0, 1.0)
+        rgba[soft_mask, 3] = (rgba[soft_mask, 3].astype(np.float64) * factors).astype(np.uint8)
 
     return Image.fromarray(despill_green(rgba), mode="RGBA")
 
@@ -486,6 +606,22 @@ def _pick_uniform_frames(frames: list[Image.Image], target_count: int) -> list[I
     return [frames[round(i * (len(frames) - 1) / (target_count - 1))] for i in range(target_count)]
 
 
+def _extract_strip_job(
+    state: PetState, ver: str, src_path: Path
+) -> tuple[PetState, str, list[Image.Image]]:
+    """Decode and segment a single Flow strip into uniformly sampled frames."""
+    with _open_source_image_unchecked_pixels(src_path) as raw:
+        bg_rgb = detect_bg_color(raw, "auto")
+        if bg_rgb is None:
+            return state, ver, []
+        frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
+    if not frames:
+        return state, ver, []
+    target_n = min(GRID_COLS, max(len(ANIMATIONS[state].frame_times_ms), len(frames)))
+    picked = _pick_uniform_frames(frames, min(GRID_COLS, target_n))
+    return state, ver, picked
+
+
 def assemble_v2_pack(
     ref_dir: Path,
     out_dir: Path,
@@ -510,33 +646,54 @@ def assemble_v2_pack(
         state, ver = classified
         grouped.setdefault(state, {})[ver] = file
 
+    strip_jobs: list[tuple[PetState, str, Path]] = [
+        (state, ver, src_path)
+        for state, versions in grouped.items()
+        for ver, src_path in sorted(versions.items())
+    ]
+
     extracted: dict[tuple[PetState, str], list[Image.Image]] = {}
     all_heights: list[int] = []
-    for state, versions in grouped.items():
-        for ver, src_path in sorted(versions.items()):
-            with _open_source_image(src_path) as raw:
-                bg_rgb = detect_bg_color(raw, "auto")
-                if bg_rgb is None:
-                    continue
-                frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
-            if not frames:
+    if strip_jobs:
+        with (
+            _bounded_image_pixels(),
+            ThreadPoolExecutor(max_workers=min(4, len(strip_jobs))) as executor,
+        ):
+            futures = [
+                executor.submit(_extract_strip_job, state, ver, src_path)
+                for state, ver, src_path in strip_jobs
+            ]
+            strip_results = [future.result() for future in futures]
+
+        for state, ver, picked in strip_results:
+            if not picked:
                 continue
-            target_n = min(GRID_COLS, max(len(ANIMATIONS[state].frame_times_ms), len(frames)))
-            picked = _pick_uniform_frames(frames, min(GRID_COLS, target_n))
             extracted[(state, ver)] = picked
             if ver == "v1":
                 all_heights.extend(f.height for f in picked)
 
     if not extracted:
         raise ValueError(f"No valid animation strip frames found in {ref_dir}")
-    if out_dir.exists() and not out_dir.is_dir():
-        raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+
+    planned_rel_paths: list[Path] = []
+    for state in ANIMATIONS:
+        src_state = PetState.RUNNING_RIGHT if state == PetState.RUNNING_LEFT else state
+        versions = grouped.get(src_state, {})
+        for ver in sorted(v for v in versions if v != "v1"):
+            if extracted.get((src_state, ver), []):
+                planned_rel_paths.append(Path(f"variants/{state.value}_{ver}.webp"))
+    planned_rel_paths.extend([Path("spritesheet.webp"), Path("pet.json")])
+    _preflight_output_paths(
+        out_dir,
+        planned_rel_paths,
+        managed_subdirs=[Path("variants")],
+    )
 
     base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     variants_dir = out_dir / "variants"
-    variants_dir.mkdir(exist_ok=True)
+    ensure_private_dir(variants_dir)
 
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     save_jobs: list[Callable[[], Path]] = []
@@ -607,6 +764,10 @@ def assemble_v2_pack(
         manifest_payload["variants"] = variants_meta
 
     manifest_path = out_dir / "pet.json"
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(
+        manifest_path,
+        json.dumps(manifest_payload, indent=2) + "\n",
+        encoding="utf-8",
+    )
     written.append(manifest_path)
     return written

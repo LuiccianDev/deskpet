@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import os
-import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from deskpet.fs_safety import is_symlink_or_junction as _is_symlink_or_junction
+from deskpet.fs_safety import (
+    is_symlink_or_junction as _is_symlink_or_junction,
+)
+from deskpet.fs_safety import (
+    read_regular_file_bytes,
+)
 from deskpet.models import (
     ATLAS_HEIGHT,
     ATLAS_WIDTH,
@@ -18,6 +24,7 @@ from deskpet.models import (
     MAX_SPRITE_BYTES,
     ManifestError,
     PetPack,
+    has_control_chars,
     load_manifest,
 )
 
@@ -36,11 +43,62 @@ def _bounded_image_pixels(image_module: Any, max_pixels: int) -> Iterator[None]:
         image_module.MAX_IMAGE_PIXELS = previous
 
 
-def _decode_pack_image(image_module: Any, path: Path) -> tuple[tuple[int, int], str]:
-    """Open, fully decode, and return (size, mode) for a WebP pack image."""
+def _parse_webp_header(raw_bytes: bytes) -> tuple[tuple[int, int], str]:
+    """Parse WebP RIFF container dimensions and alpha presence without Pillow."""
+    if len(raw_bytes) < 20 or raw_bytes[0:4] != b"RIFF" or raw_bytes[8:12] != b"WEBP":
+        raise ValueError("not a valid WebP image")
+
+    riff_size = int.from_bytes(raw_bytes[4:8], "little")
+    if riff_size < 12 or 8 + riff_size > len(raw_bytes):
+        raise ValueError("truncated WebP RIFF container")
+
+    fourcc = raw_bytes[12:16]
+    chunk_size = int.from_bytes(raw_bytes[16:20], "little")
+    if 20 + chunk_size > len(raw_bytes):
+        raise ValueError("truncated WebP chunk")
+
+    if fourcc == b"VP8 ":
+        if chunk_size < 10 or len(raw_bytes) < 30:
+            raise ValueError("truncated VP8 header")
+        if (raw_bytes[20] & 1) != 0 or raw_bytes[23:26] != b"\x9d\x01\x2a":
+            raise ValueError("invalid VP8 keyframe header")
+        width = int.from_bytes(raw_bytes[26:28], "little") & 0x3FFF
+        height = int.from_bytes(raw_bytes[28:30], "little") & 0x3FFF
+        mode = "RGB"
+    elif fourcc == b"VP8L":
+        if chunk_size < 5 or len(raw_bytes) < 25 or raw_bytes[20] != 0x2F:
+            raise ValueError("invalid VP8L header")
+        bits = int.from_bytes(raw_bytes[21:25], "little")
+        if ((bits >> 29) & 0x07) != 0:
+            raise ValueError("unsupported VP8L version")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        mode = "RGBA" if ((bits >> 28) & 1) else "RGB"
+    elif fourcc == b"VP8X":
+        if chunk_size != 10 or len(raw_bytes) < 30:
+            raise ValueError("invalid VP8X header")
+        flags = raw_bytes[20]
+        width = int.from_bytes(raw_bytes[24:27], "little") + 1
+        height = int.from_bytes(raw_bytes[27:30], "little") + 1
+        mode = "RGBA" if (flags & 0x10) else "RGB"
+    else:
+        raise ValueError("unsupported WebP chunk type")
+
+    if width <= 0 or height <= 0:
+        raise ValueError("invalid WebP dimensions")
+    pixels = width * height
+    if pixels > MAX_PACK_IMAGE_PIXELS:
+        raise ValueError(
+            f"image size ({pixels} pixels) exceeds limit of {MAX_PACK_IMAGE_PIXELS} pixels"
+        )
+    return (width, height), mode
+
+
+def _decode_pack_image(image_module: Any, raw_bytes: bytes) -> tuple[tuple[int, int], str]:
+    """Open, fully decode, and return (size, mode) for an in-memory WebP pack image."""
     with (
         _bounded_image_pixels(image_module, MAX_PACK_IMAGE_PIXELS),
-        image_module.open(path, formats=list(ALLOWED_PACK_FORMATS)) as img,
+        image_module.open(io.BytesIO(raw_bytes), formats=list(ALLOWED_PACK_FORMATS)) as img,
     ):
         img.load()
         return img.size, img.mode
@@ -60,7 +118,13 @@ def _validate_asset_file(
     root: Path,
     rel_path_str: str,
     label: str,
-) -> tuple[Path | None, str | None]:
+) -> tuple[bytes | None, str | None]:
+    if has_control_chars(rel_path_str):
+        return (
+            None,
+            f"{pet_id}: {label} path {rel_path_str!r} must not contain control characters",
+        )
+
     rel_path = Path(rel_path_str)
     if rel_path.is_absolute():
         return (
@@ -75,7 +139,11 @@ def _validate_asset_file(
         )
 
     candidate = root / rel_path
-    resolved = candidate.resolve()
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        return None, f"{pet_id}: invalid {label} path {rel_path_str!r} ({exc})"
+
     if not resolved.is_relative_to(root):
         return (
             None,
@@ -83,24 +151,32 @@ def _validate_asset_file(
         )
 
     try:
-        st = candidate.lstat()
-    except OSError:
-        return None, f"{pet_id}: missing {label} file {resolved}"
+        raw_bytes, _st = read_regular_file_bytes(candidate, max_bytes=MAX_SPRITE_BYTES)
+    except ValueError as exc:
+        return None, f"{pet_id}: invalid {label} path {rel_path_str!r} ({exc})"
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            return (
+                None,
+                f"{pet_id}: {label} file {resolved} exceeds {MAX_SPRITE_BYTES} byte limit",
+            )
+        if exc.errno == errno.ELOOP:
+            return (
+                None,
+                f"{pet_id}: {label} path '{rel_path_str}' must not use symlinks",
+            )
+        if exc.errno in (errno.EINVAL, errno.EISDIR) or (
+            os.name == "nt" and exc.errno == errno.EACCES and candidate.is_dir()
+        ):
+            return None, f"{pet_id}: {label} file {resolved} must be a regular file"
+        if exc.errno == errno.ENOENT:
+            return None, f"{pet_id}: missing {label} file {resolved}"
+        return None, f"{pet_id}: unreadable {label} file {resolved} ({exc})"
 
-    if not stat.S_ISREG(st.st_mode):
-        return None, f"{pet_id}: {label} file {resolved} must be a regular file"
-
-    if st.st_size == 0:
+    if len(raw_bytes) == 0:
         return None, f"{pet_id}: empty {label} file {resolved}"
 
-    if st.st_size > MAX_SPRITE_BYTES:
-        return (
-            None,
-            f"{pet_id}: {label} file {resolved} exceeds {MAX_SPRITE_BYTES} byte limit "
-            f"({st.st_size} bytes)",
-        )
-
-    return resolved, None
+    return raw_bytes, None
 
 
 def default_pets_dir() -> Path:
@@ -151,7 +227,7 @@ def discover_pets_with_errors(pets_dir: Path) -> tuple[dict[str, PetPack], list[
             )
         except ManifestError as exc:
             errors.append(str(exc))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"{entry}: {exc}")
 
     return dict(sorted(discovered.items(), key=lambda item: item[0].lower())), errors
@@ -168,28 +244,55 @@ def discover_pets(pets_dir: Path) -> dict[str, PetPack]:
 def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
     """Return human-readable validation errors for a pet pack, or [] when valid."""
     errors: list[str] = []
+    if has_control_chars(str(pack.root_dir)):
+        errors.append(
+            f"{pack.manifest.id}: invalid pack directory {str(pack.root_dir)!r} "
+            "(must not contain control characters)"
+        )
+        return errors
+
     if _is_symlink_or_junction(pack.root_dir):
         errors.append(f"{pack.manifest.id}: pack directory {pack.root_dir} must not be a symlink")
         return errors
 
-    root = pack.root_dir.resolve()
+    try:
+        root = pack.root_dir.resolve()
+    except (OSError, ValueError) as exc:
+        errors.append(f"{pack.manifest.id}: invalid pack directory {pack.root_dir} ({exc})")
+        return errors
+
+    if has_control_chars(str(pack.spritesheet_file)):
+        errors.append(
+            f"{pack.manifest.id}: invalid spritesheet file {str(pack.spritesheet_file)!r} "
+            "(must not contain control characters)"
+        )
+        return errors
+
     if _is_symlink_or_junction(pack.spritesheet_file):
         errors.append(
             f"{pack.manifest.id}: spritesheet file {pack.spritesheet_file} must not be a symlink"
         )
         return errors
 
-    sprite, sprite_err = _validate_asset_file(
+    sprite_bytes, sprite_err = _validate_asset_file(
         pack.manifest.id,
         root,
         pack.manifest.spritesheet_path,
         "spritesheet",
     )
-    if sprite_err is not None or sprite is None:
+    if sprite_err is not None or sprite_bytes is None:
         errors.append(sprite_err or f"{pack.manifest.id}: invalid spritesheet")
         return errors
 
-    if not pack.spritesheet_file.resolve().is_relative_to(root):
+    try:
+        resolved_sprite_file = pack.spritesheet_file.resolve()
+    except (OSError, ValueError) as exc:
+        errors.append(
+            f"{pack.manifest.id}: invalid spritesheet file {pack.spritesheet_file} ({exc})"
+        )
+        return errors
+
+    if not resolved_sprite_file.is_relative_to(root):
         errors.append(
             f"{pack.manifest.id}: spritesheetPath '{pack.manifest.spritesheet_path}' "
             f"escapes outside pet directory {root}"
@@ -201,16 +304,22 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
         try:
             from PIL import Image
         except ImportError:
-            errors.append(
-                f"{pack.manifest.id}: Pillow is required for dimension checks "
-                "(install with `deskpet[tools]`)"
-            )
-            return errors
-        image_module = Image
+            image_module = None
+        else:
+            image_module = Image
 
+        decode_errors: tuple[type[BaseException], ...] = (
+            (OSError, SyntaxError, image_module.DecompressionBombError)
+            if image_module is not None
+            else (ValueError,)
+        )
         try:
-            size, mode = _decode_pack_image(image_module, sprite)
-        except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
+            size, mode = (
+                _decode_pack_image(image_module, sprite_bytes)
+                if image_module is not None
+                else _parse_webp_header(sprite_bytes)
+            )
+        except decode_errors as exc:
             errors.append(f"{pack.manifest.id}: unreadable spritesheet ({exc})")
             return errors
 
@@ -225,21 +334,30 @@ def validate_pack(pack: PetPack, *, check_dimensions: bool = True) -> list[str]:
 
     for state_key, variants in pack.manifest.variants.items():
         for var in variants:
-            vfile, var_err = _validate_asset_file(
+            vbytes, var_err = _validate_asset_file(
                 pack.manifest.id,
                 root,
                 var.path,
                 f"variant {state_key}/{var.id}",
             )
-            if var_err is not None or vfile is None:
+            if var_err is not None or vbytes is None:
                 errors.append(
                     var_err or f"{pack.manifest.id}: invalid variant {state_key}/{var.id}"
                 )
                 continue
-            if image_module is not None:
+            if check_dimensions:
+                v_decode_errors: tuple[type[BaseException], ...] = (
+                    (OSError, SyntaxError, image_module.DecompressionBombError)
+                    if image_module is not None
+                    else (ValueError,)
+                )
                 try:
-                    vsize, vmode = _decode_pack_image(image_module, vfile)
-                except (OSError, SyntaxError, image_module.DecompressionBombError) as exc:
+                    vsize, vmode = (
+                        _decode_pack_image(image_module, vbytes)
+                        if image_module is not None
+                        else _parse_webp_header(vbytes)
+                    )
+                except v_decode_errors as exc:
                     errors.append(
                         f"{pack.manifest.id}: unreadable variant {state_key}/{var.id} ({exc})"
                     )

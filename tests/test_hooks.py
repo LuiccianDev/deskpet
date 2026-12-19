@@ -13,11 +13,14 @@ import pytest
 from deskpet.bridge import BridgeCallbacks, BridgeServer
 from deskpet.fs_safety import advisory_file_lock
 from deskpet.hooks import (
+    DEFAULT_PET_ID,
     MAX_HOOK_STDIN_BYTES,
     MAX_MESSAGE_LEN,
+    MAX_SOURCE_LEN,
     MAX_STATE_FILE_BYTES,
     MAX_TOOL_NAME_LEN,
     MAX_TRIGGER_LEN,
+    MAX_UPDATED_AT_LEN,
     STATE_LOCK_FILENAME,
     StateSnapshot,
     dispatch_hook_stdin,
@@ -212,6 +215,20 @@ def test_load_state_snapshot_rejects_symlink_fifo_and_oversized(tmp_path: Path):
     if sym_state is not None:
         assert load_state_snapshot(sym_state) is None
 
+    real_dir = tmp_path / "real_state_dir"
+    real_dir.mkdir()
+    save_state_snapshot(
+        real_dir / "state.json",
+        StateSnapshot(PetState.IDLE, "", False, "amber", "test", "2026-12-07T22:00:00Z"),
+    )
+    sym_dir = tmp_path / "sym_state_dir"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+    if sym_dir is not None:
+        assert load_state_snapshot(sym_dir / "state.json") is None
+
     oversized = tmp_path / "oversized.json"
     oversized.write_text(
         '{"state":"idle","message":"' + ("a" * (MAX_STATE_FILE_BYTES + 128)) + '"}',
@@ -306,9 +323,9 @@ def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path
                 "state": "coding",
                 "message": "\x1b[31mhi\x00\r\n" + ("m" * 300),
                 "agentBusy": True,
-                "petId": "ryu-chan",
-                "source": "hook:PreToolUse",
-                "updatedAt": "2026-12-07T22:00:00Z",
+                "petId": "../evil\x00pet",
+                "source": "\x1b[31mhook:\x00\r\n" + ("s" * 200),
+                "updatedAt": "\x1b[32m2026-12-07\x00\r\n" + ("u" * 200),
                 "trigger": "PreToolUse:\x1b[32m\x00\r\n" + ("t" * 300),
             }
         ),
@@ -316,20 +333,60 @@ def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path
     )
     loaded = load_state_snapshot(state_file)
     assert loaded is not None
+    assert loaded.pet_id == DEFAULT_PET_ID
     assert all(ch not in loaded.message for ch in ("\x00", "\r", "\n", "\x1b"))
     assert all(ch not in loaded.trigger for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert all(ch not in loaded.source for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert all(ch not in loaded.updated_at for ch in ("\x00", "\r", "\n", "\x1b"))
     assert len(loaded.message) == MAX_MESSAGE_LEN
     assert len(loaded.trigger) == MAX_TRIGGER_LEN
+    assert len(loaded.source) == MAX_SOURCE_LEN
+    assert len(loaded.updated_at) == MAX_UPDATED_AT_LEN
+
+    # Non-string JSON values for petId, source, and updatedAt must not stringify.
+    for bad_value in ({"nested": 1}, ["list"], 12345, True, "amber\n", "a" * 65, "-leading"):
+        state_file.write_text(
+            json.dumps(
+                {
+                    "state": "idle",
+                    "petId": bad_value,
+                    "source": {"bad": "source"},
+                    "updatedAt": [2026, 12, 7],
+                }
+            ),
+            encoding="utf-8",
+        )
+        non_str_loaded = load_state_snapshot(state_file)
+        assert non_str_loaded is not None
+        assert non_str_loaded.pet_id == DEFAULT_PET_ID
+        assert non_str_loaded.source == ""
+        assert non_str_loaded.updated_at == ""
 
     updated = update_state_snapshot(
         state_file,
         state=PetState.REVIEW,
         message="\x1b[33mLGTM\x00\r\n!\x1b[0m",
+        pet_id="../bad\x1b[31mid",
         trigger="Stop:\x00\r\nok",
-        source="hook:Stop",
+        source="\x1b[31mhook:\x00\r\n" + ("x" * 200),
     )
     assert updated.message == "LGTM!"
     assert updated.trigger == "Stop:ok"
+    assert updated.pet_id == DEFAULT_PET_ID
+    assert all(ch not in updated.source for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert len(updated.source) == MAX_SOURCE_LEN
+    assert updated.source.startswith("hook:x")
+
+    # Valid pet_id is accepted and preserved across subsequent updates.
+    valid_updated = update_state_snapshot(
+        state_file,
+        pet_id="kitsune",
+        source="sidecar",
+    )
+    assert valid_updated.pet_id == "kitsune"
+    assert valid_updated.source == "sidecar"
+    preserved = update_state_snapshot(state_file, state=PetState.IDLE, source="hook:Stop")
+    assert preserved.pet_id == "kitsune"
 
 
 def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(tmp_path: Path):
@@ -498,6 +555,17 @@ def test_read_bridge_token_rejects_symlink_fifo_and_oversized(tmp_path: Path):
     if sym is not None:
         assert read_bridge_token(sym) is None
 
+    real_dir = tmp_path / "real_token_dir"
+    real_dir.mkdir()
+    (real_dir / "bridge.token").write_text("valid-token-456\n", encoding="utf-8")
+    sym_dir = tmp_path / "sym_token_dir"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+    if sym_dir is not None:
+        assert read_bridge_token(sym_dir / "bridge.token") is None
+
     if hasattr(os, "mkfifo"):
         fifo = tmp_path / "token.fifo"
         os.mkfifo(fifo)
@@ -614,7 +682,17 @@ def test_run_hook_script_only_imports_minimal_stdlib():
                 imported.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module)
-    assert imported <= {"__future__", "json", "os", "socket", "sys", "time"}
+    assert imported <= {
+        "__future__",
+        "errno",
+        "fcntl",
+        "json",
+        "msvcrt",
+        "os",
+        "socket",
+        "sys",
+        "time",
+    }
 
 
 def test_run_hook_parity_with_deskpet_hooks_across_all_lifecycle_events(tmp_path: Path):
@@ -790,3 +868,181 @@ def test_large_post_tool_use_error_payload_over_64kib_updates_state(tmp_path: Pa
     assert snap.message == "ERR!"
     assert snap.agent_busy is True
     assert snap.trigger == "PostToolUse:error"
+
+
+def test_load_state_snapshot_and_dispatch_hook_stdin_handle_deeply_nested_json(tmp_path: Path):
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(nested, encoding="utf-8")
+    assert load_state_snapshot(state_file) is None
+
+    ok = dispatch_hook_stdin(nested, port=1, state_file=tmp_path / "out.json", timeout_s=0.05)
+    assert ok is False
+
+
+def test_read_bridge_token_rejects_non_ascii_and_crlf(tmp_path: Path):
+    from deskpet.hooks import read_bridge_token
+
+    non_ascii = tmp_path / "non_ascii.token"
+    non_ascii.write_text("tok\u00e9n", encoding="utf-8")
+    assert read_bridge_token(non_ascii) is None
+
+    with_cr = tmp_path / "cr.token"
+    with_cr.write_bytes(b"abc\rdef")
+    assert read_bridge_token(with_cr) is None
+
+    with_lf = tmp_path / "lf.token"
+    with_lf.write_bytes(b"abc\ndef")
+    assert read_bridge_token(with_lf) is None
+
+
+def test_post_loopback_event_omits_non_ascii_token_without_crashing():
+    from deskpet.hooks import _post_loopback_event
+
+    captured: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                captured.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        bad_tok = "tok\u00e9n"
+        _post_loopback_event(port, {"state": "coding"}, timeout_s=1.0, token=bad_tok)
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
+
+    assert len(captured) == 1
+    raw_req = captured[0].decode("ascii", errors="replace")
+    assert raw_req.startswith("POST /event HTTP/1.1\r\n")
+    assert "Authorization:" not in raw_req
+
+
+def _start_loopback_responder(handler):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+    stop_event = threading.Event()
+    accepted = threading.Event()
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            accepted.set()
+            with conn:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(4096)
+                    handler(conn, stop_event)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+
+    def _close() -> None:
+        stop_event.set()
+        srv.close()
+        thread.join(timeout=2.0)
+
+    return port, accepted, _close
+
+
+def test_dispatch_hook_stdin_caps_fast_streaming_response(tmp_path: Path):
+    def _stream_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+        chunk = b"x" * 4096
+        for _ in range(1000):
+            if stop_event.is_set():
+                break
+            conn.sendall(chunk)
+            time.sleep(0.002)
+
+    port, accepted, close_server = _start_loopback_responder(_stream_handler)
+    try:
+        state_file = tmp_path / "state.json"
+        start = time.monotonic()
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=port,
+            state_file=state_file,
+            timeout_s=0.2,
+        )
+        elapsed = time.monotonic() - start
+        assert ok is True
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_dispatch_hook_stdin_enforces_monotonic_deadline_against_trickling_listener(
+    tmp_path: Path,
+):
+    def _trickle_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        for _ in range(40):
+            if stop_event.is_set():
+                break
+            conn.sendall(b"a")
+            time.sleep(0.05)
+
+    port, accepted, close_server = _start_loopback_responder(_trickle_handler)
+    try:
+        state_file = tmp_path / "state.json"
+        start = time.monotonic()
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=port,
+            state_file=state_file,
+            timeout_s=0.2,
+        )
+        elapsed = time.monotonic() - start
+        assert ok is True
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_post_loopback_event_returns_early_on_non_positive_timeout():
+    from deskpet.hooks import _post_loopback_event
+
+    def _noop_handler(_conn: socket.socket, _stop_event: threading.Event) -> None:
+        pass
+
+    port, accepted, close_server = _start_loopback_responder(_noop_handler)
+    try:
+        _post_loopback_event(port, {"state": "idle"}, timeout_s=0.0)
+        _post_loopback_event(port, {"state": "idle"}, timeout_s=-0.5)
+        assert not accepted.is_set()
+    finally:
+        close_server()
