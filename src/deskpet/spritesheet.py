@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -13,6 +15,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageEnhance
 
+from deskpet.fs_safety import (
+    atomic_write_bytes,
+    atomic_write_text,
+    ensure_private_dir,
+    is_symlink_or_junction,
+    reject_symlink_ancestors,
+)
 from deskpet.models import (
     ANIMATIONS,
     ATLAS_HEIGHT,
@@ -163,7 +172,9 @@ def _validate_webp_method(webp_method: int) -> int:
 
 
 def _save_webp_image(img: Image.Image, path: Path, *, method: int) -> Path:
-    img.save(path, format="WEBP", lossless=True, method=method)
+    buffer = io.BytesIO()
+    img.save(buffer, format="WEBP", lossless=True, method=method)
+    atomic_write_bytes(path, buffer.getvalue())
     return path
 
 
@@ -174,8 +185,9 @@ def _save_animated_webp(
     duration: list[int],
     method: int,
 ) -> Path:
+    buffer = io.BytesIO()
     frames[0].save(
-        path,
+        buffer,
         format="WEBP",
         save_all=True,
         append_images=frames[1:],
@@ -185,6 +197,7 @@ def _save_animated_webp(
         lossless=True,
         method=method,
     )
+    atomic_write_bytes(path, buffer.getvalue())
     return path
 
 
@@ -214,6 +227,7 @@ def convert_sheet(
         raise ValueError(f"Input spritesheet not found: {input_path}")
     if not input_path.is_file():
         raise ValueError(f"Input spritesheet is not a regular file: {input_path}")
+    reject_symlink_ancestors(out_dir)
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"Output path exists and is not a directory: {out_dir}")
     with _open_source_image(input_path) as source:
@@ -226,7 +240,7 @@ def convert_sheet(
         )
 
     bg_rgb = detect_bg_color(img, bg_mode)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
 
     native_w = max(1, round(img.width / GRID_COLS))
     native_h = max(1, round(img.height / GRID_ROWS))
@@ -529,14 +543,19 @@ def assemble_v2_pack(
 
     if not extracted:
         raise ValueError(f"No valid animation strip frames found in {ref_dir}")
+    reject_symlink_ancestors(out_dir)
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"Output path exists and is not a directory: {out_dir}")
 
     base_scale = (CELL_HEIGHT - 16) / max(all_heights) if all_heights else 1.0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(out_dir)
     variants_dir = out_dir / "variants"
-    variants_dir.mkdir(exist_ok=True)
+    if is_symlink_or_junction(variants_dir):
+        raise OSError(errno.ELOOP, "Refusing symlinked variants directory", str(variants_dir))
+    if variants_dir.exists() and not variants_dir.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {variants_dir}")
+    ensure_private_dir(variants_dir)
 
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     save_jobs: list[Callable[[], Path]] = []
@@ -607,6 +626,6 @@ def assemble_v2_pack(
         manifest_payload["variants"] = variants_meta
 
     manifest_path = out_dir / "pet.json"
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(manifest_path, json.dumps(manifest_payload, indent=2) + "\n")
     written.append(manifest_path)
     return written
