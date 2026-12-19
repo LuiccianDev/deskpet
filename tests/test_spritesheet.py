@@ -707,3 +707,348 @@ def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
 
     with pytest.raises(OSError, match="disk full"):
         convert_sheet(src, out, bg_mode="white", no_upscale=True)
+
+
+def _reference_remove_outer_bg(cell: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> np.ndarray:
+    """Scalar loop reference implementation of remove_outer_bg."""
+    rgba = np.array(cell.convert("RGBA"))
+    rgb = rgba[:, :, :3].astype(np.int16)
+    dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
+    exterior = _flood_fill_exterior(dist <= tolerance)
+    rgba[exterior, 3] = 0
+
+    alpha = rgba[:, :, 3]
+    transparent = alpha == 0
+    padded = np.pad(transparent, 1, mode="constant", constant_values=False)
+    border_opaque = (~transparent) & (
+        padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
+    )
+    halo_dist = dist[border_opaque]
+    soft_mask = halo_dist <= (tolerance + 20)
+    if np.any(soft_mask):
+        ys, xs = np.where(border_opaque)
+        for y, x, d in zip(ys[soft_mask], xs[soft_mask], halo_dist[soft_mask], strict=True):
+            factor = max(0.0, min(1.0, (int(d) - tolerance) / 20.0))
+            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+    return rgba
+
+
+def _reference_despill_green(rgba: np.ndarray) -> np.ndarray:
+    """25-iteration nested 5x5 loop reference implementation of despill_green."""
+    out = rgba.copy()
+    alpha = out[:, :, 3]
+    transparent = alpha == 0
+    padded = np.pad(transparent, 2, mode="constant", constant_values=False)
+    near_transparent = np.zeros_like(transparent)
+    for dy in range(5):
+        for dx in range(5):
+            near_transparent |= padded[
+                dy : dy + transparent.shape[0], dx : dx + transparent.shape[1]
+            ]
+
+    edge = (~transparent) & near_transparent
+    if not np.any(edge):
+        return out
+
+    r = out[:, :, 0].astype(np.int16)
+    g = out[:, :, 1].astype(np.int16)
+    b = out[:, :, 2].astype(np.int16)
+    limit = np.maximum(r, b) + 12
+    spill = edge & (g > limit)
+    out[:, :, 1] = np.where(spill, np.clip(limit, 0, 255), out[:, :, 1])
+    return out
+
+
+def _reference_remove_chroma_green_bg(
+    img: Image.Image, bg_rgb: np.ndarray, tolerance: int
+) -> np.ndarray:
+    """Scalar loop reference implementation of _remove_chroma_green_bg."""
+    rgba = np.array(img.convert("RGBA"))
+    rgb = rgba[:, :, :3].astype(np.int16)
+    dist = np.max(np.abs(rgb - bg_rgb.astype(np.int16)), axis=2)
+    chroma_bg = (bg_rgb[1] > int(bg_rgb[0]) + 60) and (bg_rgb[1] > int(bg_rgb[2]) + 60)
+    if chroma_bg:
+        g_excess = rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2])
+        is_green_bg = (rgb[:, :, 1] > 140) & (g_excess > 65)
+        is_green_shadow = (
+            (rgb[:, :, 1] > 30) & (g_excess > 18) & (np.maximum(rgb[:, :, 0], rgb[:, :, 2]) < 110)
+        )
+        is_bg = (dist <= tolerance) | is_green_bg | is_green_shadow
+    else:
+        is_green_bg = False
+        is_bg = dist <= tolerance
+
+    exterior = _flood_fill_exterior(is_bg)
+    rgba[exterior, 3] = 0
+    if isinstance(is_green_bg, np.ndarray):
+        rgba[is_green_bg, 3] = 0
+
+    alpha = rgba[:, :, 3]
+    transparent = alpha == 0
+    padded = np.pad(transparent, 1, mode="constant", constant_values=False)
+    border_opaque = (~transparent) & (
+        padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
+    )
+    edge_dist = np.minimum(
+        dist,
+        np.maximum(0, 120 - (rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2]))),
+    )
+    ys, xs = np.where(border_opaque)
+    for y, x in zip(ys, xs, strict=True):
+        d = int(edge_dist[y, x])
+        if d <= tolerance + 16:
+            factor = max(0.0, min(1.0, (d - tolerance) / 16.0))
+            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+    return _reference_despill_green(rgba)
+
+
+@pytest.mark.parametrize("shape", [(0, 0), (1, 1), (1, 5), (5, 1), (2, 2), (16, 16)])
+def test_remove_outer_bg_vectorized_bit_exact(shape: tuple[int, int]):
+    bg = np.array([10, 20, 30], dtype=np.uint8)
+    tolerance = 28
+    h, w = shape
+    if h == 0 or w == 0:
+        img = Image.new("RGBA", (w, h))
+        got = np.array(remove_outer_bg(img, bg, tolerance=tolerance))
+        expected = _reference_remove_outer_bg(img, bg, tolerance=tolerance)
+        np.testing.assert_array_equal(got, expected)
+        return
+
+    rng = np.random.default_rng(123 + h * 31 + w)
+    arr = rng.integers(0, 256, size=(h, w, 4), dtype=np.uint8)
+    # Seed border with background and adjacent pixels spanning halo distances around tolerance..+21
+    arr[0, :] = (10, 20, 30, 255)
+    if h >= 3 and w >= 3:
+        for i in range(1, w - 1):
+            delta = tolerance + (i % 24)  # covers tolerance..tolerance+23
+            arr[1, i] = (
+                min(255, int(bg[0]) + delta),
+                int(bg[1]),
+                int(bg[2]),
+                int(100 + (i * 17) % 156),
+            )
+    img = Image.fromarray(arr, mode="RGBA")
+    got = np.array(remove_outer_bg(img, bg, tolerance=tolerance))
+    expected = _reference_remove_outer_bg(img, bg, tolerance=tolerance)
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize(
+    "shape", [(0, 0), (0, 5), (5, 0), (1, 1), (1, 5), (5, 1), (2, 3), (5, 5), (24, 32)]
+)
+def test_despill_green_separable_bit_exact(shape: tuple[int, int]):
+    h, w = shape
+    rng = np.random.default_rng(456 + h * 17 + w)
+    arr = rng.integers(0, 256, size=(h, w, 4), dtype=np.uint8)
+    if h > 0 and w > 0:
+        # Force a mix of transparent pixels and strong green spill pixels
+        transparent_mask = rng.random((h, w)) < 0.25
+        arr[transparent_mask, 3] = 0
+        arr[~transparent_mask, 3] = rng.integers(1, 256, size=int((~transparent_mask).sum()))
+        arr[:, :, 1] = np.maximum(arr[:, :, 1], 180)
+    got = despill_green(arr)
+    expected = _reference_despill_green(arr)
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("shape", [(0, 0), (1, 1), (1, 5), (5, 1), (20, 40)])
+@pytest.mark.parametrize(
+    "bg",
+    [
+        np.array([2, 250, 4], dtype=np.uint8),
+        np.array([40, 40, 40], dtype=np.uint8),
+    ],
+)
+def test_remove_chroma_green_bg_vectorized_bit_exact(shape: tuple[int, int], bg: np.ndarray):
+    tolerance = 55
+    h, w = shape
+    if h == 0 or w == 0:
+        img = Image.new("RGBA", (w, h))
+        got = np.array(_remove_chroma_green_bg(img, bg, tolerance=tolerance))
+        expected = _reference_remove_chroma_green_bg(img, bg, tolerance=tolerance)
+        np.testing.assert_array_equal(got, expected)
+        return
+
+    rng = np.random.default_rng(789 + h * 13 + w + int(bg[1]))
+    arr = np.full((h, w, 4), (int(bg[0]), int(bg[1]), int(bg[2]), 255), dtype=np.uint8)
+    if h >= 4 and w >= 6:
+        arr[2 : h - 1, 2 : w - 2] = rng.integers(40, 220, size=(h - 3, w - 4, 4), dtype=np.uint8)
+        arr[2 : h - 1, 2 : w - 2, 3] = rng.integers(80, 256, size=(h - 3, w - 4), dtype=np.uint8)
+        # Boundary halo distances spanning tolerance-4 .. tolerance+19
+        for i, x in enumerate(range(2, w - 2)):
+            delta = max(0, tolerance - 4 + (i % 24))
+            arr[2, x] = (
+                min(255, max(0, int(bg[0]) + delta)),
+                min(255, max(0, int(bg[1]) - delta)),
+                min(255, max(0, int(bg[2]) + delta // 2)),
+                int(120 + (i * 19) % 136),
+            )
+    img = Image.fromarray(arr, mode="RGBA")
+    got = np.array(_remove_chroma_green_bg(img, bg, tolerance=tolerance))
+    expected = _reference_remove_chroma_green_bg(img, bg, tolerance=tolerance)
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("no_upscale", [False, True])
+def test_convert_sheet_parallel_deterministic_and_matches_single_worker(
+    tmp_path: Path, monkeypatch, no_upscale: bool
+):
+    rng = np.random.default_rng(2026)
+    arr = np.full((220, 160, 4), (250, 250, 250, 255), dtype=np.uint8)
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            y0, y1 = row * 20 + 3, (row + 1) * 20 - 3
+            x0, x1 = col * 20 + 3, (col + 1) * 20 - 3
+            arr[y0:y1, x0:x1, :3] = rng.integers(
+                20, 230, size=(y1 - y0, x1 - x0, 3), dtype=np.uint8
+            )
+            # Soft halo border pixels around the cell sprite
+            arr[y0, x0:x1, :3] = (210, 210, 210)
+    src = tmp_path / "sheet.png"
+    Image.fromarray(arr, mode="RGBA").save(src)
+
+    out_parallel_1 = tmp_path / f"par1_{no_upscale}"
+    out_parallel_2 = tmp_path / f"par2_{no_upscale}"
+    out_single = tmp_path / f"single_{no_upscale}"
+
+    paths_1 = convert_sheet(src, out_parallel_1, bg_mode="auto", no_upscale=no_upscale)
+    paths_2 = convert_sheet(src, out_parallel_2, bg_mode="auto", no_upscale=no_upscale)
+
+    orig_executor = spritesheet.ThreadPoolExecutor
+
+    def single_worker_executor(*args, **kwargs):
+        kwargs["max_workers"] = 1
+        return orig_executor(*args, **kwargs)
+
+    monkeypatch.setattr(spritesheet, "ThreadPoolExecutor", single_worker_executor)
+    paths_single = convert_sheet(src, out_single, bg_mode="auto", no_upscale=no_upscale)
+
+    assert [p.name for p in paths_1] == [p.name for p in paths_2] == [p.name for p in paths_single]
+    for p1, p2, ps in zip(paths_1, paths_2, paths_single, strict=True):
+        with Image.open(p1) as im1, Image.open(p2) as im2, Image.open(ps) as ims:
+            np.testing.assert_array_equal(np.array(im1), np.array(im2))
+            np.testing.assert_array_equal(np.array(im1), np.array(ims))
+
+
+def test_convert_sheet_propagates_cell_worker_error(tmp_path: Path, monkeypatch):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src)
+    out = tmp_path / "out"
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("cell worker failure")
+
+    monkeypatch.setattr(spritesheet, "remove_outer_bg", boom)
+    with pytest.raises(RuntimeError, match="cell worker failure"):
+        convert_sheet(src, out, bg_mode="white", no_upscale=True)
+
+
+def _make_flow_strip(color: tuple[int, int, int], count: int = 3) -> Image.Image:
+    strip = Image.new("RGB", (count * 100 + 20, 90), (0, 255, 0))
+    for i in range(count):
+        x0 = 15 + i * 100
+        for y in range(15, 75):
+            for x in range(x0, x0 + 50):
+                strip.putpixel((x, y), color)
+    return strip
+
+
+def test_assemble_v2_pack_parallel_deterministic_and_restores_max_pixels(
+    tmp_path: Path, monkeypatch
+):
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    strip_specs = [
+        ("01_idle_aaaa11.png", (210, 100, 90), 3),
+        ("02_walk_right_bbbb22.png", (100, 120, 210), 4),
+        ("03_waving_cccc33.png", (220, 180, 80), 3),
+        ("04_jumping_dddd44.png", (180, 90, 200), 3),
+        ("05_failed_eeee55.png", (200, 70, 70), 3),
+        ("07_coding_v2_ffff66.png", (90, 170, 220), 3),
+    ]
+    for filename, color, count in strip_specs:
+        _make_flow_strip(color, count).save(ref_dir / filename, format="PNG")
+
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 25_000_000)
+
+    out_par = tmp_path / "out_par"
+    written_par = assemble_v2_pack(
+        ref_dir,
+        out_par,
+        pet_id="parallel-pet",
+        display_name="Parallel Pet",
+        description="Deterministic parallel test",
+    )
+    assert Image.MAX_IMAGE_PIXELS == 25_000_000
+
+    orig_executor = spritesheet.ThreadPoolExecutor
+
+    def single_worker_executor(*args, **kwargs):
+        kwargs["max_workers"] = 1
+        return orig_executor(*args, **kwargs)
+
+    monkeypatch.setattr(spritesheet, "ThreadPoolExecutor", single_worker_executor)
+    out_seq = tmp_path / "out_seq"
+    written_seq = assemble_v2_pack(
+        ref_dir,
+        out_seq,
+        pet_id="parallel-pet",
+        display_name="Parallel Pet",
+        description="Deterministic parallel test",
+    )
+    assert Image.MAX_IMAGE_PIXELS == 25_000_000
+
+    assert [p.relative_to(out_par) for p in written_par] == [
+        p.relative_to(out_seq) for p in written_seq
+    ]
+    for p_par, p_seq in zip(written_par, written_seq, strict=True):
+        if p_par.suffix == ".json":
+            assert p_par.read_text(encoding="utf-8") == p_seq.read_text(encoding="utf-8")
+        else:
+            with Image.open(p_par) as im_par, Image.open(p_seq) as im_seq:
+                np.testing.assert_array_equal(np.array(im_par), np.array(im_seq))
+
+
+def test_assemble_v2_pack_propagates_worker_error_and_restores_max_pixels_on_bomb(
+    tmp_path: Path, monkeypatch
+):
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    for filename, color in [
+        ("01_idle_aaaa11.png", (210, 100, 90)),
+        ("02_walk_right_bbbb22.png", (100, 120, 210)),
+        ("03_waving_cccc33.png", (220, 180, 80)),
+        ("04_jumping_dddd44.png", (180, 90, 200)),
+        ("05_failed_eeee55.png", (200, 70, 70)),
+    ]:
+        _make_flow_strip(color, count=2).save(ref_dir / filename, format="PNG")
+
+    # Worker failure in segment_strip_frames propagates cleanly and restores MAX_IMAGE_PIXELS
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 30_000_000)
+
+    def failing_segment(*args, **kwargs):
+        raise RuntimeError("strip worker failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(spritesheet, "segment_strip_frames", failing_segment)
+        with pytest.raises(RuntimeError, match="strip worker failure"):
+            assemble_v2_pack(
+                ref_dir,
+                tmp_path / "out_err",
+                pet_id="err",
+                display_name="Err",
+                description="Err",
+            )
+    assert Image.MAX_IMAGE_PIXELS == 30_000_000
+
+    # Stricter caller-configured MAX_IMAGE_PIXELS triggers DecompressionBombError and is restored
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 5_000)
+    with pytest.raises(Image.DecompressionBombError):
+        assemble_v2_pack(
+            ref_dir,
+            tmp_path / "out_bomb",
+            pet_id="bomb",
+            display_name="Bomb",
+            description="Bomb",
+        )
+    assert Image.MAX_IMAGE_PIXELS == 5_000

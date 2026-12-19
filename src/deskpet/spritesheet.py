@@ -30,14 +30,8 @@ MAX_SOURCE_IMAGE_PIXELS = 40_000_000
 
 
 @contextlib.contextmanager
-def _open_source_image(path: Path) -> Iterator[Image.Image]:
-    """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
-    size_bytes = path.stat().st_size
-    if size_bytes > MAX_SOURCE_IMAGE_BYTES:
-        raise ValueError(
-            f"Source image {path} exceeds maximum allowed size "
-            f"({size_bytes} > {MAX_SOURCE_IMAGE_BYTES} bytes)"
-        )
+def _bounded_image_pixels() -> Iterator[None]:
+    """Apply and restore Pillow's global MAX_IMAGE_PIXELS limit on the current thread."""
     previous_max = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = (
         MAX_SOURCE_IMAGE_PIXELS
@@ -45,10 +39,29 @@ def _open_source_image(path: Path) -> Iterator[Image.Image]:
         else min(previous_max, MAX_SOURCE_IMAGE_PIXELS)
     )
     try:
-        with Image.open(path, formats=list(ALLOWED_SOURCE_FORMATS)) as img:
-            yield img
+        yield
     finally:
         Image.MAX_IMAGE_PIXELS = previous_max
+
+
+@contextlib.contextmanager
+def _open_source_image_unchecked_pixels(path: Path) -> Iterator[Image.Image]:
+    """Open a source image with size and format safeguards (caller guards MAX_IMAGE_PIXELS)."""
+    size_bytes = path.stat().st_size
+    if size_bytes > MAX_SOURCE_IMAGE_BYTES:
+        raise ValueError(
+            f"Source image {path} exceeds maximum allowed size "
+            f"({size_bytes} > {MAX_SOURCE_IMAGE_BYTES} bytes)"
+        )
+    with Image.open(path, formats=list(ALLOWED_SOURCE_FORMATS)) as img:
+        yield img
+
+
+@contextlib.contextmanager
+def _open_source_image(path: Path) -> Iterator[Image.Image]:
+    """Open a source spritesheet with explicit file size, pixel, and format safeguards."""
+    with _bounded_image_pixels(), _open_source_image_unchecked_pixels(path) as img:
+        yield img
 
 
 ANIMATION_FILENAMES: dict[PetState, str] = {
@@ -123,13 +136,10 @@ def remove_outer_bg(cell: Image.Image, bg_rgb: np.ndarray, tolerance: int) -> Im
     border_opaque = (~transparent) & (
         padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
     )
-    halo_dist = dist[border_opaque]
-    soft_mask = halo_dist <= (tolerance + 20)
+    soft_mask = border_opaque & (dist <= (tolerance + 20))
     if np.any(soft_mask):
-        ys, xs = np.where(border_opaque)
-        for y, x, d in zip(ys[soft_mask], xs[soft_mask], halo_dist[soft_mask], strict=True):
-            factor = max(0.0, min(1.0, (int(d) - tolerance) / 20.0))
-            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+        factors = np.clip((dist[soft_mask].astype(np.float64) - tolerance) / 20.0, 0.0, 1.0)
+        rgba[soft_mask, 3] = (rgba[soft_mask, 3].astype(np.float64) * factors).astype(np.uint8)
 
     return Image.fromarray(rgba, mode="RGBA")
 
@@ -197,6 +207,37 @@ def _run_save_jobs(jobs: list[Callable[[], Path]]) -> list[Path]:
         return [future.result() for future in futures]
 
 
+def _process_sheet_cell(
+    row: int,
+    col: int,
+    cell: Image.Image,
+    *,
+    bg_rgb: np.ndarray | None,
+    tolerance: int,
+    no_upscale: bool,
+    native_size: tuple[int, int],
+    is_small_source: bool,
+) -> tuple[int, int, Image.Image, Image.Image | None]:
+    """Remove outer background and resize a single spritesheet cell."""
+    if bg_rgb is not None:
+        cell = remove_outer_bg(cell, bg_rgb, tolerance)
+
+    native_cell: Image.Image | None = None
+    if no_upscale:
+        native_cell = (
+            cell if cell.size == native_size else cell.resize(native_size, Image.Resampling.LANCZOS)
+        )
+
+    resized = (
+        cell
+        if cell.size == (CELL_WIDTH, CELL_HEIGHT)
+        else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
+    )
+    if is_small_source:
+        resized = ImageEnhance.Sharpness(resized).enhance(1.25)
+    return row, col, resized, native_cell
+
+
 def convert_sheet(
     input_path: Path,
     out_dir: Path,
@@ -235,6 +276,7 @@ def convert_sheet(
     atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     native_cells: dict[tuple[int, int], Image.Image] = {}
 
+    cell_jobs: list[tuple[int, int, Image.Image]] = []
     for spec in ANIMATIONS.values():
         row = spec.row
         y1 = round(row * img.height / GRID_ROWS)
@@ -242,24 +284,24 @@ def convert_sheet(
         for col in range(len(spec.frame_times_ms)):
             x1 = round(col * img.width / GRID_COLS)
             x2 = round((col + 1) * img.width / GRID_COLS)
-            cell = img.crop((x1, y1, x2, y2))
-            if bg_rgb is not None:
-                cell = remove_outer_bg(cell, bg_rgb, tolerance)
+            cell_jobs.append((row, col, img.crop((x1, y1, x2, y2))))
 
-            if no_upscale:
-                native_cells[(row, col)] = (
-                    cell
-                    if cell.size == (native_w, native_h)
-                    else cell.resize((native_w, native_h), Image.Resampling.LANCZOS)
-                )
+    if cell_jobs:
+        worker = partial(
+            _process_sheet_cell,
+            bg_rgb=bg_rgb,
+            tolerance=tolerance,
+            no_upscale=no_upscale,
+            native_size=(native_w, native_h),
+            is_small_source=is_small_source,
+        )
+        with ThreadPoolExecutor(max_workers=min(4, len(cell_jobs))) as executor:
+            futures = [executor.submit(worker, row, col, cell) for row, col, cell in cell_jobs]
+            processed_cells = [future.result() for future in futures]
 
-            resized = (
-                cell
-                if cell.size == (CELL_WIDTH, CELL_HEIGHT)
-                else cell.resize((CELL_WIDTH, CELL_HEIGHT), Image.Resampling.LANCZOS)
-            )
-            if is_small_source:
-                resized = ImageEnhance.Sharpness(resized).enhance(1.25)
+        for row, col, resized, native_cell in processed_cells:
+            if native_cell is not None:
+                native_cells[(row, col)] = native_cell
             atlas.paste(resized, (col * CELL_WIDTH, row * CELL_HEIGHT))
 
     atlas_path = out_dir / "spritesheet.webp"
@@ -301,13 +343,25 @@ def despill_green(rgba: np.ndarray) -> np.ndarray:
     out = rgba.copy()
     alpha = out[:, :, 3]
     transparent = alpha == 0
-    padded = np.pad(transparent, 2, mode="constant", constant_values=False)
-    near_transparent = np.zeros_like(transparent)
-    for dy in range(5):
-        for dx in range(5):
-            near_transparent |= padded[
-                dy : dy + transparent.shape[0], dx : dx + transparent.shape[1]
-            ]
+    h, w = transparent.shape
+    if h == 0 or w == 0:
+        return out
+    padded_h = np.pad(transparent, ((0, 0), (2, 2)), mode="constant", constant_values=False)
+    dilated_h = (
+        padded_h[:, 0:w]
+        | padded_h[:, 1 : w + 1]
+        | padded_h[:, 2 : w + 2]
+        | padded_h[:, 3 : w + 3]
+        | padded_h[:, 4 : w + 4]
+    )
+    padded_v = np.pad(dilated_h, ((2, 2), (0, 0)), mode="constant", constant_values=False)
+    near_transparent = (
+        padded_v[0:h, :]
+        | padded_v[1 : h + 1, :]
+        | padded_v[2 : h + 2, :]
+        | padded_v[3 : h + 3, :]
+        | padded_v[4 : h + 4, :]
+    )
 
     edge = (~transparent) & near_transparent
     if not np.any(edge):
@@ -355,12 +409,10 @@ def _remove_chroma_green_bg(img: Image.Image, bg_rgb: np.ndarray, tolerance: int
         dist,
         np.maximum(0, 120 - (rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2]))),
     )
-    ys, xs = np.where(border_opaque)
-    for y, x in zip(ys, xs, strict=True):
-        d = int(edge_dist[y, x])
-        if d <= tolerance + 16:
-            factor = max(0.0, min(1.0, (d - tolerance) / 16.0))
-            rgba[y, x, 3] = int(rgba[y, x, 3] * factor)
+    soft_mask = border_opaque & (edge_dist <= (tolerance + 16))
+    if np.any(soft_mask):
+        factors = np.clip((edge_dist[soft_mask].astype(np.float64) - tolerance) / 16.0, 0.0, 1.0)
+        rgba[soft_mask, 3] = (rgba[soft_mask, 3].astype(np.float64) * factors).astype(np.uint8)
 
     return Image.fromarray(despill_green(rgba), mode="RGBA")
 
@@ -486,6 +538,22 @@ def _pick_uniform_frames(frames: list[Image.Image], target_count: int) -> list[I
     return [frames[round(i * (len(frames) - 1) / (target_count - 1))] for i in range(target_count)]
 
 
+def _extract_strip_job(
+    state: PetState, ver: str, src_path: Path
+) -> tuple[PetState, str, list[Image.Image]]:
+    """Decode and segment a single Flow strip into uniformly sampled frames."""
+    with _open_source_image_unchecked_pixels(src_path) as raw:
+        bg_rgb = detect_bg_color(raw, "auto")
+        if bg_rgb is None:
+            return state, ver, []
+        frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
+    if not frames:
+        return state, ver, []
+    target_n = min(GRID_COLS, max(len(ANIMATIONS[state].frame_times_ms), len(frames)))
+    picked = _pick_uniform_frames(frames, min(GRID_COLS, target_n))
+    return state, ver, picked
+
+
 def assemble_v2_pack(
     ref_dir: Path,
     out_dir: Path,
@@ -510,19 +578,28 @@ def assemble_v2_pack(
         state, ver = classified
         grouped.setdefault(state, {})[ver] = file
 
+    strip_jobs: list[tuple[PetState, str, Path]] = [
+        (state, ver, src_path)
+        for state, versions in grouped.items()
+        for ver, src_path in sorted(versions.items())
+    ]
+
     extracted: dict[tuple[PetState, str], list[Image.Image]] = {}
     all_heights: list[int] = []
-    for state, versions in grouped.items():
-        for ver, src_path in sorted(versions.items()):
-            with _open_source_image(src_path) as raw:
-                bg_rgb = detect_bg_color(raw, "auto")
-                if bg_rgb is None:
-                    continue
-                frames = segment_strip_frames(raw, bg_rgb=bg_rgb, tolerance=55)
-            if not frames:
+    if strip_jobs:
+        with (
+            _bounded_image_pixels(),
+            ThreadPoolExecutor(max_workers=min(4, len(strip_jobs))) as executor,
+        ):
+            futures = [
+                executor.submit(_extract_strip_job, state, ver, src_path)
+                for state, ver, src_path in strip_jobs
+            ]
+            strip_results = [future.result() for future in futures]
+
+        for state, ver, picked in strip_results:
+            if not picked:
                 continue
-            target_n = min(GRID_COLS, max(len(ANIMATIONS[state].frame_times_ms), len(frames)))
-            picked = _pick_uniform_frames(frames, min(GRID_COLS, target_n))
             extracted[(state, ver)] = picked
             if ver == "v1":
                 all_heights.extend(f.height for f in picked)
