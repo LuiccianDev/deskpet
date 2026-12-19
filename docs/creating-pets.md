@@ -26,13 +26,15 @@ pets/
 
 | Field | Required | Notes |
 | :--- | :--- | :--- |
-| `id` | Yes | Unique lowercase identifier across `pets/`. |
+| `id` | Yes | Unique identifier matching `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$` across `pets/`. |
 | `displayName` | Yes | Shown in `deskpet list`, the sidecar selector, and the right-click **Character** menu. |
 | `description` | No | Optional short summary. |
 | `spriteVersionNumber` | Yes | Must be `2`. |
-| `spritesheetPath` | Yes | Relative path inside `pets/<id>/` (parent traversal is rejected). |
+| `spritesheetPath` | Yes | Relative path inside `pets/<id>/` (parent traversal and symlinks/junctions are rejected). |
 | `author` | No | Optional creator credit. |
-| `variants` | No | Optional map of `PetState` names to alternative strip definitions (`id`, `path`, `frames`, `triggers`). |
+| `variants` | No | Optional map of `PetState` names to alternative strip definitions (`id`, `path`, `frames`, `triggers`). Unique variant IDs per state, `frames` `1..8`, and non-empty trigger strings. |
+
+Pack manifests must be UTF-8 JSON objects no larger than `64 KiB`, must not contain control characters in string fields, and cannot use symlinks or junctions anywhere in the pack directory, manifest, or referenced assets. Each pack's `spritesheet.webp` must be `WEBP` no larger than `16 MiB` and `16,000,000` pixels.
 
 ### Animation Variants (`variants`)
 
@@ -77,7 +79,7 @@ Install the optional image tools (`Pillow` and `NumPy`):
 uv pip install --python .venv\Scripts\python.exe -e ".[tools]"
 ```
 
-Run `deskpet convert` on any `8x11` image sheet (`.jpg`, `.png`, `.webp`):
+Run `deskpet convert` on any `8x11` image sheet (`.jpg`, `.png`, `.webp`). Source images must be `JPEG`, `PNG`, or `WEBP`, no larger than `50 MiB` and `40,000,000` pixels, and cannot be symlinks. Output directories and export files reject symlinks/junctions and are written atomically.
 
 ```powershell
 .venv\Scripts\deskpet.exe convert path\to\sheet.png -o pets\my-pet --bg auto --tolerance 28
@@ -98,6 +100,7 @@ Run `deskpet convert` on any `8x11` image sheet (`.jpg`, `.png`, `.webp`):
 | `--bg` | `auto` | Background removal color (`auto` samples pixel `(0, 0)`, or `black`, `white`, `none`). |
 | `--tolerance` | `28` | Maximum per-channel RGB distance considered background. |
 | `--no-upscale` | `false` | Keeps native cell resolution on individual animated WebP exports instead of upscaling to `192x208`. |
+| `--webp-method` | `0` | WebP compression effort (`0` fastest … `6` smallest); values outside `0..6` are rejected. |
 
 ## Validating and Launching
 
