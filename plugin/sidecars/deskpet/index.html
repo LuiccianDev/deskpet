@@ -1355,7 +1355,6 @@ let desktopLaunching = false;
 let transitionAction = null;
 let agentBusy = false;
 let petsById = new Map();
-const thumbCache = new Map();
 let elapsed = 0;
 let prevTime = null;
 let prevCell = null;
@@ -2093,28 +2092,44 @@ async function pollStatus(force = false) {
   }
 }
 
-function drawPetThumb(thumbCanvas, img) {
+function releaseThumbImage(img) {
+  img.onload = null;
+  img.onerror = null;
+  img.src = '';
+}
+
+function drawPetThumb(thumbCanvas, img, isThumb = false) {
   const tctx = thumbCanvas.getContext('2d');
   if (!tctx || !img.complete || img.naturalWidth <= 0) return;
+  tctx.clearRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+  if (isThumb || (img.naturalWidth <= thumbCanvas.width && img.naturalHeight <= thumbCanvas.height)) {
+    tctx.drawImage(img, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    return;
+  }
   const cw = Math.min(img.naturalWidth, config.cellWidth || 192);
   const ch = Math.min(img.naturalHeight, config.cellHeight || 208);
   const cropH = Math.min(ch, Math.round(cw * 0.92));
-  tctx.clearRect(0, 0, thumbCanvas.width, thumbCanvas.height);
   tctx.drawImage(img, 0, 0, cw, cropH, 0, 0, thumbCanvas.width, thumbCanvas.height);
 }
 
 function loadPetThumb(petId, thumbCanvas) {
-  let img = thumbCache.get(petId);
-  if (!img) {
-    img = new Image();
-    img.src = `/api/sprite/${encodeURIComponent(petId)}`;
-    thumbCache.set(petId, img);
-  }
-  if (img.complete && img.naturalWidth > 0) {
-    drawPetThumb(thumbCanvas, img);
-  } else {
-    img.addEventListener('load', () => drawPetThumb(thumbCanvas, img), {once: true});
-  }
+  const encodedId = encodeURIComponent(petId);
+  const img = new Image();
+  let triedFallback = false;
+
+  img.onload = () => {
+    drawPetThumb(thumbCanvas, img, !triedFallback);
+    releaseThumbImage(img);
+  };
+  img.onerror = () => {
+    if (!triedFallback) {
+      triedFallback = true;
+      img.src = `/api/sprite/${encodedId}`;
+      return;
+    }
+    releaseThumbImage(img);
+  };
+  img.src = `/api/thumb/${encodedId}`;
 }
 
 function syncActivePetCard() {
