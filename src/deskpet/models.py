@@ -149,11 +149,25 @@ class PetPack:
     spritesheet_file: Path
 
 
+def has_control_chars(value: str) -> bool:
+    """Return True if value contains NUL or ASCII control characters."""
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _require_non_empty_str(raw: dict, key: str, path: Path) -> str:
     value = raw.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ManifestError(f"{path}: missing or invalid '{key}'")
     return value.strip()
+
+
+def _require_safe_asset_path(raw: dict, key: str, path: Path) -> str:
+    raw_value = raw.get(key)
+    if isinstance(raw_value, str) and has_control_chars(raw_value):
+        raise ManifestError(
+            f"{path}: invalid '{key}' {raw_value!r} (must not contain control characters)"
+        )
+    return _require_non_empty_str(raw, key, path)
 
 
 def _require_safe_id(raw: dict, key: str, path: Path) -> str:
@@ -188,7 +202,7 @@ def load_manifest(manifest_path: Path) -> PetManifest:
 
     pet_id = _require_safe_id(raw, "id", manifest_path)
     display_name = _require_non_empty_str(raw, "displayName", manifest_path)
-    spritesheet_path = _require_non_empty_str(raw, "spritesheetPath", manifest_path)
+    spritesheet_path = _require_safe_asset_path(raw, "spritesheetPath", manifest_path)
 
     version = raw.get("spriteVersionNumber")
     if (
@@ -250,7 +264,7 @@ def _parse_variants(
                     f"{manifest_path}: duplicate variant id '{vid}' in state '{state_key}'"
                 )
             seen_ids.add(vid)
-            vpath = _require_non_empty_str(item, "path", manifest_path)
+            vpath = _require_safe_asset_path(item, "path", manifest_path)
             frames = item.get("frames")
             if (
                 not isinstance(frames, int)

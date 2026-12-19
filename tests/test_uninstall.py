@@ -617,6 +617,205 @@ def test_uninstall_stops_bridge_with_custom_state_file_independent_of_env(
         server.stop()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_uninstall_recovers_0o500_subdir_with_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("keep", encoding="utf-8")
+
+    ro_subdir = plugin_dir / "scripts" / "ro_sym_dir"
+    ro_subdir.mkdir()
+    link_path = ro_subdir / "escape_link"
+    os.symlink(outside_dir, link_path, target_is_directory=True)
+    os.chmod(ro_subdir, 0o500)
+
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=False,
+            bridge_port=47890,
+            state_file=tmp_path / ".deskpet" / "state.json",
+        )
+    finally:
+        if ro_subdir.exists():
+            os.chmod(ro_subdir, 0o700)
+
+    assert report.refused_reason is None
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert not plugin_dir.exists()
+    assert outside_file.is_file()
+    assert outside_file.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_uninstall_recovers_0o400_non_searchable_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    non_searchable = plugin_dir / "sidecars" / "deskpet" / "locked_400"
+    non_searchable.mkdir()
+    inner_file = non_searchable / "data.txt"
+    inner_file.write_text("locked", encoding="utf-8")
+    os.chmod(non_searchable, 0o400)
+
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=False,
+            bridge_port=47890,
+            state_file=tmp_path / ".deskpet" / "state.json",
+        )
+    finally:
+        if non_searchable.exists():
+            os.chmod(non_searchable, 0o700)
+
+    assert report.refused_reason is None
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert not plugin_dir.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_uninstall_recovers_0o500_plugin_and_state_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("DESKPET_DATA_DIR", raising=False)
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("untouched", encoding="utf-8")
+
+    state_dir = tmp_path / ".deskpet"
+    state_dir.mkdir()
+    state_file = state_dir / "state.json"
+    state_file.write_text("{}", encoding="utf-8")
+    state_link = state_dir / "ephemeral.tmp"
+    os.symlink(outside_file, state_link)
+
+    os.chmod(plugin_dir, 0o500)
+    os.chmod(state_dir, 0o500)
+
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=True,
+            bridge_port=47890,
+            state_file=state_file,
+        )
+    finally:
+        if plugin_dir.exists():
+            os.chmod(plugin_dir, 0o700)
+        if state_dir.exists():
+            os.chmod(state_dir, 0o700)
+
+    assert report.refused_reason is None
+    assert report.skipped == []
+    assert report.exit_code == 0
+    assert not plugin_dir.exists()
+    assert not state_dir.exists()
+    assert outside_file.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_uninstall_records_persistent_permission_error_in_unlink_nested_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.post_bridge", lambda *_a, **_kw: False)
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+
+    plugin_dir = tmp_path / "plugins" / "deskpet"
+    _make_owned_plugin(plugin_dir)
+
+    ro_subdir = plugin_dir / "sidecars" / "deskpet" / "unfixable"
+    ro_subdir.mkdir()
+    (ro_subdir / "item.txt").write_text("x", encoding="utf-8")
+    os.chmod(ro_subdir, 0o400)
+
+    real_chmod = os.chmod
+
+    def deny_chmod(path, mode, *args, **kwargs):
+        if Path(path) == ro_subdir:
+            raise PermissionError(13, "chmod denied")
+        return real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr("deskpet.uninstall.os.chmod", deny_chmod)
+
+    try:
+        report = uninstall_plugin(
+            plugin_dir,
+            purge_state=False,
+            bridge_port=47890,
+            state_file=tmp_path / ".deskpet" / "state.json",
+        )
+    finally:
+        if ro_subdir.exists():
+            real_chmod(ro_subdir, 0o700)
+
+    assert report.refused_reason is None
+    assert report.exit_code == 2
+    assert any(path.name == "sidecars" and "chmod denied" in err for path, err in report.skipped)
+    assert (plugin_dir / "plugin.json").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permission bits")
+def test_remove_file_with_retry_does_not_chmod_parent_outside_root_or_when_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("deskpet.uninstall.time.sleep", lambda _s: None)
+
+    # 1) resolved_root is None -> must not chmod read-only parent directory.
+    ro_dir_none = tmp_path / "ro_none"
+    ro_dir_none.mkdir()
+    target_none = ro_dir_none / "file.txt"
+    target_none.write_text("keep", encoding="utf-8")
+    os.chmod(ro_dir_none, 0o500)
+
+    try:
+        removed: list[Path] = []
+        skipped: list[tuple[Path, str]] = []
+        _remove_file_with_retry(target_none, None, removed, skipped)
+        assert removed == []
+        assert len(skipped) == 1
+        assert stat.S_IMODE(ro_dir_none.stat().st_mode) == 0o500
+    finally:
+        os.chmod(ro_dir_none, 0o700)
+
+    # 2) Symlink inside read-only parent outside resolved_root -> must not chmod parent.
+    allowed_root = tmp_path / "allowed_root"
+    allowed_root.mkdir()
+    outside_ro_dir = tmp_path / "outside_ro"
+    outside_ro_dir.mkdir()
+    real_target = tmp_path / "real.txt"
+    real_target.write_text("safe", encoding="utf-8")
+    outside_link = outside_ro_dir / "link.txt"
+    os.symlink(real_target, outside_link)
+    os.chmod(outside_ro_dir, 0o500)
+
+    try:
+        removed2: list[Path] = []
+        skipped2: list[tuple[Path, str]] = []
+        _remove_file_with_retry(outside_link, allowed_root.resolve(), removed2, skipped2)
+        assert removed2 == []
+        assert len(skipped2) == 1
+        assert stat.S_IMODE(outside_ro_dir.stat().st_mode) == 0o500
+    finally:
+        os.chmod(outside_ro_dir, 0o700)
+
+
 def test_verify_plugin_ownership_rejects_deeply_nested_manifest(tmp_path: Path):
     from deskpet.uninstall import verify_plugin_ownership
 

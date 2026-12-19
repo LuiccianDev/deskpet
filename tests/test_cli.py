@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -487,3 +488,85 @@ def test_render_hook_config_and_install_plugin_reject_deeply_nested_json(tmp_pat
     assert rc_sidecar == 1
     assert err_sidecar.startswith("Error: ")
     assert "Traceback" not in err_sidecar
+
+
+@pytest.mark.parametrize("with_pillow", [True, False])
+def test_cli_launch_rejects_non_webp_and_wrong_dimensions_with_and_without_pillow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, with_pillow: bool
+):
+    import builtins
+    import types
+
+    bad_png = _write_valid_pack(tmp_path, "disguised")
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(bad_png / "spritesheet.webp", format="PNG")
+
+    wrong_dim = _write_valid_pack(tmp_path, "small")
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(wrong_dim / "spritesheet.webp", format="WEBP")
+
+    called = False
+
+    def fake_run_app(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+
+    if not with_pillow:
+        orig_import = builtins.__import__
+
+        def block_pil(name, *args, **kwargs):
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("Pillow not installed")
+            return orig_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", block_pil)
+
+    code = main(["--pets-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert not called
+    assert "no valid pet packs" in err.lower()
+    assert "skipping invalid pet pack" in err.lower()
+
+
+def test_cli_convert_rejects_symlinked_outputs_with_exit_1(tmp_path: Path, capsys):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_out"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code = main(["convert", str(src), "-o", str(sym_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert list(real_dir.iterdir()) == []
+
+    code = main(
+        ["convert", str(src), "-o", str(sym_dir / "nested"), "--bg", "white", "--no-upscale"]
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not (real_dir / "nested").exists()
+
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("keep-me", encoding="utf-8")
+    out_dir = tmp_path / "out_with_symlink_file"
+    out_dir.mkdir()
+    os.symlink(sentinel, out_dir / "spritesheet.webp")
+
+    code = main(["convert", str(src), "-o", str(out_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert sentinel.read_text(encoding="utf-8") == "keep-me"

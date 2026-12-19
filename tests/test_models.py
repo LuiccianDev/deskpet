@@ -354,6 +354,91 @@ def test_load_manifest_accepts_same_variant_id_across_different_states(tmp_path:
     assert manifest.variants["review"][0].id == "v2"
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "spritesheet\x00.webp",
+        "\x00",
+        "spritesheet.webp\n",
+        "\nspritesheet.webp",
+        "sub\r/spritesheet.webp",
+        "sub\t/spritesheet.webp",
+        "sheet\x1f.webp",
+        "sheet\x7f.webp",
+    ],
+)
+def test_load_manifest_rejects_control_chars_in_spritesheet_path(tmp_path: Path, bad_path: str):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": bad_path,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="control characters"):
+        load_manifest(path)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "variants/coding\x00.webp",
+        "\x00",
+        "variants/coding.webp\n",
+        "variants/\tcoding.webp",
+        "variants/coding\x1f.webp",
+        "variants/coding\x7f.webp",
+    ],
+)
+def test_load_manifest_rejects_control_chars_in_variant_path(tmp_path: Path, bad_path: str):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "spritesheet.webp",
+                "variants": {"coding": [{"id": "v2", "path": bad_path, "frames": 6}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="control characters"):
+        load_manifest(path)
+
+
+def test_load_manifest_accepts_subdirectories_spaces_and_unicode_paths(tmp_path: Path):
+    path = tmp_path / "pet.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "amber",
+                "displayName": "Amber",
+                "description": "test",
+                "spriteVersionNumber": 2,
+                "spritesheetPath": "assets/my sheet 日本語.webp",
+                "variants": {
+                    "coding": [
+                        {"id": "v2", "path": "variants/coding v2 東京.webp", "frames": 6},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = load_manifest(path)
+    assert manifest.spritesheet_path == "assets/my sheet 日本語.webp"
+    assert manifest.variants["coding"][0].path == "variants/coding v2 東京.webp"
+
+
 def test_load_manifest_rejects_deeply_nested_json(tmp_path: Path):
     path = tmp_path / "pet.json"
     path.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")

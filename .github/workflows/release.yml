@@ -15,15 +15,17 @@ permissions:
   contents: read
 
 jobs:
-  build-and-release:
-    name: Build & GitHub Release
+  build:
+    name: Build & Verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -92,15 +94,8 @@ jobs:
           print(f"Verified {len(required)} bundled wheel assets cleanly.")
           '
 
-      - name: Upload distribution artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist
-          path: dist/*
-
-      - name: Create GitHub Release
+      - name: Extract release notes
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           uv run --no-project --python 3.12 python -c '
@@ -121,14 +116,66 @@ jobs:
           )
           pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
           '
-          gh release create "$RELEASE_TAG" dist/* \
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/*
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  github-release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Download release notes artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: .
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd dist && LC_ALL=C sha256sum *) > SHA256SUMS.txt
+          (cd dist && sha256sum -c ../SHA256SUMS.txt)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* SHA256SUMS.txt \
+            --repo "$GH_REPO" \
             --title "Deskpet $RELEASE_TAG" \
             --notes-file release-notes.md \
             --generate-notes
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build-and-release
+    needs: github-release
     runs-on: ubuntu-latest
     environment:
       name: pypi
