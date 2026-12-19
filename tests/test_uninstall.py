@@ -814,3 +814,15 @@ def test_remove_file_with_retry_does_not_chmod_parent_outside_root_or_when_none(
         assert stat.S_IMODE(outside_ro_dir.stat().st_mode) == 0o500
     finally:
         os.chmod(outside_ro_dir, 0o700)
+
+
+def test_verify_plugin_ownership_rejects_deeply_nested_manifest(tmp_path: Path):
+    from deskpet.uninstall import verify_plugin_ownership
+
+    nested_dir = tmp_path / "nested_plugin"
+    nested_dir.mkdir()
+    (nested_dir / "plugin.json").write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+
+    reason = verify_plugin_ownership(nested_dir)
+    assert reason is not None
+    assert "unreadable plugin.json" in reason
