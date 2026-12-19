@@ -7,7 +7,9 @@ import sys
 import time
 
 DEFAULT_BRIDGE_PORT = 47890
+DEFAULT_HOOK_TIMEOUT_S = 0.2
 MAX_HOOK_STDIN_BYTES = 2 * 1024 * 1024
+MAX_BRIDGE_RESPONSE_BYTES = 64 * 1024
 _SIMPLE = {
     "SessionStart": ("waving", "Hi~!", False),
     "PreInvocation": ("waiting", "Thinking...", True),
@@ -293,11 +295,22 @@ def main(argv=None):
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
             f"{auth}Connection: close\r\n\r\n"
         ).encode("ascii") + body
-        with socket.create_connection((b"127.0.0.1", port), timeout=0.2) as sock:
-            sock.settimeout(0.2)
-            sock.sendall(hdrs)
-            while sock.recv(4096):
-                pass
+        deadline = time.monotonic() + DEFAULT_HOOK_TIMEOUT_S
+        with socket.create_connection((b"127.0.0.1", port), timeout=DEFAULT_HOOK_TIMEOUT_S) as sock:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                sock.settimeout(remaining)
+                sock.sendall(hdrs)
+                received = 0
+                while received < MAX_BRIDGE_RESPONSE_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(min(4096, MAX_BRIDGE_RESPONSE_BYTES - received))
+                    if not chunk:
+                        break
+                    received += len(chunk)
     except Exception:  # noqa: S110 - hook runner must always exit 0
         pass
     return 0

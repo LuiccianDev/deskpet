@@ -790,3 +790,118 @@ def test_large_post_tool_use_error_payload_over_64kib_updates_state(tmp_path: Pa
     assert snap.message == "ERR!"
     assert snap.agent_busy is True
     assert snap.trigger == "PostToolUse:error"
+
+
+def _start_loopback_responder(handler):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+    stop_event = threading.Event()
+    accepted = threading.Event()
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            accepted.set()
+            with conn:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(4096)
+                    handler(conn, stop_event)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+
+    def _close() -> None:
+        stop_event.set()
+        srv.close()
+        thread.join(timeout=2.0)
+
+    return port, accepted, _close
+
+
+def test_dispatch_hook_stdin_caps_fast_streaming_response(tmp_path: Path):
+    def _stream_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+        chunk = b"x" * 4096
+        for _ in range(1000):
+            if stop_event.is_set():
+                break
+            conn.sendall(chunk)
+            time.sleep(0.002)
+
+    port, accepted, close_server = _start_loopback_responder(_stream_handler)
+    try:
+        state_file = tmp_path / "state.json"
+        start = time.monotonic()
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=port,
+            state_file=state_file,
+            timeout_s=0.2,
+        )
+        elapsed = time.monotonic() - start
+        assert ok is True
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_dispatch_hook_stdin_enforces_monotonic_deadline_against_trickling_listener(
+    tmp_path: Path,
+):
+    def _trickle_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        for _ in range(40):
+            if stop_event.is_set():
+                break
+            conn.sendall(b"a")
+            time.sleep(0.05)
+
+    port, accepted, close_server = _start_loopback_responder(_trickle_handler)
+    try:
+        state_file = tmp_path / "state.json"
+        start = time.monotonic()
+        ok = dispatch_hook_stdin(
+            '{"hookEventName": "Stop"}',
+            port=port,
+            state_file=state_file,
+            timeout_s=0.2,
+        )
+        elapsed = time.monotonic() - start
+        assert ok is True
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_post_loopback_event_returns_early_on_non_positive_timeout():
+    from deskpet.hooks import _post_loopback_event
+
+    def _noop_handler(_conn: socket.socket, _stop_event: threading.Event) -> None:
+        pass
+
+    port, accepted, close_server = _start_loopback_responder(_noop_handler)
+    try:
+        _post_loopback_event(port, {"state": "idle"}, timeout_s=0.0)
+        _post_loopback_event(port, {"state": "idle"}, timeout_s=-0.5)
+        assert not accepted.is_set()
+    finally:
+        close_server()

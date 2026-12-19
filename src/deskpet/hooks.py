@@ -323,6 +323,8 @@ def _post_loopback_event(
     token: str | None = None,
 ) -> None:
     """Best-effort raw-socket HTTP/1.1 POST /event to 127.0.0.1, draining the response."""
+    if timeout_s <= 0:
+        return
     safe_port = port if 1 <= port <= 65535 else DEFAULT_BRIDGE_PORT
     body = json.dumps(payload).encode("utf-8")
     header_lines = [
@@ -336,13 +338,21 @@ def _post_loopback_event(
     header_lines.append("Connection: close")
     request_bytes = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
 
+    deadline = time.monotonic() + timeout_s
     try:
         with socket.create_connection((b"127.0.0.1", safe_port), timeout=timeout_s) as sock:
-            sock.settimeout(timeout_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            sock.settimeout(remaining)
             sock.sendall(request_bytes)
             received = 0
             while received < MAX_BRIDGE_RESPONSE_BYTES:
-                chunk = sock.recv(4096)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(min(4096, MAX_BRIDGE_RESPONSE_BYTES - received))
                 if not chunk:
                     break
                 received += len(chunk)
