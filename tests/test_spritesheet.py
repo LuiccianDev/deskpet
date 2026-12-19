@@ -707,3 +707,57 @@ def test_convert_sheet_propagates_worker_oserror(tmp_path: Path, monkeypatch):
 
     with pytest.raises(OSError, match="disk full"):
         convert_sheet(src, out, bg_mode="white", no_upscale=True)
+
+
+def test_convert_sheet_reads_once_via_safe_io_and_rejects_symlink_and_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import io
+    import os
+
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (80, 110), (255, 255, 255)).save(src, format="PNG")
+
+    # 1. Verify single read via read_regular_file_bytes and in-memory BytesIO decode
+    read_calls: list[Path] = []
+    orig_read = spritesheet.read_regular_file_bytes
+
+    def spy_read(path: Path, *, max_bytes: int):
+        read_calls.append(path)
+        return orig_read(path, max_bytes=max_bytes)
+
+    open_inputs: list[object] = []
+    orig_open = Image.open
+
+    def spy_open(fp, *args, **kwargs):
+        open_inputs.append(fp)
+        return orig_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(spritesheet, "read_regular_file_bytes", spy_read)
+    monkeypatch.setattr(Image, "open", spy_open)
+
+    convert_sheet(src, tmp_path / "out", bg_mode="white", no_upscale=True)
+    assert read_calls == [src]
+    assert len(open_inputs) == 1
+    assert isinstance(open_inputs[0], io.BytesIO)
+    monkeypatch.undo()
+
+    # 2. Symlinked source rejected without creating out_dir
+    sym_src = tmp_path / "sym_sheet.png"
+    out_sym = tmp_path / "out_sym"
+    try:
+        os.symlink(src, sym_src)
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+    with pytest.raises(ValueError, match="symlink"):
+        convert_sheet(sym_src, out_sym, bg_mode="white", no_upscale=True)
+    assert not out_sym.exists()
+
+    # 3. FIFO source rejected without blocking (POSIX)
+    if hasattr(os, "mkfifo"):
+        fifo_src = tmp_path / "fifo_sheet.png"
+        os.mkfifo(fifo_src)
+        out_fifo = tmp_path / "out_fifo"
+        with pytest.raises(ValueError, match="not a regular file"):
+            convert_sheet(fifo_src, out_fifo, bg_mode="white", no_upscale=True)
+        assert not out_fifo.exists()

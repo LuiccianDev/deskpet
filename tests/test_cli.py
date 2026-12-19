@@ -436,3 +436,43 @@ def test_install_plugin_persists_deskpet_data_dir_in_sidecar_env(tmp_path: Path,
         (target_without_env / "sidecars" / "deskpet" / "sidecar.json").read_text(encoding="utf-8")
     )
     assert "DESKPET_DATA_DIR" not in sidecar_without_env["env"]
+
+
+@pytest.mark.parametrize("with_pillow", [True, False])
+def test_cli_launch_rejects_non_webp_and_wrong_dimensions_with_and_without_pillow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, with_pillow: bool
+):
+    import builtins
+    import types
+
+    bad_png = _write_valid_pack(tmp_path, "disguised")
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(bad_png / "spritesheet.webp", format="PNG")
+
+    wrong_dim = _write_valid_pack(tmp_path, "small")
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(wrong_dim / "spritesheet.webp", format="WEBP")
+
+    called = False
+
+    def fake_run_app(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setitem(sys.modules, "deskpet.ui", types.SimpleNamespace(run_app=fake_run_app))
+
+    if not with_pillow:
+        orig_import = builtins.__import__
+
+        def block_pil(name, *args, **kwargs):
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("Pillow not installed")
+            return orig_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", block_pil)
+
+    code = main(["--pets-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert not called
+    assert "no valid pet packs" in err.lower()
+    assert "skipping invalid pet pack" in err.lower()

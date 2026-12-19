@@ -14,6 +14,7 @@ QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 
 from deskpet.fs_safety import advisory_file_lock  # noqa: E402
 from deskpet.hooks import STATE_LOCK_FILENAME  # noqa: E402
+from deskpet.models import ATLAS_HEIGHT, ATLAS_WIDTH  # noqa: E402
 from deskpet.registry import discover_pets  # noqa: E402
 from deskpet.ui import PetWindow  # noqa: E402
 
@@ -40,7 +41,7 @@ def _create_minimal_packs(pets_dir: Path, pet_ids: tuple[str, ...]) -> dict:
             ),
             encoding="utf-8",
         )
-        Image.new("RGBA", (16, 16), (100, 180, 255, 255)).save(
+        Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (100, 180, 255, 255)).save(
             pack_dir / "spritesheet.webp", format="WEBP"
         )
     return discover_pets(pets_dir)

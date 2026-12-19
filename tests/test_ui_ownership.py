@@ -114,13 +114,55 @@ def _install_qt_stubs(monkeypatch):
         def close(self) -> None:
             pass
 
+    class _FakeQSize:
+        def __init__(self, width: int, height: int) -> None:
+            self._w = width
+            self._h = height
+
+        def isValid(self) -> bool:
+            return self._w > 0 and self._h > 0
+
+        def width(self) -> int:
+            return self._w
+
+        def height(self) -> int:
+            return self._h
+
+    class _FakeQByteArray:
+        def __init__(self, data: bytes = b"") -> None:
+            self._data = data
+
+    class _FakeQIODeviceBase:
+        class OpenModeFlag:
+            ReadOnly = 1
+
+    class _FakeQBuffer:
+        def __init__(self, data: _FakeQByteArray | None = None) -> None:
+            self._data = data
+
+        def open(self, _mode: int) -> bool:
+            return True
+
+        def close(self) -> None:
+            pass
+
     class _FakeQImage:
         def isNull(self) -> bool:
             return False
 
     class _FakeQImageReader:
-        def __init__(self, _path: str) -> None:
-            self._path = _path
+        def __init__(self, _device: object, _fmt: object = None) -> None:
+            self._device = _device
+            self._fmt = _fmt
+
+        def setDecideFormatFromContent(self, _enabled: bool) -> None:
+            pass
+
+        def canRead(self) -> bool:
+            return True
+
+        def size(self) -> _FakeQSize:
+            return _FakeQSize(1536, 2288)
 
         def setClipRect(self, _rect: object) -> None:
             pass
@@ -180,6 +222,9 @@ def _install_qt_stubs(monkeypatch):
             RightButton = 2
 
     qtcore = types.ModuleType("PySide6.QtCore")
+    qtcore.QBuffer = _FakeQBuffer
+    qtcore.QByteArray = _FakeQByteArray
+    qtcore.QIODeviceBase = _FakeQIODeviceBase
     qtcore.QObject = _FakeQObject
     qtcore.QPoint = object
     qtcore.QRect = lambda *_args, **_kwargs: object()

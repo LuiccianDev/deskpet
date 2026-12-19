@@ -432,3 +432,111 @@ def test_discover_pets_with_errors_isolates_per_pack_oserror(tmp_path: Path, mon
     assert list(packs.keys()) == ["kitsune"]
     assert len(errors) == 1
     assert "amber" in errors[0]
+
+
+def test_validate_pack_reads_each_asset_once_without_reopening_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import io
+
+    pet_dir = _write_pack(tmp_path, "single-read")
+    vdir = pet_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(vdir / "coding_v2.webp", format="WEBP")
+    data = json.loads((pet_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (pet_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+    pack = discover_pets(tmp_path)["single-read"]
+
+    read_paths: list[Path] = []
+    orig_read = registry.read_regular_file_bytes
+
+    def spy_read(path: Path, *, max_bytes: int):
+        read_paths.append(path)
+        return orig_read(path, max_bytes=max_bytes)
+
+    open_inputs: list[object] = []
+    orig_open = Image.open
+
+    def spy_open(fp, *args, **kwargs):
+        open_inputs.append(fp)
+        return orig_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "read_regular_file_bytes", spy_read)
+    monkeypatch.setattr(Image, "open", spy_open)
+
+    assert validate_pack(pack, check_dimensions=True) == []
+    assert len(read_paths) == 2
+    assert len(open_inputs) == 2
+    assert all(isinstance(fp, io.BytesIO) for fp in open_inputs)
+
+
+def test_validate_pack_rejects_fifo_without_blocking(tmp_path: Path):
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not available on this platform")
+
+    pet_dir = _write_pack(tmp_path, "fifo-pack")
+    sprite = pet_dir / "spritesheet.webp"
+    sprite.unlink()
+    os.mkfifo(sprite)
+    pack = discover_pets(tmp_path)["fifo-pack"]
+
+    errors = validate_pack(pack, check_dimensions=True)
+    assert any("must be a regular file" in err for err in errors)
+
+
+def test_validate_pack_without_pillow_enforces_webp_format_dimensions_alpha_and_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import builtins
+
+    orig_import = builtins.__import__
+
+    def block_pil(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("Pillow not installed")
+        return orig_import(name, *args, **kwargs)
+
+    # Prepare fixtures while Pillow is still importable
+    valid_dir = _write_pack(tmp_path, "valid-vp8x")
+    vdir = valid_dir / "variants"
+    vdir.mkdir()
+    Image.new("RGBA", (1152, 208), (0, 0, 0, 0)).save(
+        vdir / "coding_v2.webp", format="WEBP", lossless=True
+    )
+    data = json.loads((valid_dir / "pet.json").read_text(encoding="utf-8"))
+    data["variants"] = {"coding": [{"id": "v2", "path": "variants/coding_v2.webp", "frames": 6}]}
+    (valid_dir / "pet.json").write_text(json.dumps(data), encoding="utf-8")
+
+    png_dir = _write_pack(tmp_path, "disguised-png")
+    Image.new("RGBA", (1536, 2288), (0, 0, 0, 0)).save(png_dir / "spritesheet.webp", format="PNG")
+
+    _write_pack(tmp_path, "wrong-size", size=(100, 100))
+
+    rgb_dir = _write_pack(tmp_path, "opaque-rgb")
+    Image.new("RGB", (1536, 2288), (255, 0, 0)).save(rgb_dir / "spritesheet.webp", format="WEBP")
+
+    packs = discover_pets(tmp_path)
+    monkeypatch.setattr(builtins, "__import__", block_pil)
+
+    # Valid VP8X atlas + VP8L variant pass without Pillow
+    assert validate_pack(packs["valid-vp8x"], check_dimensions=True) == []
+
+    # Disguised PNG rejected without Pillow
+    png_errors = validate_pack(packs["disguised-png"], check_dimensions=True)
+    assert any("unreadable spritesheet" in err for err in png_errors)
+
+    # Wrong atlas dimensions rejected without Pillow
+    small_errors = validate_pack(packs["wrong-size"], check_dimensions=True)
+    assert any("1536x2288" in err for err in small_errors)
+
+    # Opaque RGB (VP8 ) rejected without Pillow
+    rgb_errors = validate_pack(packs["opaque-rgb"], check_dimensions=True)
+    assert any("must be RGBA, got RGB" in err for err in rgb_errors)
+
+    # Pixel ceiling enforced without Pillow
+    monkeypatch.setattr(registry, "MAX_PACK_IMAGE_PIXELS", 1_000_000)
+    bomb_errors = validate_pack(packs["valid-vp8x"], check_dimensions=True)
+    assert any("unreadable spritesheet" in err and "limit" in err.lower() for err in bomb_errors)
