@@ -43,10 +43,11 @@ deskpet --no-bridge
 ## Capabilities
 
 - **Low memory footprint:** Native `QPainter` rendering on `PySide6-Essentials` keeps runtime dependencies minimal.
-- **Data-driven pet packs:** Discovers every `pets/<id>/pet.json` (`spriteVersionNumber: 2`) with boundary containment and `1536x2288` atlas validation.
+- **Data-driven pet packs:** Discovers every `pets/<id>/pet.json` (`spriteVersionNumber: 2`) with boundary containment, symlink/junction rejection, strict ID/format/size validation, and `1536x2288` atlas validation.
 - **Interactive behavior:** Autonomous walking and mood changes, click reactions, double-click focus mode, fast-drag startle response, and right-click pet switching.
 - **Decoupled Antigravity integration:** Connects lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) over `127.0.0.1` and `~/.deskpet/state.json`, with an optional `aux_pane` sidecar panel, native Antigravity theme synchronization (`theme.py`), and seamless Undock/Dock switching (**Release to Desktop** / **Recall to Panel**). Each layer operates independently.
-- **Spritesheet CLI:** `deskpet convert` slices `8x11` sheets, removes outer backgrounds via perimeter flood-fill, and exports `1536x2288` RGBA WebP atlases plus animated previews.
+- **Hardened local I/O and loopback security:** Uses atomic symlink-safe file I/O (`deskpet.fs_safety`) for state, theme, tokens, manifests, plugin staging, and exports; the bridge and sidecar enforce per-session bearer tokens, strict `Host`/`Origin`/`Sec-Fetch-Site` checks, CSP/security headers, and bounded request bodies.
+- **Spritesheet CLI:** `deskpet convert` slices `8x11` sheets, removes outer backgrounds via vectorized perimeter flood-fill, supports `--webp-method 0..6`, and exports `1536x2288` RGBA WebP atlases plus animated previews.
 
 ## Included Pets
 
@@ -70,7 +71,7 @@ deskpet install-plugin
 deskpet install-plugin --without-sidecar
 ```
 
-The optional sidecar panel features a compact 2-tab layout (**Control** and **Stage**), a WebGL1 **Aurora** shader (`Aurora`, `Glow`, and `Solid` backdrop modes with `Character`, `IDE Theme`, and `Custom` palettes), live Antigravity theme synchronization (applied from the first paint, reading `%APPDATA%\Antigravity\app_storage.json` read-only on Windows, overridable via `DESKPET_THEME_FILE`), and **Release to Desktop** / **Recall to Panel** controls so the companion never appears duplicated.
+The optional sidecar panel features a compact 2-tab layout (**Control** and **Stage**), a WebGL1 **Aurora** shader (`Aurora`, `Glow`, and `Solid` backdrop modes with `Character`, `IDE Theme`, and `Custom` palettes), live Antigravity theme synchronization (applied from the first paint, reading `%APPDATA%\Antigravity\app_storage.json` read-only on Windows, overridable via `DESKPET_THEME_FILE`), a companion strip with cached thumbnails, a focus timer (25/50-minute presets), quick tasks, swap-able widgets, a slash-command bar with timed reminders, and **Release to Desktop** / **Recall to Panel** controls so the companion never appears duplicated.
 
 See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/blob/master/docs/antigravity-integration.md) for independent operating modes, HTTP endpoints, port configuration (`--hook-port` / `DESKPET_PORT`), and troubleshooting.
 
@@ -84,7 +85,7 @@ See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/b
 | `deskpet hook` | Read an Antigravity hook JSON payload from `stdin`, persist `state.json`, notify the bridge, and exit `0`. |
 | `deskpet install-plugin [--target DIR] [--plugin-src DIR] [--pets-dir DIR] [--without-sidecar]` | Install the Antigravity hooks plugin and optional sidecar. |
 | `deskpet uninstall-plugin [--target DIR] [--purge-state]` | Safely remove the Antigravity plugin (and optionally `~/.deskpet/state.json`). |
-| `deskpet convert INPUT [-o OUT_DIR] [--bg {auto,black,white,none}] [--tolerance N] [--no-upscale]` | Convert an `8x11` spritesheet into a `1536x2288` atlas and 9 animated WebP files (requires `deskpet[tools]`). |
+| `deskpet convert INPUT [-o OUT_DIR] [--bg {auto,black,white,none}] [--tolerance N] [--no-upscale] [--webp-method {0..6}]` | Convert an `8x11` spritesheet into a `1536x2288` atlas and 9 animated WebP files (requires `deskpet[tools]`). |
 
 <details>
 <summary>Local Development &amp; Verification Scripts</summary>
@@ -92,8 +93,7 @@ See the [Antigravity Integration Guide](https://github.com/LuiccianDev/deskpet/b
 Clone the repository, install dev dependencies, and run the wrappers without activating `.venv`:
 
 ```powershell
-uv venv .venv
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+uv sync --locked --extra dev
 .\scripts\deskpet.ps1
 .\scripts\verify.ps1
 ```
