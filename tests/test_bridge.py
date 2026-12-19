@@ -905,6 +905,20 @@ def test_remove_bridge_token_handles_fifo_symlink_and_oversized_promptly(tmp_pat
         assert time.monotonic() - start < 1.0
         assert fifo.exists()
 
+    foreign_dir = tmp_path / "foreign_token_dir"
+    foreign_dir.mkdir()
+    foreign_token = foreign_dir / "bridge.token"
+    foreign_token.write_text("matching-secret-token", encoding="utf-8")
+    sym_parent = tmp_path / "sym_token_parent"
+    try:
+        os.symlink(foreign_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        sym_parent = None
+    if sym_parent is not None:
+        _remove_bridge_token(sym_parent / "bridge.token", "matching-secret-token")
+        assert foreign_token.exists()
+        assert foreign_token.read_text(encoding="utf-8") == "matching-secret-token"
+
 
 def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():
     relaxed = object.__new__(JsonHTTPHandler)

@@ -19,7 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from deskpet.fs_safety import atomic_write_text, read_regular_file_text
+from deskpet.fs_safety import (
+    atomic_write_text,
+    read_regular_file_text,
+    reject_symlink_ancestors,
+)
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
     MAX_BRIDGE_TOKEN_BYTES,
@@ -103,6 +107,7 @@ def _write_bridge_token(path: Path, token: str) -> None:
 def _remove_bridge_token(path: Path, expected_token: str) -> None:
     """Remove the bridge token file if it is a regular non-symlink file matching this session."""
     try:
+        reject_symlink_ancestors(path.parent)
         raw_text, _st = read_regular_file_text(path, max_bytes=MAX_BRIDGE_TOKEN_BYTES)
         current = raw_text.strip()
         if hmac.compare_digest(current, expected_token):

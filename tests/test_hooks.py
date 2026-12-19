@@ -13,11 +13,14 @@ import pytest
 from deskpet.bridge import BridgeCallbacks, BridgeServer
 from deskpet.fs_safety import advisory_file_lock
 from deskpet.hooks import (
+    DEFAULT_PET_ID,
     MAX_HOOK_STDIN_BYTES,
     MAX_MESSAGE_LEN,
+    MAX_SOURCE_LEN,
     MAX_STATE_FILE_BYTES,
     MAX_TOOL_NAME_LEN,
     MAX_TRIGGER_LEN,
+    MAX_UPDATED_AT_LEN,
     STATE_LOCK_FILENAME,
     StateSnapshot,
     dispatch_hook_stdin,
@@ -212,6 +215,20 @@ def test_load_state_snapshot_rejects_symlink_fifo_and_oversized(tmp_path: Path):
     if sym_state is not None:
         assert load_state_snapshot(sym_state) is None
 
+    real_dir = tmp_path / "real_state_dir"
+    real_dir.mkdir()
+    save_state_snapshot(
+        real_dir / "state.json",
+        StateSnapshot(PetState.IDLE, "", False, "amber", "test", "2026-12-07T22:00:00Z"),
+    )
+    sym_dir = tmp_path / "sym_state_dir"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+    if sym_dir is not None:
+        assert load_state_snapshot(sym_dir / "state.json") is None
+
     oversized = tmp_path / "oversized.json"
     oversized.write_text(
         '{"state":"idle","message":"' + ("a" * (MAX_STATE_FILE_BYTES + 128)) + '"}',
@@ -306,9 +323,9 @@ def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path
                 "state": "coding",
                 "message": "\x1b[31mhi\x00\r\n" + ("m" * 300),
                 "agentBusy": True,
-                "petId": "ryu-chan",
-                "source": "hook:PreToolUse",
-                "updatedAt": "2026-12-07T22:00:00Z",
+                "petId": "../evil\x00pet",
+                "source": "\x1b[31mhook:\x00\r\n" + ("s" * 200),
+                "updatedAt": "\x1b[32m2026-12-07\x00\r\n" + ("u" * 200),
                 "trigger": "PreToolUse:\x1b[32m\x00\r\n" + ("t" * 300),
             }
         ),
@@ -316,20 +333,60 @@ def test_load_and_update_state_snapshot_sanitize_persisted_fields(tmp_path: Path
     )
     loaded = load_state_snapshot(state_file)
     assert loaded is not None
+    assert loaded.pet_id == DEFAULT_PET_ID
     assert all(ch not in loaded.message for ch in ("\x00", "\r", "\n", "\x1b"))
     assert all(ch not in loaded.trigger for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert all(ch not in loaded.source for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert all(ch not in loaded.updated_at for ch in ("\x00", "\r", "\n", "\x1b"))
     assert len(loaded.message) == MAX_MESSAGE_LEN
     assert len(loaded.trigger) == MAX_TRIGGER_LEN
+    assert len(loaded.source) == MAX_SOURCE_LEN
+    assert len(loaded.updated_at) == MAX_UPDATED_AT_LEN
+
+    # Non-string JSON values for petId, source, and updatedAt must not stringify.
+    for bad_value in ({"nested": 1}, ["list"], 12345, True, "amber\n", "a" * 65, "-leading"):
+        state_file.write_text(
+            json.dumps(
+                {
+                    "state": "idle",
+                    "petId": bad_value,
+                    "source": {"bad": "source"},
+                    "updatedAt": [2026, 12, 7],
+                }
+            ),
+            encoding="utf-8",
+        )
+        non_str_loaded = load_state_snapshot(state_file)
+        assert non_str_loaded is not None
+        assert non_str_loaded.pet_id == DEFAULT_PET_ID
+        assert non_str_loaded.source == ""
+        assert non_str_loaded.updated_at == ""
 
     updated = update_state_snapshot(
         state_file,
         state=PetState.REVIEW,
         message="\x1b[33mLGTM\x00\r\n!\x1b[0m",
+        pet_id="../bad\x1b[31mid",
         trigger="Stop:\x00\r\nok",
-        source="hook:Stop",
+        source="\x1b[31mhook:\x00\r\n" + ("x" * 200),
     )
     assert updated.message == "LGTM!"
     assert updated.trigger == "Stop:ok"
+    assert updated.pet_id == DEFAULT_PET_ID
+    assert all(ch not in updated.source for ch in ("\x00", "\r", "\n", "\x1b"))
+    assert len(updated.source) == MAX_SOURCE_LEN
+    assert updated.source.startswith("hook:x")
+
+    # Valid pet_id is accepted and preserved across subsequent updates.
+    valid_updated = update_state_snapshot(
+        state_file,
+        pet_id="kitsune",
+        source="sidecar",
+    )
+    assert valid_updated.pet_id == "kitsune"
+    assert valid_updated.source == "sidecar"
+    preserved = update_state_snapshot(state_file, state=PetState.IDLE, source="hook:Stop")
+    assert preserved.pet_id == "kitsune"
 
 
 def test_dispatch_hook_stdin_rejects_oversized_and_stays_consistent_with_bridge(tmp_path: Path):
@@ -497,6 +554,17 @@ def test_read_bridge_token_rejects_symlink_fifo_and_oversized(tmp_path: Path):
         sym = None
     if sym is not None:
         assert read_bridge_token(sym) is None
+
+    real_dir = tmp_path / "real_token_dir"
+    real_dir.mkdir()
+    (real_dir / "bridge.token").write_text("valid-token-456\n", encoding="utf-8")
+    sym_dir = tmp_path / "sym_token_dir"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        sym_dir = None
+    if sym_dir is not None:
+        assert read_bridge_token(sym_dir / "bridge.token") is None
 
     if hasattr(os, "mkfifo"):
         fifo = tmp_path / "token.fifo"
