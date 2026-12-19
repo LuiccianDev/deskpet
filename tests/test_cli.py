@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -527,3 +528,45 @@ def test_cli_launch_rejects_non_webp_and_wrong_dimensions_with_and_without_pillo
     assert not called
     assert "no valid pet packs" in err.lower()
     assert "skipping invalid pet pack" in err.lower()
+
+
+def test_cli_convert_rejects_symlinked_outputs_with_exit_1(tmp_path: Path, capsys):
+    src = tmp_path / "sheet.png"
+    Image.new("RGB", (8, 11), (255, 255, 255)).save(src, format="PNG")
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_out"
+    try:
+        os.symlink(real_dir, sym_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this platform")
+
+    code = main(["convert", str(src), "-o", str(sym_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert list(real_dir.iterdir()) == []
+
+    code = main(
+        ["convert", str(src), "-o", str(sym_dir / "nested"), "--bg", "white", "--no-upscale"]
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert not (real_dir / "nested").exists()
+
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("keep-me", encoding="utf-8")
+    out_dir = tmp_path / "out_with_symlink_file"
+    out_dir.mkdir()
+    os.symlink(sentinel, out_dir / "spritesheet.webp")
+
+    code = main(["convert", str(src), "-o", str(out_dir), "--bg", "white", "--no-upscale"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("Error: ")
+    assert "Traceback" not in err
+    assert sentinel.read_text(encoding="utf-8") == "keep-me"
