@@ -1,13 +1,29 @@
 """Standalone minimal-import Antigravity lifecycle hook runner for deskpet."""
 
+import errno
 import json
 import os
 import socket
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
 DEFAULT_BRIDGE_PORT = 47890
+DEFAULT_HOOK_TIMEOUT_S = 0.2
+MAX_HOOK_LOCK_TIMEOUT_S = 0.05
+MAX_BRIDGE_RESPONSE_BYTES = 64 * 1024
 MAX_HOOK_STDIN_BYTES = 2 * 1024 * 1024
+_LOCK_POLL_INTERVAL_S = 0.005
+_READ_CHUNK_BYTES = 65536
 _SIMPLE = {
     "SessionStart": ("waving", "Hi~!", False),
     "PreInvocation": ("waiting", "Thinking...", True),
@@ -160,6 +176,91 @@ def _is_link(path):
     return os.path.islink(path) or bool(isj and isj(path))
 
 
+def _is_allowed_macos_symlink(path):
+    if sys.platform == "darwin" and path in ("/var", "/etc", "/" + "tmp"):
+        try:
+            return os.path.realpath(path) == "/private/" + os.path.basename(path)
+        except OSError:
+            return False
+    return False
+
+
+def _verify_and_harden_dir(path, mode=0o700):
+    if _is_link(path):
+        return False
+    if os.name == "posix":
+        fl = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(path, fl)
+        except OSError:
+            return False
+        try:
+            st = os.fstat(fd)
+            if (st.st_mode & 0o170000) != 0o040000:
+                return False
+            if (st.st_mode & 0o7777) != mode:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, mode)
+                else:  # pragma: no cover - exotic POSIX fallback
+                    os.chmod(path, mode)
+        except OSError:
+            return False
+        finally:
+            try:  # noqa: SIM105
+                os.close(fd)
+            except OSError:  # noqa: S110
+                pass
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (st.st_mode & 0o170000) == 0o040000
+
+
+def _try_lock(fd):
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return False
+            raise
+    if msvcrt is not None:  # pragma: no cover - Windows
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                return False
+            raise
+    return True  # pragma: no cover - unsupported platform fallback
+
+
+def _unlock(fd):
+    if fcntl is not None:
+        try:  # noqa: SIM105
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:  # noqa: S110
+            pass
+    elif msvcrt is not None:  # pragma: no cover - Windows
+        try:  # noqa: SIM105
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:  # noqa: S110
+            pass
+
+
 def _read_reg(path, limit):
     if not hasattr(os, "O_NOFOLLOW") and _is_link(path):
         return None
@@ -178,8 +279,16 @@ def _read_reg(path, limit):
         st = os.fstat(fd)
         if (st.st_mode & 0o170000) != 0o100000 or st.st_size > limit:
             return None
-        raw = os.read(fd, limit + 1)
-        return None if len(raw) > limit else raw.decode("utf-8")
+        chunks = []
+        total = 0
+        cap = limit + 1
+        while total < cap:
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, cap - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return None if total > limit else b"".join(chunks).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     finally:
@@ -189,82 +298,117 @@ def _read_reg(path, limit):
             pass
 
 
-def _write_state(state_dir, event):
+def _write_state(state_dir, event, lock_timeout_s=MAX_HOOK_LOCK_TIMEOUT_S):
     cur = os.path.abspath(state_dir)
     while True:
         par = os.path.dirname(cur)
         if par == cur:
             break
-        if _is_link(cur) and not (
-            sys.platform == "darwin" and cur in ("/var", "/etc", "/" + "tmp")
-        ):
+        if _is_link(cur) and not _is_allowed_macos_symlink(cur):
             return
         cur = par
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(state_dir, 0o700)
-    path = os.path.join(state_dir, "state.json")
-    if _is_link(path):
+    if not _verify_and_harden_dir(state_dir, 0o700):
         return
-    pet_id = "ryu-chan"
-    prev_raw = _read_reg(path, 65536)
-    if prev_raw:
-        try:
-            prev = json.loads(prev_raw)
-            if isinstance(prev, dict) and prev.get("petId"):
-                pet_id = str(prev["petId"])
-        except (ValueError, TypeError):
-            pass
-    data = json.dumps(
-        {
-            "state": event["state"],
-            "message": event["message"],
-            "agentBusy": event["agentBusy"],
-            "petId": pet_id,
-            "source": event["source"],
-            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "trigger": event["trigger"],
-        },
-        indent=2,
-    ).encode("utf-8")
-    fl = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    tmp = os.path.join(state_dir, f".state-{os.getpid()}-{time.time_ns()}.tmp")
-    fd = os.open(tmp, fl, 0o600)
+    lock_path = os.path.join(state_dir, ".state.lock")
+    if _is_link(lock_path):
+        return
+    lock_fl = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lock_fd = os.open(lock_path, lock_fl, 0o600)
+    locked = False
     try:
+        lock_st = os.fstat(lock_fd)
+        if (lock_st.st_mode & 0o170000) != 0o100000:
+            return
         if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        os.write(fd, data)
-        os.close(fd)
-        fd = -1
-        for attempt in range(3):
-            if _is_link(path):
+            try:  # noqa: SIM105
+                os.fchmod(lock_fd, 0o600)
+            except OSError:  # noqa: S110
+                pass
+        lock_deadline = time.monotonic() + max(0.0, lock_timeout_s)
+        while True:
+            if _try_lock(lock_fd):
+                locked = True
+                break
+            if time.monotonic() >= lock_deadline:
                 return
+            time.sleep(_LOCK_POLL_INTERVAL_S)
+
+        path = os.path.join(state_dir, "state.json")
+        if _is_link(path):
+            return
+        pet_id = "ryu-chan"
+        prev_raw = _read_reg(path, 65536)
+        if prev_raw:
             try:
-                os.replace(tmp, path)
-                tmp = ""
-                return
-            except PermissionError:
-                if attempt == 2:
+                prev = json.loads(prev_raw)
+                if isinstance(prev, dict) and prev.get("petId"):
+                    pet_id = str(prev["petId"])
+            except (ValueError, TypeError):
+                pass
+        data = json.dumps(
+            {
+                "state": event["state"],
+                "message": event["message"],
+                "agentBusy": event["agentBusy"],
+                "petId": pet_id,
+                "source": event["source"],
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "trigger": event["trigger"],
+            },
+            indent=2,
+        ).encode("utf-8")
+        fl = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        tmp = os.path.join(state_dir, f".state-{os.getpid()}-{time.time_ns()}.tmp")
+        fd = os.open(tmp, fl, 0o600)
+        try:
+            if os.name == "posix" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            written = 0
+            total = len(data)
+            while written < total:
+                n = os.write(fd, data[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.close(fd)
+            fd = -1
+            for attempt in range(3):
+                if _is_link(path):
                     return
-                time.sleep(0.01)
+                try:
+                    os.replace(tmp, path)
+                    tmp = ""
+                    return
+                except PermissionError:
+                    if attempt == 2:
+                        return
+                    time.sleep(0.01)
+        finally:
+            if fd >= 0:
+                try:  # noqa: SIM105
+                    os.close(fd)
+                except OSError:  # noqa: S110
+                    pass
+            if tmp:
+                try:  # noqa: SIM105
+                    os.unlink(tmp)
+                except OSError:  # noqa: S110
+                    pass
     finally:
-        if fd >= 0:
-            try:  # noqa: SIM105
-                os.close(fd)
-            except OSError:  # noqa: S110
-                pass
-        if tmp:
-            try:  # noqa: SIM105
-                os.unlink(tmp)
-            except OSError:  # noqa: S110
-                pass
+        if locked:
+            _unlock(lock_fd)
+        try:  # noqa: SIM105
+            os.close(lock_fd)
+        except OSError:  # noqa: S110
+            pass
 
 
 def main(argv=None):
@@ -276,14 +420,18 @@ def main(argv=None):
         event = map_hook_payload(payload) if isinstance(payload, dict) else None
         if event is None:
             return 0
+        deadline = time.monotonic() + DEFAULT_HOOK_TIMEOUT_S
         port = _parse_port(sys.argv[1:] if argv is None else argv)
         base = os.environ.get("DESKPET_DATA_DIR", "").strip()
         state_dir = base if base else os.path.join(os.path.expanduser("~"), ".deskpet")
         try:  # noqa: SIM105
-            _write_state(state_dir, event)
+            _write_state(state_dir, event, lock_timeout_s=MAX_HOOK_LOCK_TIMEOUT_S)
         except OSError:  # noqa: S110
             pass
         tok = (_read_reg(os.path.join(state_dir, "bridge.token"), 4096) or "").strip()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0
         auth = ""
         if tok and "\r" not in tok and "\n" not in tok:
             auth = f"Authorization: Bearer {tok}\r\n"
@@ -293,11 +441,22 @@ def main(argv=None):
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
             f"{auth}Connection: close\r\n\r\n"
         ).encode("ascii") + body
-        with socket.create_connection((b"127.0.0.1", port), timeout=0.2) as sock:
-            sock.settimeout(0.2)
+        with socket.create_connection((b"127.0.0.1", port), timeout=remaining) as sock:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 0
+            sock.settimeout(remaining)
             sock.sendall(hdrs)
-            while sock.recv(4096):
-                pass
+            received = 0
+            while received < MAX_BRIDGE_RESPONSE_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(min(4096, MAX_BRIDGE_RESPONSE_BYTES - received))
+                if not chunk:
+                    break
+                received += len(chunk)
     except Exception:  # noqa: S110 - hook runner must always exit 0
         pass
     return 0
