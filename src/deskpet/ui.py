@@ -7,7 +7,17 @@ import sys
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QIODeviceBase,
+    QObject,
+    QPoint,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -26,17 +36,140 @@ from deskpet.bridge import (
     is_deskpet_bridge_health,
     probe_bridge,
 )
+from deskpet.fs_safety import is_symlink_or_junction, read_regular_file_bytes
 from deskpet.hooks import (
     DEFAULT_BRIDGE_PORT,
     default_state_file,
     load_state_snapshot,
     update_state_snapshot,
 )
-from deskpet.models import ANIMATIONS, CELL_HEIGHT, CELL_WIDTH, PetPack, PetState
+from deskpet.models import (
+    ANIMATIONS,
+    ATLAS_HEIGHT,
+    ATLAS_WIDTH,
+    CELL_HEIGHT,
+    CELL_WIDTH,
+    MAX_SPRITE_BYTES,
+    PetPack,
+    PetState,
+)
+from deskpet.registry import MAX_PACK_IMAGE_PIXELS
 from deskpet.theme import bubble_colors, build_menu_stylesheet, load_ide_theme
 
 DEFAULT_ROW_CACHE_SIZE = 2
 UI_STATE_LOCK_TIMEOUT_S = 0.05
+
+
+def _has_symlink_component(root: Path, rel_path: Path) -> bool:
+    current = root
+    for part in rel_path.parts:
+        current = current / part
+        if part not in (".", "..") and is_symlink_or_junction(current):
+            return True
+    return False
+
+
+def _resolve_safe_pack_asset(root_dir: Path, rel_path_str: str) -> Path | None:
+    """Validate that a relative asset path stays inside ``root_dir`` without symlinks/junctions."""
+    if is_symlink_or_junction(root_dir):
+        return None
+    rel_path = Path(rel_path_str)
+    if rel_path.is_absolute():
+        return None
+    root_resolved = root_dir.resolve()
+    if _has_symlink_component(root_resolved, rel_path):
+        return None
+    candidate = root_resolved / rel_path
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    return candidate
+
+
+def _load_safe_webp_pixmap(
+    path: Path,
+    *,
+    expected_size: tuple[int, int],
+    clip_rect: QRect | None = None,
+    label: str,
+) -> QPixmap | None:
+    """Read a regular WebP asset once into memory and decode strictly as WebP with size bounds."""
+    try:
+        raw_bytes, _st = read_regular_file_bytes(path, max_bytes=MAX_SPRITE_BYTES)
+    except OSError as exc:
+        print(f"Warning: failed to load {label} at {path}: {exc}", file=sys.stderr)
+        return None
+
+    if not raw_bytes:
+        print(f"Warning: failed to load {label} at {path}: empty file", file=sys.stderr)
+        return None
+
+    data = QByteArray(raw_bytes)
+    buf = QBuffer(data)
+    if not buf.open(QIODeviceBase.OpenModeFlag.ReadOnly):
+        print(f"Warning: failed to load {label} at {path}: could not open buffer", file=sys.stderr)
+        return None
+
+    try:
+        reader = QImageReader(buf, QByteArray(b"webp"))
+        reader.setDecideFormatFromContent(False)
+        if not reader.canRead():
+            print(
+                f"Warning: failed to load {label} at {path}: not a readable WebP image "
+                f"({reader.errorString()})",
+                file=sys.stderr,
+            )
+            return None
+
+        size = reader.size()
+        width, height = size.width(), size.height()
+        if not size.isValid() or width <= 0 or height <= 0:
+            print(
+                f"Warning: failed to load {label} at {path}: invalid WebP dimensions",
+                file=sys.stderr,
+            )
+            return None
+
+        if width * height > MAX_PACK_IMAGE_PIXELS:
+            print(
+                f"Warning: failed to load {label} at {path}: image exceeds "
+                f"{MAX_PACK_IMAGE_PIXELS} pixel limit ({width}x{height})",
+                file=sys.stderr,
+            )
+            return None
+
+        if (width, height) != expected_size:
+            print(
+                f"Warning: failed to load {label} at {path}: expected "
+                f"{expected_size[0]}x{expected_size[1]}, got {width}x{height}",
+                file=sys.stderr,
+            )
+            return None
+
+        if clip_rect is not None:
+            reader.setClipRect(clip_rect)
+
+        image = reader.read()
+        if image.isNull():
+            print(
+                f"Warning: failed to load {label} at {path}: {reader.errorString()}",
+                file=sys.stderr,
+            )
+            return None
+
+        pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            print(
+                f"Warning: failed to convert {label} at {path}",
+                file=sys.stderr,
+            )
+            return None
+        return pixmap
+    finally:
+        buf.close()
 
 
 def _row_clip_rect(state: PetState) -> QRect:
@@ -93,11 +226,14 @@ class PetWindow(QWidget):
         screen_geo = QApplication.primaryScreen().availableGeometry()
         self.move(screen_geo.right() - 264, screen_geo.bottom() - 294)
 
+        self._pack_root: Path | None = None
+        self._spritesheet_rel_path: str | None = None
         self._spritesheet_path: Path | None = None
         self._row_cache_max_size = max(1, row_cache_size)
         self._row_cache: OrderedDict[PetState, QPixmap] = OrderedDict()
         self._failed_rows: set[PetState] = set()
         self._variant_paths: dict[tuple[str, str], Path] = {}
+        self._variant_specs: dict[tuple[str, str], tuple[str, int]] = {}
         self._variant_sheets: OrderedDict[tuple[str, str], QPixmap] = OrderedDict()
         self._failed_variants: set[tuple[str, str]] = set()
         self.select_pet(initial_pet_id, persist=False)
@@ -203,33 +339,31 @@ class PetWindow(QWidget):
         self._row_cache.clear()
         self._variant_sheets.clear()
         self._variant_paths.clear()
+        self._variant_specs.clear()
         self._failed_rows.clear()
         self._failed_variants.clear()
+        self._pack_root = None
+        self._spritesheet_rel_path = None
         self._spritesheet_path = None
         QPixmapCache.clear()
 
     def _decode_row_pixmap(self, state: PetState) -> QPixmap | None:
-        if self._spritesheet_path is None:
+        if self._pack_root is None or self._spritesheet_rel_path is None:
             return None
-        reader = QImageReader(str(self._spritesheet_path))
-        reader.setClipRect(_row_clip_rect(state))
-        image = reader.read()
-        if image.isNull():
+        safe_path = _resolve_safe_pack_asset(self._pack_root, self._spritesheet_rel_path)
+        if safe_path is None:
             print(
                 f"Warning: failed to load spritesheet row '{state.value}' for pet "
-                f"'{self._pet_id}' at {self._spritesheet_path}: {reader.errorString()}",
+                f"'{self._pet_id}': unsafe spritesheet path '{self._spritesheet_rel_path}'",
                 file=sys.stderr,
             )
             return None
-        pixmap = QPixmap.fromImage(image)
-        if pixmap.isNull():
-            print(
-                f"Warning: failed to convert spritesheet row '{state.value}' for pet "
-                f"'{self._pet_id}' at {self._spritesheet_path}",
-                file=sys.stderr,
-            )
-            return None
-        return pixmap
+        return _load_safe_webp_pixmap(
+            safe_path,
+            expected_size=(ATLAS_WIDTH, ATLAS_HEIGHT),
+            clip_rect=_row_clip_rect(state),
+            label=f"spritesheet row '{state.value}' for pet '{self._pet_id}'",
+        )
 
     def _get_row_pixmap(self, state: PetState) -> QPixmap | None:
         cached = self._row_cache.get(state)
@@ -255,16 +389,25 @@ class PetWindow(QWidget):
             return cached
         if key in self._failed_variants:
             return None
-        vpath = self._variant_paths.get(key)
-        if vpath is None:
+        spec = self._variant_specs.get(key)
+        if spec is None or self._pack_root is None:
             return None
-        reader = QImageReader(str(vpath))
-        image = reader.read()
-        if image.isNull():
+        rel_path_str, frames = spec
+        safe_vpath = _resolve_safe_pack_asset(self._pack_root, rel_path_str)
+        if safe_vpath is None:
+            print(
+                f"Warning: failed to load variant '{state_key}/{variant_id}' for pet "
+                f"'{self._pet_id}': unsafe variant path '{rel_path_str}'",
+                file=sys.stderr,
+            )
             self._failed_variants.add(key)
             return None
-        pixmap = QPixmap.fromImage(image)
-        if pixmap.isNull():
+        pixmap = _load_safe_webp_pixmap(
+            safe_vpath,
+            expected_size=(frames * CELL_WIDTH, CELL_HEIGHT),
+            label=f"variant '{state_key}/{variant_id}' for pet '{self._pet_id}'",
+        )
+        if pixmap is None:
             self._failed_variants.add(key)
             return None
         while len(self._variant_sheets) >= self._row_cache_max_size:
@@ -276,14 +419,38 @@ class PetWindow(QWidget):
         pack = self._packs[pet_id]
         self._clear_sprite_caches()
         self._pet_id = pet_id
-        self._spritesheet_path = pack.spritesheet_file
         self._controller.set_variants(pack.manifest.variants)
-        root_resolved = pack.root_dir.resolve()
-        for state_key, variants in pack.manifest.variants.items():
-            for var in variants:
-                vpath = (root_resolved / var.path).resolve()
-                if vpath.is_relative_to(root_resolved) and vpath.is_file():
-                    self._variant_paths[(state_key, var.id)] = vpath
+        if is_symlink_or_junction(pack.root_dir) or is_symlink_or_junction(pack.spritesheet_file):
+            print(
+                f"Warning: refusing symlinked pack or spritesheet for pet '{pet_id}'",
+                file=sys.stderr,
+            )
+        else:
+            safe_sprite = _resolve_safe_pack_asset(pack.root_dir, pack.manifest.spritesheet_path)
+            if safe_sprite is not None and pack.spritesheet_file.resolve().is_relative_to(
+                pack.root_dir.resolve()
+            ):
+                self._pack_root = pack.root_dir
+                self._spritesheet_rel_path = pack.manifest.spritesheet_path
+                self._spritesheet_path = safe_sprite
+                for state_key, variants in pack.manifest.variants.items():
+                    for var in variants:
+                        safe_vpath = _resolve_safe_pack_asset(pack.root_dir, var.path)
+                        if safe_vpath is not None:
+                            self._variant_paths[(state_key, var.id)] = safe_vpath
+                            self._variant_specs[(state_key, var.id)] = (var.path, var.frames)
+                        else:
+                            print(
+                                f"Warning: ignoring unsafe variant path '{var.path}' "
+                                f"for pet '{pet_id}' ({state_key}/{var.id})",
+                                file=sys.stderr,
+                            )
+            else:
+                print(
+                    f"Warning: refusing unsafe spritesheet path "
+                    f"'{pack.manifest.spritesheet_path}' for pet '{pet_id}'",
+                    file=sys.stderr,
+                )
         self._get_row_pixmap(self._controller.state)
         if persist and self._bridge is not None:
             with contextlib.suppress(OSError):

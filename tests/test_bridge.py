@@ -905,6 +905,20 @@ def test_remove_bridge_token_handles_fifo_symlink_and_oversized_promptly(tmp_pat
         assert time.monotonic() - start < 1.0
         assert fifo.exists()
 
+    foreign_dir = tmp_path / "foreign_token_dir"
+    foreign_dir.mkdir()
+    foreign_token = foreign_dir / "bridge.token"
+    foreign_token.write_text("matching-secret-token", encoding="utf-8")
+    sym_parent = tmp_path / "sym_token_parent"
+    try:
+        os.symlink(foreign_dir, sym_parent, target_is_directory=True)
+    except OSError:
+        sym_parent = None
+    if sym_parent is not None:
+        _remove_bridge_token(sym_parent / "bridge.token", "matching-secret-token")
+        assert foreign_token.exists()
+        assert foreign_token.read_text(encoding="utf-8") == "matching-secret-token"
+
 
 def test_is_loopback_origin_defaults_https_to_443_and_respects_strict_mode():
     relaxed = object.__new__(JsonHTTPHandler)
@@ -1461,5 +1475,451 @@ def test_probe_bridge_preserves_read_timeout_after_fast_connect(tmp_path: Path):
         health = probe_bridge(server.port, timeout_s=0.5)
         assert health is not None
         assert health["petId"] == "amber"
+    finally:
+        server.stop()
+
+
+def test_bridge_read_json_object_and_probe_bridge_handle_deeply_nested_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import socket
+    import threading
+
+    from deskpet import bridge as bridge_mod
+
+    monkeypatch.setattr(bridge_mod, "MAX_REQUEST_BYTES", 32768)
+    monkeypatch.setattr(bridge_mod, "MAX_HEALTH_RESPONSE_BYTES", 32768)
+
+    nested = ("[" * 10000 + "]" * 10000).encode("utf-8")
+    assert len(nested) == 20000
+
+    cb = BridgeCallbacks(
+        on_event=lambda *_: None,
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True, "service": "deskpet", "petId": "amber", "state": "idle"},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        req = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Authorization: Bearer {server.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(nested)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + nested
+        status, _, body = _raw_http_request(server.port, req)
+        assert status == 400
+        assert json.loads(body.decode("utf-8")) == {"error": "Invalid JSON"}
+    finally:
+        server.stop()
+
+    # probe_bridge should return None when /health responds with deeply nested JSON.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    fake_port = srv.getsockname()[1]
+
+    def _serve_nested_health() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                conn.recv(4096)
+                resp = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(nested)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + nested
+                conn.sendall(resp)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve_nested_health, daemon=True)
+    thread.start()
+    try:
+        assert probe_bridge(fake_port, timeout_s=1.0) is None
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
+
+
+def _in_memory_http_request(http_server, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    """Dispatch raw HTTP bytes directly to the server's handler without loopback WFP proxies."""
+    import io
+
+    class _MemorySocket:
+        def __init__(self, data: bytes) -> None:
+            self._rb = io.BytesIO(data)
+            self._wb = io.BytesIO()
+
+        def makefile(self, mode: str, _buffering: int = -1):
+            return self._rb if "r" in mode else self._wb
+
+        def setsockopt(self, *args, **kwargs) -> None:
+            return None
+
+        def settimeout(self, _timeout: float | None) -> None:
+            return None
+
+        def sendall(self, data: bytes) -> None:
+            self._wb.write(data)
+
+    sock = _MemorySocket(raw)
+    http_server.RequestHandlerClass(sock, ("127.0.0.1", 0), http_server)
+    response = sock._wb.getvalue()
+    header_blob, _, body = response.partition(b"\r\n\r\n")
+    lines = header_blob.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def test_bridge_rejects_duplicate_security_and_framing_headers(tmp_path: Path):
+    events: list[tuple[PetState, str, bool]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+        assert server._server is not None
+        body = b'{"state":"coding","message":"hi"}'
+        host = f"127.0.0.1:{server.port}"
+
+        def _dispatch(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+            # Some local Windows HTTP filters strip duplicate Host lines on loopback TCP;
+            # exercise the real handler directly for duplicate Host while keeping TCP for the rest.
+            if raw.count(b"\r\nHost:") > 1:
+                return _in_memory_http_request(server._server, raw)
+            return _raw_http_request(server.port, raw)
+
+        duplicate_get_cases = [
+            f"Host: {host}\r\nHost: evil.example\r\n",
+            f"Host: {host}\r\nOrigin: http://{host}\r\nOrigin: https://evil.example\r\n",
+            f"Host: {host}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n",
+            (
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Authorization: Bearer bad\r\n"
+            ),
+            f"Host: {host}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n",
+        ]
+        for extra_headers in duplicate_get_cases:
+            status, headers, resp_body = _dispatch(
+                f"GET /health HTTP/1.1\r\n{extra_headers}Connection: keep-alive\r\n\r\n".encode(
+                    "ascii"
+                ),
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+            payload = json.loads(resp_body.decode("utf-8"))
+            assert "error" in payload
+            assert "evil.example" not in payload["error"]
+            assert server.token not in payload["error"]
+
+        duplicate_post_cases = [
+            (
+                f"Host: {host}\r\n"
+                f"Host: evil.example\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+            ),
+            (
+                f"Host: {host}\r\n"
+                f"Origin: http://{host}\r\n"
+                f"Origin: http://evil.example\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+            ),
+            (
+                f"Host: {host}\r\n"
+                f"Sec-Fetch-Site: same-origin\r\n"
+                f"Sec-Fetch-Site: cross-site\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+            ),
+            (
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Authorization: Bearer other\r\n"
+                f"Content-Type: application/json\r\n"
+            ),
+            (
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {server.token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Type: text/plain\r\n"
+            ),
+        ]
+        for extra_headers in duplicate_post_cases:
+            status, headers, resp_body = _dispatch(
+                (
+                    f"POST /event HTTP/1.1\r\n"
+                    f"{extra_headers}"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # Duplicate and comma-separated Content-Length headers -> 400 immediately without draining
+        for cl_headers in (
+            f"Content-Length: {len(body)}\r\nContent-Length: 999\r\n",
+            f"Content-Length: {len(body)}\r\nContent-Length: {len(body)}\r\n",
+            f"Content-Length: {len(body)}, {len(body)}\r\n",
+            f"Content-Length: {len(body)}, 999\r\n",
+        ):
+            t0 = time.monotonic()
+            status, headers, resp_body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /event HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"{cl_headers}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert time.monotonic() - t0 < 1.5
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # _drain_bounded_body skips draining when Content-Length is duplicated or invalid
+        for bad_cl in (
+            "Content-Length: 4096\r\nContent-Length: 4096\r\n",
+            "Content-Length: +4096\r\n",
+            "Content-Length: 4_096\r\n",
+        ):
+            t0 = time.monotonic()
+            status, headers, _ = _raw_http_request(
+                server.port,
+                (
+                    f"POST /event HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Host: evil.example\r\n"
+                    f"{bad_cl}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii"),
+            )
+            assert time.monotonic() - t0 < 1.5
+            assert status == 400
+            assert headers.get("connection") == "close"
+
+        assert events == []
+    finally:
+        server.stop()
+
+
+def test_bridge_rejects_non_rfc_content_length_and_short_reads(tmp_path: Path):
+    events: list[tuple[PetState, str, bool]] = []
+    characters: list[str] = []
+    quit_calls: list[bool] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda pid: characters.append(pid) or True,
+        get_status=lambda: {"ok": True},
+        on_quit=lambda: quit_calls.append(True),
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+        host = f"127.0.0.1:{server.port}"
+        body = b'{"state":"coding","message":"hello!"}'
+        assert len(body) == 37
+
+        for bad_length in ("+37", "-1", "3_7", "abc", "", "9" * 5000):
+            t0 = time.monotonic()
+            status, headers, resp_body = _raw_http_request(
+                server.port,
+                (
+                    f"POST /event HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"Authorization: Bearer {server.token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {bad_length}\r\n"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                + body,
+            )
+            assert time.monotonic() - t0 < 1.5
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # Truncated POST bodies (shorter than declared Content-Length) -> 400, no callbacks
+        for endpoint, partial_body in (
+            ("/event", b'{"state":"coding"}'),
+            ("/character", b'{"petId":"amber"}'),
+            ("/shutdown", b"{}"),
+        ):
+            with socket.create_connection(("127.0.0.1", server.port), timeout=2.0) as sock:
+                sock.settimeout(2.0)
+                sock.sendall(
+                    (
+                        f"POST {endpoint} HTTP/1.1\r\n"
+                        f"Host: {host}\r\n"
+                        f"Authorization: Bearer {server.token}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: 100\r\n"
+                        f"Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                    + partial_body
+                )
+                sock.shutdown(socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            response = b"".join(chunks)
+            header_blob, _, resp_body = response.partition(b"\r\n\r\n")
+            lines = header_blob.decode("iso-8859-1").split("\r\n")
+            status = int(lines[0].split(" ", 2)[1])
+            headers = {
+                k.strip().lower(): v.strip()
+                for line in lines[1:]
+                if ":" in line
+                for k, v in [line.split(":", 1)]
+            }
+            assert status == 400
+            assert headers.get("connection") == "close"
+            assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        assert events == []
+        assert characters == []
+        assert quit_calls == []
+    finally:
+        server.stop()
+
+
+def test_bridge_rejects_get_with_body_framing_and_allows_content_length_zero(tmp_path: Path):
+    events: list[tuple[PetState, str, bool]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: events.append((st, msg, busy)),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+    )
+    server = BridgeServer(cb, port=0, token_file=tmp_path / "bridge.token")
+    assert server.start() is True
+    try:
+        assert server.token is not None
+        host = f"127.0.0.1:{server.port}"
+        smuggled_body = b'{"state":"coding"}'
+        smuggled_post = (
+            f"POST /event HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Authorization: Bearer {server.token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(smuggled_body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + smuggled_body
+
+        # 1) Keep-alive GET with non-zero Content-Length + smuggled POST -> 400 + close, no callback
+        status, headers, resp_body = _raw_http_request(
+            server.port,
+            (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Content-Length: {len(smuggled_post)}\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            + smuggled_post,
+        )
+        assert status == 400
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 2) Keep-alive GET with Transfer-Encoding: chunked + smuggled POST -> 501 + close
+        status, headers, resp_body = _raw_http_request(
+            server.port,
+            (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+                f"0\r\n\r\n"
+            ).encode("ascii")
+            + smuggled_post,
+        )
+        assert status == 501
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 3) Keep-alive GET with both Transfer-Encoding and Content-Length -> 400 + close
+        status, headers, resp_body = _raw_http_request(
+            server.port,
+            (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Length: 0\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert status == 400
+        assert headers.get("connection") == "close"
+        assert "error" in json.loads(resp_body.decode("utf-8"))
+
+        # 4) Keep-alive GET with duplicate or invalid Content-Length -> 400 + close
+        for bad_cl in (
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+            "Content-Length: +0\r\n",
+            "Content-Length: 0, 0\r\n",
+        ):
+            status, headers, _ = _raw_http_request(
+                server.port,
+                (
+                    f"GET /health HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"{bad_cl}"
+                    f"Connection: keep-alive\r\n\r\n"
+                ).encode("ascii"),
+            )
+            assert status == 400
+            assert headers.get("connection") == "close"
+
+        assert events == []
+
+        # 5) Compliant GET with single Content-Length: 0 (with OWS) keeps connection alive
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            req1 = (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Content-Length:  0\t\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            req2 = f"GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            )
+            sock.sendall(req1 + req2)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        combined = b"".join(chunks)
+        assert combined.count(b"HTTP/1.1 200 OK") == 2
+        assert b"Connection: keep-alive\r\n" in combined
     finally:
         server.stop()
