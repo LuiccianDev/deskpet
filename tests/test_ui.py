@@ -273,3 +273,183 @@ def test_sequential_switching_across_all_shipped_pets(
             assert window._variant_sheets == {}
     finally:
         window.close()
+
+
+def test_safe_webp_loader_rejects_disguised_png_wrong_dims_oversized_and_pixel_limit(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    from PIL import Image
+
+    from deskpet import ui as ui_mod
+
+    # 1. PNG disguised with .webp extension must be rejected by WebP-only QImageReader
+    png_dir = tmp_path / "disguised"
+    png_dir.mkdir()
+    png_sheet = png_dir / "spritesheet.webp"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0)).save(png_sheet, format="PNG")
+    png_pack = PetPack(
+        manifest=PetManifest("disguised", "Disguised", "test", 2, "spritesheet.webp"),
+        root_dir=png_dir,
+        spritesheet_file=png_sheet,
+    )
+    win = PetWindow({"disguised": png_pack}, "disguised", auto_life=False, enable_bridge=False)
+    try:
+        assert win._row_cache == {}
+        assert PetState.IDLE in win._failed_rows
+        assert "not a readable WebP image" in capsys.readouterr().err
+    finally:
+        win.close()
+
+    # 2. Wrong atlas dimensions must be rejected before read()
+    wrong_dir = tmp_path / "wrong_dims"
+    wrong_dir.mkdir()
+    wrong_sheet = wrong_dir / "spritesheet.webp"
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(wrong_sheet, format="WEBP")
+    wrong_pack = PetPack(
+        manifest=PetManifest("wrong_dims", "Wrong", "test", 2, "spritesheet.webp"),
+        root_dir=wrong_dir,
+        spritesheet_file=wrong_sheet,
+    )
+    win = PetWindow({"wrong_dims": wrong_pack}, "wrong_dims", auto_life=False, enable_bridge=False)
+    try:
+        assert win._row_cache == {}
+        assert f"expected {ATLAS_WIDTH}x{ATLAS_HEIGHT}" in capsys.readouterr().err
+    finally:
+        win.close()
+
+    # 3. Oversized spritesheet and pixel limit overflow must be rejected
+    valid_dir = tmp_path / "limits"
+    valid_dir.mkdir()
+    valid_sheet = valid_dir / "spritesheet.webp"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0)).save(valid_sheet, format="WEBP")
+    vdir = valid_dir / "variants"
+    vdir.mkdir()
+    bad_var = vdir / "coding_v2.webp"
+    Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(bad_var, format="WEBP")
+    limits_pack = PetPack(
+        manifest=PetManifest(
+            "limits",
+            "Limits",
+            "test",
+            2,
+            "spritesheet.webp",
+            variants={
+                "coding": (
+                    AnimationVariant(
+                        id="v2",
+                        path="variants/coding_v2.webp",
+                        frames=6,
+                        triggers=("PreToolUse:bash",),
+                    ),
+                )
+            },
+        ),
+        root_dir=valid_dir,
+        spritesheet_file=valid_sheet,
+    )
+
+    monkeypatch.setattr(ui_mod, "MAX_SPRITE_BYTES", valid_sheet.stat().st_size - 1)
+    win = PetWindow({"limits": limits_pack}, "limits", auto_life=False, enable_bridge=False)
+    try:
+        assert win._row_cache == {}
+        assert "byte limit" in capsys.readouterr().err.lower()
+    finally:
+        win.close()
+    monkeypatch.undo()
+
+    monkeypatch.setattr(ui_mod, "MAX_PACK_IMAGE_PIXELS", 1_000)
+    win = PetWindow({"limits": limits_pack}, "limits", auto_life=False, enable_bridge=False)
+    try:
+        assert win._row_cache == {}
+        assert "pixel limit" in capsys.readouterr().err.lower()
+    finally:
+        win.close()
+    monkeypatch.undo()
+
+    # 4. Variant with wrong strip dimensions is rejected and falls back cleanly to base row
+    win = PetWindow({"limits": limits_pack}, "limits", auto_life=False, enable_bridge=False)
+    try:
+        win._controller.apply_external_event(
+            PetState.CODING, "Coding", agent_busy=True, trigger="PreToolUse:bash"
+        )
+        win.grab()
+        assert ("coding", "v2") in win._failed_variants
+        assert PetState.CODING in win._row_cache
+        assert f"expected {6 * CELL_WIDTH}x{CELL_HEIGHT}" in capsys.readouterr().err
+    finally:
+        win.close()
+
+
+def test_safe_webp_loader_rejects_symlinks_post_startup_swap_and_fifo(
+    qapp: QApplication,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    from PIL import Image
+
+    outside = tmp_path / "outside.webp"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0)).save(outside, format="WEBP")
+
+    # 1. Symlinked spritesheet rejected on select_pet
+    sym_dir = tmp_path / "sym_pet"
+    sym_dir.mkdir()
+    sym_sheet = sym_dir / "spritesheet.webp"
+    try:
+        os.symlink(outside, sym_sheet)
+    except OSError:
+        pytest.skip("symlinks not permitted on this platform")
+
+    sym_pack = PetPack(
+        manifest=PetManifest("sym_pet", "Sym", "test", 2, "spritesheet.webp"),
+        root_dir=sym_dir,
+        spritesheet_file=sym_sheet,
+    )
+    win = PetWindow({"sym_pet": sym_pack}, "sym_pet", auto_life=False, enable_bridge=False)
+    try:
+        assert win._row_cache == {}
+        assert "symlink" in capsys.readouterr().err.lower()
+    finally:
+        win.close()
+
+    # 2. Post-startup swap of spritesheet to symlink is caught on next uncached row decode
+    swap_dir = tmp_path / "swap_pet"
+    swap_dir.mkdir()
+    swap_sheet = swap_dir / "spritesheet.webp"
+    Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0)).save(swap_sheet, format="WEBP")
+    swap_pack = PetPack(
+        manifest=PetManifest("swap_pet", "Swap", "test", 2, "spritesheet.webp"),
+        root_dir=swap_dir,
+        spritesheet_file=swap_sheet,
+    )
+    win = PetWindow({"swap_pet": swap_pack}, "swap_pet", auto_life=False, enable_bridge=False)
+    try:
+        assert PetState.IDLE in win._row_cache
+        swap_sheet.unlink()
+        os.symlink(outside, swap_sheet)
+        assert win._get_row_pixmap(PetState.CODING) is None
+        assert PetState.CODING in win._failed_rows
+        assert "unsafe spritesheet path" in capsys.readouterr().err
+    finally:
+        win.close()
+
+    # 3. FIFO spritesheet rejected without blocking (POSIX)
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_pet"
+        fifo_dir.mkdir()
+        fifo_sheet = fifo_dir / "spritesheet.webp"
+        os.mkfifo(fifo_sheet)
+        fifo_pack = PetPack(
+            manifest=PetManifest("fifo_pet", "Fifo", "test", 2, "spritesheet.webp"),
+            root_dir=fifo_dir,
+            spritesheet_file=fifo_sheet,
+        )
+        win = PetWindow({"fifo_pet": fifo_pack}, "fifo_pet", auto_life=False, enable_bridge=False)
+        try:
+            assert win._row_cache == {}
+            assert PetState.IDLE in win._failed_rows
+            assert "Not a regular file" in capsys.readouterr().err
+        finally:
+            win.close()

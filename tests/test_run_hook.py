@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from deskpet.bridge import BridgeCallbacks, BridgeServer
 from deskpet.fs_safety import advisory_file_lock
-from deskpet.hooks import load_state_snapshot
+from deskpet.hooks import default_bridge_token_file, load_state_snapshot
 from deskpet.models import PetState
 
 RUN_HOOK_SCRIPT = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "run_hook.py"
@@ -159,6 +160,87 @@ def test_run_hook_main_suppresses_exceptions_and_dunder_main_exits_zero(
     assert snap is not None
     assert snap.state == PetState.REVIEW
     assert snap.agent_busy is False
+
+
+def test_run_hook_recovers_from_deeply_nested_state_and_nested_stdin(tmp_path: Path):
+    nested = "[" * 10000 + "]" * 10000
+    assert len(nested) == 20000
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "state.json").write_text(nested, encoding="utf-8")
+
+    env = os.environ.copy()
+    env["DESKPET_DATA_DIR"] = str(data_dir)
+    proc = subprocess.run(
+        [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", "1"],
+        input=b'{"hook_event_name": "PreToolUse", "tool_name": "run_command"}',
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    snap = load_state_snapshot(data_dir / "state.json")
+    assert snap is not None
+    assert snap.pet_id == "ryu-chan"
+    assert snap.state == PetState.CODING
+
+    proc_nested_stdin = subprocess.run(
+        [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", "1"],
+        input=nested.encode("utf-8"),
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_nested_stdin.returncode == 0
+
+
+def test_run_hook_delivers_loopback_post_when_token_is_non_ascii(tmp_path: Path):
+    import socket
+    import threading
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "bridge.token").write_text("tok\u00e9n\n", encoding="utf-8")
+
+    captured: list[bytes] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(2.0)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(1.0)
+                captured.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        env["DESKPET_DATA_DIR"] = str(data_dir)
+        proc = subprocess.run(
+            [sys.executable, "-S", str(RUN_HOOK_SCRIPT), "--port", str(port)],
+            input=b'{"hook_event_name": "Stop"}',
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        thread.join(timeout=2.0)
+    finally:
+        srv.close()
+
+    assert proc.returncode == 0
+    assert len(captured) == 1
+    raw_req = captured[0].decode("ascii", errors="replace")
+    assert raw_req.startswith("POST /event HTTP/1.1\r\n")
+    assert "Authorization:" not in raw_req
 
 
 def test_run_hook_slow_trickle_response_respects_wall_clock_deadline(
@@ -521,3 +603,135 @@ def test_run_hook_write_state_loops_on_partial_os_write_and_cleans_up_on_zero_wr
         mod._write_state(str(zero_dir), event)
     assert list(zero_dir.glob(".state-*.tmp")) == []
     assert not (zero_dir / "state.json").exists()
+
+
+def _start_tcp_responder(handler):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+    stop_event = threading.Event()
+    accepted = threading.Event()
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            accepted.set()
+            with conn:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(4096)
+                    handler(conn, stop_event)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+
+    def _close() -> None:
+        stop_event.set()
+        srv.close()
+        thread.join(timeout=2.0)
+
+    return port, accepted, _close
+
+
+def test_run_hook_caps_fast_streaming_response_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def _stream_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+        chunk = b"x" * 4096
+        for _ in range(1000):
+            if stop_event.is_set():
+                break
+            conn.sendall(chunk)
+            time.sleep(0.002)
+
+    port, accepted, close_server = _start_tcp_responder(_stream_handler)
+    try:
+        mod = _load_run_hook_module()
+        data_dir = tmp_path / "stream_data"
+        monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
+        monkeypatch.setattr(mod.sys, "stdin", io.StringIO('{"hook_event_name": "Stop"}'))
+
+        start = time.monotonic()
+        rc = mod.main(["--port", str(port)])
+        elapsed = time.monotonic() - start
+
+        assert rc == 0
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(data_dir / "state.json")
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_run_hook_enforces_monotonic_deadline_against_trickling_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def _trickle_handler(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        for _ in range(40):
+            if stop_event.is_set():
+                break
+            conn.sendall(b"a")
+            time.sleep(0.05)
+
+    port, accepted, close_server = _start_tcp_responder(_trickle_handler)
+    try:
+        mod = _load_run_hook_module()
+        data_dir = tmp_path / "trickle_data"
+        monkeypatch.setenv("DESKPET_DATA_DIR", str(data_dir))
+        monkeypatch.setattr(mod.sys, "stdin", io.StringIO('{"hook_event_name": "Stop"}'))
+
+        start = time.monotonic()
+        rc = mod.main(["--port", str(port)])
+        elapsed = time.monotonic() - start
+
+        assert rc == 0
+        assert accepted.is_set()
+        assert elapsed < 0.8
+        snap = load_state_snapshot(data_dir / "state.json")
+        assert snap is not None
+        assert snap.state == PetState.REVIEW
+    finally:
+        close_server()
+
+
+def test_run_hook_main_posts_to_live_bridge_with_bearer_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_file = tmp_path / "state.json"
+    received: list[tuple[PetState, str, bool, str]] = []
+    cb = BridgeCallbacks(
+        on_event=lambda st, msg, busy: received.append((st, msg, busy, "")),
+        on_character=lambda _: False,
+        get_status=lambda: {"ok": True},
+        on_trigger_event=lambda st, msg, busy, trig: received.append((st, msg, busy, trig)),
+    )
+    server = BridgeServer(cb, port=0, token_file=default_bridge_token_file(state_file))
+    assert server.start() is True
+    try:
+        mod = _load_run_hook_module()
+        monkeypatch.setenv("DESKPET_DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            mod.sys,
+            "stdin",
+            io.StringIO('{"hookEventName": "PreToolUse", "toolName": "run_command"}'),
+        )
+        assert mod.main(["--port", str(server.port)]) == 0
+        assert received == [(PetState.CODING, "Running...", True, "PreToolUse:run_command")]
+        snap = load_state_snapshot(state_file)
+        assert snap is not None
+        assert snap.state == PetState.CODING
+    finally:
+        server.stop()

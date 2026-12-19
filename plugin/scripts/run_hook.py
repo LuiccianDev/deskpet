@@ -344,7 +344,7 @@ def _write_state(state_dir, event, lock_timeout_s=MAX_HOOK_LOCK_TIMEOUT_S):
                 prev = json.loads(prev_raw)
                 if isinstance(prev, dict) and prev.get("petId"):
                     pet_id = str(prev["petId"])
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 pass
         data = json.dumps(
             {
@@ -433,7 +433,7 @@ def main(argv=None):
         if remaining <= 0:
             return 0
         auth = ""
-        if tok and "\r" not in tok and "\n" not in tok:
+        if tok and tok.isascii() and "\r" not in tok and "\n" not in tok:
             auth = f"Authorization: Bearer {tok}\r\n"
         body = json.dumps(event).encode("utf-8")
         hdrs = (
